@@ -278,3 +278,36 @@ func TestTimeoutIsNotRunTwice(t *testing.T) {
 		t.Fatalf("calls = %d", stub.calls.Load())
 	}
 }
+
+func TestCancelIsDistinctFromTimeout(t *testing.T) {
+	r := NewRegistry()
+	r.Timeout = 30 * time.Second
+	started := make(chan struct{})
+	r.Register(&stubTool{
+		name:   "slow",
+		schema: `{"type":"object","properties":{}}`,
+		fn: func(ctx context.Context, in json.RawMessage) Result {
+			close(started)
+			<-ctx.Done()
+			return Fail("cancelled")
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan Result, 1)
+	go func() {
+		done <- r.Invoke(ctx, call("slow", "{}"))
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("工具没有开始")
+	}
+	cancel()
+	res := <-done
+	if res.Status != StatusCanceled {
+		t.Fatalf("status = %q, want canceled", res.Status)
+	}
+	if res.Content != "已停止" {
+		t.Fatalf("content = %q, want 已停止", res.Content)
+	}
+}

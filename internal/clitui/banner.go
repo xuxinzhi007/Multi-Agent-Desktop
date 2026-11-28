@@ -41,6 +41,7 @@ func RenderBanner(info BannerInfo, width, frame int, theme Theme) string {
 	}
 
 	modelText := info.Model
+	// 「未选模型 / Ctrl+K」只在确实没有可展示的模型时出现，不要在已保存模型时改写。
 	if strings.TrimSpace(modelText) == "" || modelText == "mock/mock" || modelText == "未选模型" {
 		modelText = "未选模型（按 Ctrl+K 选择）"
 	}

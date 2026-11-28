@@ -590,7 +590,10 @@ func (m *Manager) workRegistry(parent, child *Agent, workDir string, extra []str
 		reg.Approver = appr.Approver(parent.ID, label)
 	}
 	reg.OnWrite = func(c tool.Call) {
-		if paths := writeIntentPaths(c.Input); len(paths) > 0 {
+		paths := writeIntentPaths(c.Input)
+		// 临时写任务改的是父会话工作区，检查点记在父会话上，便于主对话 /diff 和撤回。
+		m.noteWriteCheckpoint(parent, c.Name, paths)
+		if len(paths) > 0 {
 			m.emit("agent.file.intent", map[string]any{
 				"agentId":   parent.ID,
 				"agentName": label,

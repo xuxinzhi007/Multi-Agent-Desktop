@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1552,6 +1551,12 @@ func (r planRunner) Run(ctx context.Context, task *scheduler.Task) error {
 }
 
 func main() {
+	cli := parseCLI(os.Args[0], os.Args[1:])
+	if cli.Help {
+		fmt.Print(cliUsage)
+		return
+	}
+
 	cfg := llm.Config{}
 	var mgr *agent.Manager
 	var win *mygo.Window
@@ -1757,74 +1762,49 @@ func main() {
 	roster := &channelFeed{ch: channels, api: api}
 	mgr.SetFeed(roster)
 	mgr.SetChannels(roster)
-	api.bot = feishu.NewHub(feishu.Hooks{
-		Run:     api.runFeishu,
-		Show:    api.showFeishu,
-		Sees:    api.agentSees,
-		Reply:   feishu.ReplyText,
-		Working: feishu.ReplyWorking,
-		Patch:   feishu.PatchCard,
-		Dial:    feishu.Dial,
-		React:   feishu.React,
-		Claim:   api.claimFeishu,
-		Roster:  api.feishuRoster,
-		Root: func(id string) string {
-			if api.mgr == nil {
-				return id
-			}
-			return api.mgr.RootID(id)
-		},
-		Actions: feishu.ReplyActions,
-		Decide:  api.decideFeishu,
-	})
-	api.bot.SetLog(filepath.Join(dataDir, "feishu-rooms.json"))
-	api.syncFeishu()
+	cliSettings = settings
 
-	// 内嵌网关：桌面进程直接挂 HTTP/SSE。初始化或监听失败只记日志，
-	// 绝不能阻断桌面启动；失败时网关指针为 nil，前端显示「未启用」。
-	gwAddr := strings.TrimSpace(os.Getenv("MAD_GATEWAY_ADDR"))
-	if gwAddr == "" {
-		gwAddr = "127.0.0.1:8780"
-	}
-	host, gwErr := gwhost.New(gwhost.Deps{
-		Manager:   mgr,
-		Approvals: mgr.Approvals(),
-		DataDir:   dataDir,
-		// 网页端走 /api/rpc 时复用同一份方法表：反射到 *API，
-		// 不另写一套端点，桌面与浏览器因此不会出现「一边有、一边没有」。
-		Invoke: gateway.RPCInvoker(api),
-	})
-	if gwErr != nil {
-		log.Printf("gateway: init failed: %v", gwErr)
-	} else {
-		if err := host.Start(gwAddr, os.Getenv("MAD_GATEWAY_TOKEN")); err != nil {
-			log.Printf("gateway: listen %s failed, desktop continues: %v", gwAddr, err)
-		} else {
-			log.Printf("gateway: listening on %s", gwAddr)
+	// 飞书 Hub、内嵌网关、计划心跳只属于桌面路径。
+	// CLI（npm run cli / go run . -headless）不应走进这套装配。
+	if !cli.Headless {
+		attachFeishuHub(api, dataDir)
+		api.syncFeishu()
+
+		// 内嵌网关：桌面进程直接挂 HTTP/SSE。初始化或监听失败只记日志，
+		// 绝不能阻断桌面启动；失败时网关指针为 nil，前端显示「未启用」。
+		gwAddr := strings.TrimSpace(os.Getenv("MAD_GATEWAY_ADDR"))
+		if gwAddr == "" {
+			gwAddr = "127.0.0.1:8780"
 		}
-		gwHost.Store(host)
-	}
-	api.gw = gwHost.Load()
+		host, gwErr := gwhost.New(gwhost.Deps{
+			Manager:   mgr,
+			Approvals: mgr.Approvals(),
+			DataDir:   dataDir,
+			// 网页端走 /api/rpc 时复用同一份方法表：反射到 *API，
+			// 不另写一套端点，桌面与浏览器因此不会出现「一边有、一边没有」。
+			Invoke: gateway.RPCInvoker(api),
+		})
+		if gwErr != nil {
+			log.Printf("gateway: init failed: %v", gwErr)
+		} else {
+			if err := host.Start(gwAddr, os.Getenv("MAD_GATEWAY_TOKEN")); err != nil {
+				log.Printf("gateway: listen %s failed, desktop continues: %v", gwAddr, err)
+			} else {
+				log.Printf("gateway: listening on %s", gwAddr)
+			}
+			gwHost.Store(host)
+		}
+		api.gw = gwHost.Load()
 
-	// 心跳在窗口创建前启动；任务只入队 Prompt，仍走现有审批与队列。
-	if planSvc != nil {
-		planSvc.Start(context.Background(), 30*time.Second)
-	}
-
-	cli := parseCLIArgs(os.Args[1:])
-	if cli.Help {
-		fmt.Print(cliUsage)
-		return
+		// 心跳在窗口创建前启动；任务只入队 Prompt，仍走现有审批与队列。
+		if planSvc != nil {
+			planSvc.Start(context.Background(), 30*time.Second)
+		}
 	}
 
 	if cli.Headless {
-		hio := &headlessIO{out: os.Stdout, errOut: os.Stderr, in: bufio.NewReader(os.Stdin)}
-		if mgr != nil {
-			hio.center = mgr.Approvals()
-		}
-		cliIO.Store(hio)
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		err := runHeadless(ctx, hio, mgr, cli)
+		err := runCLI(ctx, settings, mgr, cli)
 		stop()
 		shutdownRuntime(api, mgr, gwHost.Load())
 		if err != nil && !errors.Is(err, context.Canceled) {
@@ -1849,6 +1829,34 @@ func main() {
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// attachFeishuHub 只在桌面路径调用。CLI 启动不得构造 Hub。
+func attachFeishuHub(api *API, dataDir string) {
+	if api == nil {
+		return
+	}
+	api.bot = feishu.NewHub(feishu.Hooks{
+		Run:     api.runFeishu,
+		Show:    api.showFeishu,
+		Sees:    api.agentSees,
+		Reply:   feishu.ReplyText,
+		Working: feishu.ReplyWorking,
+		Patch:   feishu.PatchCard,
+		Dial:    feishu.Dial,
+		React:   feishu.React,
+		Claim:   api.claimFeishu,
+		Roster:  api.feishuRoster,
+		Root: func(id string) string {
+			if api.mgr == nil {
+				return id
+			}
+			return api.mgr.RootID(id)
+		},
+		Actions: feishu.ReplyActions,
+		Decide:  api.decideFeishu,
+	})
+	api.bot.SetLog(filepath.Join(dataDir, "feishu-rooms.json"))
 }
 
 func openDesktopWindow(api *API) *mygo.Window {

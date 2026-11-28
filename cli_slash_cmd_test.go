@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -93,7 +92,7 @@ func newSlashTestModel(t *testing.T) *cliModel {
 	t.Helper()
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", t.TempDir(), false)
+	m := readyCLIModel(t, mgr, t.TempDir())
 	m.width, m.height = 100, 30
 	m.layout()
 	return m

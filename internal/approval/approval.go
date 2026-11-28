@@ -235,12 +235,22 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 		}
 	}
 	rootKey := c.rootKeyFor(agentID, call.Name, call)
-	// bash 再收敛一层命令族签名；解析不出时 sig 为空，不入记忆、仍走询问。
+	// bash 按段收敛命令族签名：带 && / ; / | 的命令必须每一段都记过才放行。
+	// 解析不出、或任一段是 git push 这类永不记忆的命令时，不走记忆、仍询问。
 	sig := ""
+	var bashSigs []string
+	bashSigsOK := false
 	if call.Name == "bash" {
-		sig, _ = bashSignature(callCommand(call))
+		bashSigs, bashSigsOK = commandSignatures(callCommand(call))
+		if bashSigsOK {
+			sig = strings.Join(bashSigs, " ; ")
+		}
 	}
-	if c.remembered(agentID, call.Name, rootKey, sig) {
+	if call.Name == "bash" {
+		if bashSigsOK && !containsNeverRemember(bashSigs) && c.rememberedAll(agentID, call.Name, rootKey, bashSigs) {
+			return true, ""
+		}
+	} else if c.remembered(agentID, call.Name, rootKey, sig) {
 		return true, ""
 	}
 	id := fmt.Sprintf("ap-%d-%d", time.Now().UnixNano(), c.seq.Add(1))
@@ -283,8 +293,15 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 	select {
 	case d := <-w.ch:
 		if d.remember && d.allow {
-			// 签名解析不出的 bash 不入记忆（sig 为空）；文件工具没有签名段。
-			if call.Name != "bash" || sig != "" {
+			// 签名解析不出的 bash 不入记忆；git push 等永不进清单。
+			// 复合命令按段记，记住 ls 不会连带放行 ls && git push。
+			if call.Name == "bash" {
+				if bashSigsOK {
+					for _, s := range rememberableSignatures(bashSigs) {
+						c.remember(agentID, call.Name, rootKey, s)
+					}
+				}
+			} else {
 				c.remember(agentID, call.Name, rootKey, sig)
 			}
 		}
@@ -485,6 +502,19 @@ func (c *Center) remembered(agentID, toolName, rootKey, sig string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.allowed[agentID] != nil && c.allowed[agentID][memKey(toolName, rootKey, sig)]
+}
+
+// rememberedAll 要求每一段签名都已单独记过。空列表或任一段缺失都算没记住。
+func (c *Center) rememberedAll(agentID, toolName, rootKey string, sigs []string) bool {
+	if len(sigs) == 0 {
+		return false
+	}
+	for _, sig := range sigs {
+		if !c.remembered(agentID, toolName, rootKey, sig) {
+			return false
+		}
+	}
+	return true
 }
 
 // AllowTool 记下「本会话对这个工具 + 这个根 (+ 签名) 以后都放行」。

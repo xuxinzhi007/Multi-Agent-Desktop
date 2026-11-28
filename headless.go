@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,7 +19,6 @@ import (
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/approval"
 	gwhost "multi-agent-desktop/internal/gateway/host"
-	"multi-agent-desktop/internal/llm"
 )
 
 var cliIO atomic.Pointer[headlessIO]
@@ -46,13 +43,31 @@ type cliArgs struct {
 	AgentID  string
 	Dir      string
 	Prompt   string
-	Resume   bool
+	// Task 是位置参数拼成的任务。目录只认 -C，不再把第一段位置参数当目录。
+	Task   string
+	Resume bool
 	// Model 支持三种写法：序号(1)、provider 名(deepseek)、provider/model。
 	Model string
 }
 
+// parseCLI 结合可执行文件名解析参数：叫 mad / mad.exe 时默认就是 CLI 模式。
+func parseCLI(argv0 string, args []string) cliArgs {
+	c := parseCLIArgs(args)
+	if isMadCommand(argv0) {
+		c.Headless = true
+	}
+	return c
+}
+
+func isMadCommand(argv0 string) bool {
+	base := strings.ToLower(filepath.Base(argv0))
+	base = strings.TrimSuffix(base, ".exe")
+	return base == "mad"
+}
+
 func parseCLIArgs(args []string) cliArgs {
 	var c cliArgs
+	var positional []string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-headless", "--headless":
@@ -82,13 +97,24 @@ func parseCLIArgs(args []string) cliArgs {
 		case "-h", "--help":
 			c.Help = true
 		default:
-			// 位置参数当目录：`app -headless ~/proj` 与 `-C ~/proj` 等价。
-			if !strings.HasPrefix(args[i], "-") && c.Dir == "" {
-				c.Dir = args[i]
+			if !strings.HasPrefix(args[i], "-") {
+				positional = append(positional, args[i])
 			}
 		}
 	}
+	c.Task = strings.TrimSpace(strings.Join(positional, " "))
 	return c
+}
+
+func (c cliArgs) oneShot() bool {
+	return strings.TrimSpace(c.Prompt) != ""
+}
+
+func (c cliArgs) taskText() string {
+	if s := strings.TrimSpace(c.Prompt); s != "" {
+		return s
+	}
+	return strings.TrimSpace(c.Task)
 }
 
 // workDir 把 -C / 位置参数 / 当前进程目录收敛成一个绝对路径。
@@ -108,11 +134,24 @@ type headlessIO struct {
 	out          io.Writer
 	errOut       io.Writer
 	in           *bufio.Reader
+	inFile       *os.File
 	center       *approval.Center
 	send         func(event string, data any)
 	mu           sync.Mutex
 	sawDelta     bool
 	sawReasoning bool
+	deniedNoTTY  bool
+	forceNoTTY   bool
+}
+
+func (h *headlessIO) inputIsTTY() bool {
+	if h == nil || h.forceNoTTY {
+		return false
+	}
+	if h.inFile != nil {
+		return isatty.IsTerminal(h.inFile.Fd())
+	}
+	return false
 }
 
 func (h *headlessIO) write(event string, data any) {
@@ -232,20 +271,42 @@ func (h *headlessIO) decide(data any) {
 	if body, _, _, _ := plainDiffBody(v.Diff, plainDiffMaxLines); body != "" {
 		b.WriteString(body)
 	}
-	b.WriteString("[y/n/always] ")
-	fmt.Fprint(h.out, b.String())
-	line, err := h.readLineLocked()
-	h.mu.Unlock()
-	if err != nil {
-		_ = h.center.Decide(v.ID, false, false, "终端读取失败")
+	b.WriteString("[y 允许本次 / a 本会话记住 / n 拒绝] ")
+	prompt := b.String()
+	out := h.errOut
+	if out == nil {
+		out = h.out
+	}
+	if !h.inputIsTTY() {
+		fmt.Fprint(out, prompt)
+		fmt.Fprint(out, "当前没有交互终端，已拒绝这次审批。\n")
+		h.deniedNoTTY = true
+		h.mu.Unlock()
+		_ = h.center.Decide(v.ID, false, false, "没有交互终端，审批已拒绝")
 		return
 	}
-	allow, remember := headlessDecision(line)
-	reason := ""
-	if !allow {
-		reason = "终端拒绝"
+	for {
+		fmt.Fprint(out, prompt)
+		line, err := h.readLineLocked()
+		if err != nil {
+			h.mu.Unlock()
+			_ = h.center.Decide(v.ID, false, false, "终端读取失败")
+			return
+		}
+		ans := parseApprovalLine(line)
+		if ans == approvalNone {
+			fmt.Fprint(out, "请按 y 允许本次、a 本会话记住，或 n 拒绝。\n")
+			continue
+		}
+		h.mu.Unlock()
+		allow := ans == approvalYes || ans == approvalRemember
+		reason := ""
+		if !allow {
+			reason = "终端拒绝"
+		}
+		_ = h.center.Decide(v.ID, allow, ans == approvalRemember, reason)
+		return
 	}
-	_ = h.center.Decide(v.ID, allow, remember, reason)
 }
 
 // plainDiffMaxLines 是纯文本模式下一次改动最多打出来的行数。
@@ -311,15 +372,42 @@ func clipLines(s string, n int) string {
 	return strings.Join(lines[:n], "\n") + fmt.Sprintf("\n…（还有 %d 行）", len(lines)-n)
 }
 
-func headlessDecision(line string) (allow, remember bool) {
+type approvalAnswer int
+
+const (
+	approvalNone approvalAnswer = iota
+	approvalYes
+	approvalRemember
+	approvalNo
+)
+
+func parseApprovalLine(line string) approvalAnswer {
 	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "y", "yes":
-		return true, false
+		return approvalYes
 	case "always", "a":
+		return approvalRemember
+	case "n", "no":
+		return approvalNo
+	default:
+		return approvalNone
+	}
+}
+
+// headlessDecision 保留给旧测试；未识别的输入不再当成拒绝。
+func headlessDecision(line string) (allow, remember bool) {
+	switch parseApprovalLine(line) {
+	case approvalYes:
+		return true, false
+	case approvalRemember:
 		return true, true
 	default:
 		return false, false
 	}
+}
+
+func approvalLineRecognized(line string) bool {
+	return parseApprovalLine(line) != approvalNone
 }
 
 func (h *headlessIO) printf(format string, args ...any) {
@@ -351,168 +439,6 @@ func (h *headlessIO) readLineLocked() (string, error) {
 	return strings.TrimRight(s, "\r\n"), nil
 }
 
-func ensureAgentModelReady(mgr *agent.Manager, a *agent.Agent) {
-	if mgr == nil || a == nil {
-		return
-	}
-	rawCur := a.EffectiveLLM(mgr)
-	cur := llm.ApplyDefaults(rawCur)
-	curReady := cur.Model != "" && providerReadyForCLI(cur)
-	if !curReady {
-		if best, ok := pickBestCLIProvider(mgr.Providers()); ok {
-			_ = mgr.SetAgentLLM(a.ID, best)
-		}
-	} else if cur.Model != rawCur.Model {
-		_ = mgr.SetAgentLLM(a.ID, cur)
-	}
-}
-
-// ensureCLIAgent 保证 CLI 有一个能跑的会话。
-//
-// 默认**新建**一个（目录就是 cwd），而不是抓 list[0]——CLI 最怕一启动就接进
-// 昨天的上下文。要接旧的显式用 -agent/-resume。
-func ensureCLIAgent(mgr *agent.Manager, id, cwd string, resume bool) (string, error) {
-	if mgr == nil {
-		return "", errors.New("没有会话内核")
-	}
-	if id != "" {
-		a, ok := mgr.Get(id)
-		if !ok {
-			return "", fmt.Errorf("没有这个会话：%s", id)
-		}
-		if cur := a.EffectiveWorkDir(mgr); !validDir(cur) && cwd != "" {
-			if err := mgr.SetAgentWorkDir(id, cwd); err != nil {
-				return "", err
-			}
-		}
-		ensureAgentModelReady(mgr, a)
-		return id, nil
-	}
-	if resume {
-		list := mgr.List()
-		if len(list) == 0 {
-			return "", errors.New("还没有会话可接")
-		}
-		var picked *agent.Agent
-		for _, cand := range list {
-			if cand.Snapshot().ParentID == "" {
-				picked = cand
-				break
-			}
-		}
-		if picked == nil {
-			picked = list[0]
-		}
-		id = picked.ID
-		if cur := picked.EffectiveWorkDir(mgr); !validDir(cur) && cwd != "" {
-			if err := mgr.SetAgentWorkDir(id, cwd); err != nil {
-				return "", err
-			}
-		}
-		ensureAgentModelReady(mgr, picked)
-		return id, nil
-	}
-
-	leadName := "Main"
-	if cwd != "" {
-		if base := filepath.Base(cwd); base != "" && base != "." && base != string(filepath.Separator) {
-			leadName = base
-		}
-	}
-	a := mgr.CreateInheriting(leadName, "主对话", "")
-	ensureAgentModelReady(mgr, a)
-	if cwd != "" {
-		if err := mgr.SetAgentWorkDir(a.ID, cwd); err != nil {
-			return "", err
-		}
-	}
-	return a.ID, nil
-}
-
-func probeLocalEndpoint(baseURL string, timeout time.Duration) bool {
-	if strings.TrimSpace(baseURL) == "" {
-		return false
-	}
-	u, err := url.Parse(baseURL)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	host := u.Host
-	if !strings.Contains(host, ":") {
-		if u.Scheme == "https" {
-			host += ":443"
-		} else {
-			host += ":80"
-		}
-	}
-	conn, err := net.DialTimeout("tcp", host, timeout)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
-func providerDefaultModel(p llm.Config) llm.Config {
-	p = llm.ApplyDefaults(p)
-	if p.Model != "" {
-		return p
-	}
-	switch p.Provider {
-	case "deepseek":
-		p.Model = "deepseek-chat"
-	case "openai":
-		p.Model = "gpt-4o"
-	case "claude":
-		p.Model = "claude-sonnet-4-5"
-	}
-	return p
-}
-
-func providerReadyForCLI(p llm.Config) bool {
-	p = providerDefaultModel(p)
-	if p.Provider == "" || p.Provider == "mock" || p.Model == "" {
-		return false
-	}
-	if p.Provider == "llamacpp" || p.Provider == "ollama" {
-		return probeLocalEndpoint(p.BaseURL, 80*time.Millisecond)
-	}
-	if p.Provider == llm.DoubaoCLIProvider {
-		return true
-	}
-	if p.Provider == "qoder" && p.APIKey == "" {
-		if saved, ok := llm.LocalQoder(); ok && saved.APIKey != "" {
-			return true
-		}
-	}
-	return p.APIKey != ""
-}
-
-func pickBestCLIProvider(providers []llm.Config) (llm.Config, bool) {
-	// 优先选择带默认/明确模型且连通就绪的 Provider（qoder 默认排在空模型云端之前）
-	for _, p := range providers {
-		cand := llm.ApplyDefaults(p)
-		if cand.Model != "" && providerReadyForCLI(cand) {
-			return cand, true
-		}
-	}
-	for _, p := range providers {
-		cand := providerDefaultModel(p)
-		if providerReadyForCLI(cand) {
-			return cand, true
-		}
-	}
-	return llm.Config{}, false
-}
-
-func validDir(p string) bool {
-	if strings.TrimSpace(p) == "" {
-		return false
-	}
-	st, err := os.Stat(p)
-	return err == nil && st.IsDir()
-}
-
 func headlessTerminal(h *headlessIO) bool {
 	if h == nil || h.out == nil {
 		return false
@@ -535,13 +461,21 @@ func waitCLIMCP(ctx context.Context, mgr *agent.Manager) {
 
 func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cliArgs) error {
 	cwd := args.workDir()
+	if err := rejectBroadCLIDir(cwd); err != nil {
+		return err
+	}
+	if err := ensureCLIModelConfigured(h, mgr); err != nil {
+		return err
+	}
 	if mgr != nil && cwd != "" {
 		// 全局工作目录跟着启动目录走：子会话、审批根、shell cwd 都从这里派生。
 		mgr.SetWorkDir(cwd)
 	}
 
 	// -p：一次性提问，打印结果就退出，不进 TUI（对齐 claude -p / codex exec）。
-	if strings.TrimSpace(args.Prompt) != "" {
+	// 没有 -p、也没有终端时，位置参数的任务同样按一次性处理。
+	oneShot := args.oneShot() || (args.taskText() != "" && !headlessTerminal(h))
+	if oneShot {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -553,29 +487,42 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 			return err
 		}
 		waitCLIMCP(ctx, mgr)
-		_, err = mgr.RunPrompt(ctx, id, args.Prompt)
+		_, err = mgr.RunPrompt(ctx, id, args.taskText())
+		if h != nil && h.deniedNoTTY {
+			if err == nil {
+				err = errApprovalNoTTY
+			}
+		}
 		return err
 	}
 
 	if headlessTerminal(h) {
-		return runTermUI(ctx, h, mgr, args.AgentID, cwd, args.Resume, args.Model)
+		return runTermUI(ctx, h, mgr, args.AgentID, cwd, args.Resume, args.taskText(), args.Model)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	id, err := ensureCLIAgent(mgr, args.AgentID, cwd, args.Resume)
-	if err != nil {
-		return err
-	}
-	if err := applyCLIModel(mgr, id, args.Model); err != nil {
-		return err
+	id := args.AgentID
+	if args.Resume || id != "" {
+		var err error
+		id, err = ensureCLIAgent(mgr, args.AgentID, cwd, args.Resume)
+		if err != nil {
+			return err
+		}
+		if err := applyCLIModel(mgr, id, args.Model); err != nil {
+			return err
+		}
 	}
 	waitCLIMCP(ctx, mgr)
 	out := io.Writer(io.Discard)
 	if h != nil && h.out != nil {
 		out = h.out
 	}
-	fmt.Fprintf(out, "会话 %s（%s）\n", id, shortPath(cwd))
+	if id != "" {
+		fmt.Fprintf(out, "会话 %s（%s）\n", id, shortPath(cwd))
+	} else {
+		fmt.Fprintf(out, "当前目录 %s（发出第一条消息后才会建会话）\n", shortPath(cwd))
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -584,6 +531,7 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 		line, err := h.readLine()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
+				printResumeHint(h, id)
 				return nil
 			}
 			return err
@@ -597,7 +545,20 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 			continue
 		}
 		if line == "/quit" || line == "/exit" {
+			printResumeHint(h, id)
 			return nil
+		}
+		if id == "" {
+			var err error
+			id, err = ensureCLIAgent(mgr, "", cwd, false)
+			if err != nil {
+				fmt.Fprintf(out, "错误：%s\n", err.Error())
+				continue
+			}
+			if err := applyCLIModel(mgr, id, args.Model); err != nil {
+				fmt.Fprintf(out, "错误：%s\n", err.Error())
+				continue
+			}
 		}
 		if _, err := mgr.RunPrompt(ctx, id, line); err != nil {
 			fmt.Fprintf(out, "错误：%s\n", err.Error())
@@ -651,66 +612,14 @@ func shutdownRuntime(api *API, mgr *agent.Manager, gw *gwhost.Host) {
 }
 
 const cliUsage = `用法：
-  app -headless [目录]              在目录里开会话（默认当前目录）
-  app -headless -p "问题"            只问一次，打完结果退出
-  app -headless -resume             接着最近的会话
-  app -headless -agent <id>         指定会话
-  app -headless -m <模型>            序号 / provider / provider/model
-  app -headless -C <目录>            切目录（与位置参数等价）
-  app -headless -h                  看这段
+  npm run cli                      在当前目录开始（已配置过模型即可直接交代任务）
+  npm run cli -- "任务"            位置参数是任务（不是目录）
+  npm run cli -- -p "问题"         只问一次，打完结果退出
+  npm run cli -- -resume           接着当前目录最近的会话
+  npm run cli -- -agent <id>       指定会话
+  npm run cli -- -m <模型>         序号 / provider / provider/model
+  npm run cli -- -C <目录>         切到指定目录（默认是当前目录）
+  npm run cli -- -h                看这段
+
+  等价写法：go run . -headless …  或 multi-agent-desktop-app -headless …
 `
-
-// applyCLIModel 把 -m 的写法落到会话上。语义与 TUI 的 /model 一致，
-// 免得两个入口各认一套写法。
-func applyCLIModel(mgr *agent.Manager, id, want string) error {
-	want = strings.TrimSpace(want)
-	if want == "" || mgr == nil || id == "" {
-		return nil
-	}
-	list := mgr.Providers()
-	// 支持直接传 provider/model（例如 qoder/Ultimate 或 deepseek/deepseek-reasoner）
-	if slash := strings.IndexByte(want, '/'); slash > 0 {
-		prov := strings.TrimSpace(want[:slash])
-		mod := strings.TrimSpace(want[slash+1:])
-		if prov != "" && mod != "" {
-			for _, c := range list {
-				if c.Provider == prov {
-					cfg := llm.ApplyDefaults(c)
-					cfg.Model = mod
-					return mgr.SetAgentLLM(id, cfg)
-				}
-			}
-		}
-	}
-
-	labels := make([]string, 0, len(list))
-	for i, c := range list {
-		c = providerDefaultModel(c)
-		label := c.Provider
-		if c.Model != "" {
-			label = c.Provider + "/" + c.Model
-		}
-		labels = append(labels, fmt.Sprintf("%d:%s", i+1, label))
-	}
-	for i, c := range list {
-		rawLabel := c.Provider
-		if c.Model != "" {
-			rawLabel = c.Provider + "/" + c.Model
-		}
-		filled := providerDefaultModel(c)
-		filledLabel := filled.Provider
-		if filled.Model != "" {
-			filledLabel = filled.Provider + "/" + filled.Model
-		}
-		if want == fmt.Sprint(i+1) || want == c.Provider || want == c.Model || want == rawLabel || want == filledLabel {
-			if filled.Model == "" && filled.Provider != llm.DoubaoCLIProvider {
-				return fmt.Errorf("%s 这条连接没有填模型，先补一个（-m %s/<模型>）", c.Provider, c.Provider)
-			}
-			return mgr.SetAgentLLM(id, filled)
-		}
-	}
-	if len(labels) == 0 {
-		return fmt.Errorf("没有这个模型：%s（还没保存过任何模型，先去桌面端加一个）", want)
-	}
-	return fmt.Errorf("没有这个模型：%s（已保存：%s）", want, strings.Join(labels, "、"))
-}

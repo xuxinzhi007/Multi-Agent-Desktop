@@ -453,9 +453,17 @@ func (v *Verify) runStep(ctx context.Context, step verifyStep, timeout time.Dura
 	vc := verifyCommand{Kind: step.Kind, Command: step.Command, DurationMS: dur}
 
 	// 先判 ctx：超时被杀时 runErr 是 signal: killed，顺序反了会把超时误报成退出码。
-	if execCtx.Err() == context.DeadlineExceeded || execCtx.Err() == context.Canceled {
-		vc.Status = "timeout"
+	// 取消与超时必须分开：停止时显示已停止，不要写成超时。
+	if st, text := toolStatusFromContext(execCtx.Err()); st != "" {
+		if st == tool.StatusCanceled {
+			vc.Status = "canceled"
+		} else {
+			vc.Status = "timeout"
+		}
 		vc.ErrorLines = takeLines(strings.Split(out, "\n"), verifyMaxSummaryLines)
+		if len(vc.ErrorLines) == 0 {
+			vc.ErrorLines = []string{text}
+		}
 		vc.RawTail = tailOutput(out, verifyRawTailBytes)
 		return vc
 	}
@@ -514,7 +522,7 @@ func parseFailure(kind, out string) (pkgs []string, lines []string, errCount int
 // renderVerifyReport 生成给模型看的人可读摘要。
 func renderVerifyReport(rep verifyReport) string {
 	var b strings.Builder
-	verb := map[string]string{"ok": "通过", "fail": "失败", "timeout": "超时"}[rep.Status]
+	verb := map[string]string{"ok": "通过", "fail": "失败", "timeout": "超时", "canceled": "已停止"}[rep.Status]
 	fmt.Fprintf(&b, "verify: %s（scope: %s，%d 条命令，共 %dms）", verb, rep.Scope, len(rep.Commands), rep.DurationMS)
 
 	if len(rep.ChangedTests) > 0 {

@@ -313,3 +313,24 @@ func TestRegistryIntegrationInvalidArgs(t *testing.T) {
 		t.Fatalf("should name the bad field: %q", res.Content)
 	}
 }
+
+func TestBashCancelIsStoppedNotTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("进程组语义不同")
+	}
+	b := &Bash{WorkDir: tmpDir(t), Timeout: 30 * time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan tool.Result, 1)
+	go func() {
+		done <- b.Execute(ctx, json.RawMessage(`{"command":"sleep 30"}`))
+	}()
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	res := <-done
+	if res.Status != tool.StatusCanceled {
+		t.Fatalf("status = %q, want canceled", res.Status)
+	}
+	if !strings.Contains(res.Content, "已停止") || strings.Contains(res.Content, "超时") {
+		t.Fatalf("content = %q", res.Content)
+	}
+}

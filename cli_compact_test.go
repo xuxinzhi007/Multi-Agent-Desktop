@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -49,7 +48,7 @@ func compactTestModel(t *testing.T, baseURL string) (*cliModel, *agent.Manager, 
 	t.Helper()
 	mgr := agent.NewManager(llm.Config{}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 140, 44
 	m.layout()
 	if err := mgr.SetAgentLLM(m.agentID, llm.Config{

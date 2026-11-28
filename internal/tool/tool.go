@@ -27,6 +27,7 @@ const (
 	StatusError     Status = "error"     // 执行了但失败
 	StatusDenied    Status = "denied"    // 用户拒绝
 	StatusTimeout   Status = "timeout"   // 超时被杀
+	StatusCanceled  Status = "canceled"  // 用户停止或上层取消
 	StatusTruncated Status = "truncated" // 结果被截断
 )
 
@@ -358,11 +359,9 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 
 	res := t.Execute(execCtx, c.Input)
 
-	if res.Status != StatusTimeout && res.Status != StatusDenied &&
-		(errors.Is(execCtx.Err(), context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.Canceled)) {
-		res = Result{
-			Status:  StatusTimeout,
-			Content: "超时",
+	if res.Status != StatusTimeout && res.Status != StatusCanceled && res.Status != StatusDenied {
+		if st, text := statusFromContext(execCtx.Err()); st != "" {
+			res = Result{Status: st, Content: text}
 		}
 	}
 
@@ -460,4 +459,19 @@ func (r *Registry) Reset() {
 	defer r.mu.Unlock()
 	r.seen = map[string]*seenEntry{}
 	r.repeats = map[string]int{}
+}
+
+// statusFromContext 把 ctx 的结束原因收成工具结局：超时是超时，取消是已停止。
+// 两者不能混：取消再显示「超时」会让人以为是命令太慢而不是自己按了停止。
+func statusFromContext(err error) (Status, string) {
+	switch {
+	case err == nil:
+		return "", ""
+	case errors.Is(err, context.DeadlineExceeded):
+		return StatusTimeout, "超时"
+	case errors.Is(err, context.Canceled):
+		return StatusCanceled, "已停止"
+	default:
+		return "", ""
+	}
 }

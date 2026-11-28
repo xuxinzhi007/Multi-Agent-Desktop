@@ -29,14 +29,41 @@ func TestParseCLIArgsTakesCwdByDefault(t *testing.T) {
 		t.Fatalf("args = %+v workDir=%q want %q", got, got.workDir(), cwd)
 	}
 
-	got = parseCLIArgs([]string{"-headless", cwd})
-	if got.workDir() != cwd {
-		t.Fatalf("位置参数没当目录：%+v", got)
+	got = parseCLIArgs([]string{"-headless", "修一下 typo"})
+	if got.Task != "修一下 typo" {
+		t.Fatalf("位置参数应当是任务：%+v", got)
+	}
+	if got.Dir != "" {
+		t.Fatalf("位置参数不该再被当成目录：%+v", got)
 	}
 
 	got = parseCLIArgs([]string{"-headless"})
 	if got.workDir() == "" {
 		t.Fatal("没给目录时应当是当前目录，不是空")
+	}
+}
+
+func TestParseCLITreatsMadBinaryAsHeadless(t *testing.T) {
+	got := parseCLI("mad", []string{"修一下 typo"})
+	if !got.Headless || got.Task != "修一下 typo" {
+		t.Fatalf("mad 应当默认进 CLI，位置参数是任务：%+v", got)
+	}
+	got = parseCLI("mad.exe", []string{"-C", "/tmp/proj"})
+	if !got.Headless || got.Dir != "/tmp/proj" {
+		t.Fatalf("mad.exe -C 应当切目录：%+v", got)
+	}
+}
+
+func TestParseApprovalLineIgnoresTypedText(t *testing.T) {
+	if approvalLineRecognized("随便写点") || approvalLineRecognized("") {
+		t.Fatal("随便输入不该被当成审批决定")
+	}
+	allow, rem := headlessDecision("随便写点")
+	if allow || rem {
+		t.Fatal("未识别的输入不该当成允许")
+	}
+	if parseApprovalLine("n") != approvalNo || parseApprovalLine("y") != approvalYes || parseApprovalLine("a") != approvalRemember {
+		t.Fatal("y/a/n 必须被识别")
 	}
 }
 
@@ -51,75 +78,10 @@ func TestParseCLIArgsPromptAndResume(t *testing.T) {
 	}
 }
 
-func TestEnsureCLIAgentCreatesOneInCwd(t *testing.T) {
-	cwd := testWorkDir(t)
-	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
-	t.Cleanup(mgr.Shutdown)
-
-	id, err := ensureCLIAgent(mgr, "", cwd, false)
-	if err != nil {
-		t.Fatalf("ensureCLIAgent: %v", err)
-	}
-	a, ok := mgr.Get(id)
-	if !ok {
-		t.Fatal("会话没建出来")
-	}
-	if got := a.EffectiveWorkDir(mgr); got != cwd {
-		t.Fatalf("会话目录 = %q，want %q", got, cwd)
-	}
-	if len(mgr.List()) != 1 {
-		t.Fatalf("只该有 1 个会话，实际 %d", len(mgr.List()))
-	}
-}
-
-func TestEnsureCLIAgentResumesExisting(t *testing.T) {
-	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
-	t.Cleanup(mgr.Shutdown)
-	old := mgr.Create("agent-old", "旧会话", "后端")
-
-	id, err := ensureCLIAgent(mgr, "", testWorkDir(t), true)
-	if err != nil {
-		t.Fatalf("ensureCLIAgent: %v", err)
-	}
-	if id != old.ID {
-		t.Fatalf("-resume 拿到了 %s，want %s", id, old.ID)
-	}
-}
-
-func TestCLIModelNewCarriesWorkDir(t *testing.T) {
-	cwd := testWorkDir(t)
-	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
-	t.Cleanup(mgr.Shutdown)
-
-	m := newCLIModel(context.Background(), mgr, "", cwd, false)
-	if !strings.Contains(m.plainTranscript(), cwd) && !strings.Contains(m.plainTranscript(), "~") {
-		t.Fatalf("开场没写当前目录：%q", m.plainTranscript())
-	}
-	a, ok := mgr.Get(m.agentID)
-	if !ok {
-		t.Fatal("CLI 启动没建会话")
-	}
-	if got := a.EffectiveWorkDir(mgr); got != cwd {
-		t.Fatalf("启动会话目录 = %q，want %q", got, cwd)
-	}
-
-	out := m.cmdNew("第二个")
-	if !strings.Contains(out, cwd) && !strings.Contains(out, "~") {
-		t.Fatalf("/new 没带目录：%q", out)
-	}
-	a2, ok := mgr.Get(m.agentID)
-	if !ok {
-		t.Fatal("/new 没建会话")
-	}
-	if got := a2.EffectiveWorkDir(mgr); got != cwd {
-		t.Fatalf("/new 的目录 = %q，want %q", got, cwd)
-	}
-}
-
 func TestSlashAloneShowsHelp(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 
 	before := m.plainTranscript()
 	_, _ = m.submit("/")
@@ -135,7 +97,7 @@ func TestSlashAloneShowsHelp(t *testing.T) {
 func TestUnknownSlashIsOneLine(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 
 	before := len(m.plainTranscript())
 	_, _ = m.execSlash("/不存在", "")
@@ -206,12 +168,21 @@ func TestHumanDuration(t *testing.T) {
 
 func testWorkDir(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "mad-cli")
-	if err != nil {
-		t.Fatalf("建临时目录：%v", err)
+	return t.TempDir()
+}
+
+// readyCLIModel 为需要已有会话的 CLI 测试建好会话。产品路径是发第一条消息才建，
+// 这些用例测的是会话起来之后的交互，不是启动空窗。
+func readyCLIModel(t *testing.T, mgr *agent.Manager, cwd string) *cliModel {
+	t.Helper()
+	if cwd == "" {
+		cwd = testWorkDir(t)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	id, err := ensureCLIAgent(mgr, "", cwd, false)
+	if err != nil {
+		t.Fatalf("ensureCLIAgent: %v", err)
+	}
+	return newCLIModel(context.Background(), mgr, id, cwd, false)
 }
 
 func TestApplyCLIModelMatchesProviderName(t *testing.T) {
@@ -245,7 +216,7 @@ func TestApplyCLIModelMatchesProviderName(t *testing.T) {
 func TestViewHeightMatchesTerminal(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 
 	for _, size := range []struct{ w, h int }{{80, 24}, {100, 30}, {60, 16}} {
 		m.width = size.w
@@ -279,11 +250,11 @@ func TestStatusLineShowsDirAndShortModel(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
 	dir := testWorkDir(t)
-	m := newCLIModel(context.Background(), mgr, "", dir, false)
+	m := readyCLIModel(t, mgr, dir)
 	m.width = 100
 
 	line := m.statusLine()
-	if !strings.Contains(line, dir) && !strings.Contains(line, "~") {
+	if !strings.Contains(line, dir) && !strings.Contains(line, shortPath(dir)) && !strings.Contains(line, "~") {
 		t.Fatalf("状态栏没有目录：%q", line)
 	}
 	if lipgloss.Width(line) > m.width {
@@ -292,17 +263,18 @@ func TestStatusLineShowsDirAndShortModel(t *testing.T) {
 }
 
 func TestCLIApprovalCardDecides(t *testing.T) {
+	// 审批回调在别的 goroutine 里触发。真实 TUI 把事件投递回 Bubble Tea 主循环；
+	// 测试里也把事件收回本 goroutine 再 onEvent，避免和 View 并发读写。
 	var m *cliModel
+	evCh := make(chan cliMsg, 8)
 	center := approval.New(func(ev string, data any) {
-		if m != nil {
-			m.onEvent(cliMsg{event: ev, data: data})
-		}
+		evCh <- cliMsg{event: ev, data: data}
 	})
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	mgr.SetApprovals(center)
 	t.Cleanup(mgr.Shutdown)
 
-	m = newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m = readyCLIModel(t, mgr, testWorkDir(t))
 	done := make(chan bool, 1)
 	go func() {
 		allowed, _ := center.Approver(m.agentID, "Agent").Approve(context.Background(), tool.Call{
@@ -313,8 +285,12 @@ func TestCLIApprovalCardDecides(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)
-	for len(center.Pending()) == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	for !m.approvals.Active() && time.Now().Before(deadline) {
+		select {
+		case ev := <-evCh:
+			m.onEvent(ev)
+		case <-time.After(10 * time.Millisecond):
+		}
 	}
 	if !m.approvals.Active() {
 		t.Fatal("TUI 未收到审批卡片")
@@ -337,7 +313,7 @@ func TestCLIApprovalCardDecides(t *testing.T) {
 func TestCLIToolModalShowsOutputAndDiff(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 90, 26
 
 	m.onEvent(cliMsg{
@@ -383,7 +359,7 @@ func TestCLIAddDirAndModeCommands(t *testing.T) {
 	mgr.SetApprovals(approval.New(func(string, any) {}))
 	t.Cleanup(mgr.Shutdown)
 
-	m := newCLIModel(context.Background(), mgr, "", cwd, false)
+	m := readyCLIModel(t, mgr, cwd)
 	out := m.cmdAddDir(extra)
 	if !strings.Contains(out, "已添加") {
 		t.Fatalf("/add-dir 输出异常：%q", out)
@@ -417,12 +393,26 @@ func TestCLIResumePreservesValidWorkDir(t *testing.T) {
 	}
 
 	m := newCLIModel(context.Background(), mgr, "", launchDir, true)
-	if m.agentID != old.ID {
-		t.Fatalf("resume 没选中老会话：%s", m.agentID)
+	if m.agentID == old.ID {
+		t.Fatal("在别的目录 resume 不该接到老项目的会话")
+	}
+	if m.agentID != "" {
+		t.Fatalf("这个目录没有会话，resume 不该新建或误接：%s", m.agentID)
 	}
 	if got := old.EffectiveWorkDir(mgr); got != origDir {
 		t.Fatalf("有效原目录被启动目录覆盖：got %q, want %q", got, origDir)
 	}
+
+	m = newCLIModel(context.Background(), mgr, "", origDir, true)
+	if m.agentID != old.ID {
+		t.Fatalf("在原目录 resume 没选中老会话：%s", m.agentID)
+	}
+	if got := old.EffectiveWorkDir(mgr); got != origDir {
+		t.Fatalf("在原目录 resume 后工作目录变了：got %q, want %q", got, origDir)
+	}
+
+	// 后面用 cmdResume 测「原目录已删除」的回退，先把模型放到启动目录。
+	m = newCLIModel(context.Background(), mgr, "", launchDir, true)
 
 	gone := filepath.Join(testWorkDir(t), "deleted-sub")
 	_ = os.MkdirAll(gone, 0o755)
@@ -453,7 +443,7 @@ func TestCLICopyExtractsCodeBlock(t *testing.T) {
 
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.onEvent(cliMsg{
 		event: "agent.message",
 		data: map[string]any{
@@ -509,7 +499,7 @@ func TestCLIViewLargeHistoryUnder2ms(t *testing.T) {
 func TestCLILiveActivityBarOnSubmit(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 100, 26
 	m.layout()
 
@@ -565,7 +555,7 @@ func TestCLILiveActivityBarOnSubmit(t *testing.T) {
 func TestCLISteamingThinkingTailUpdates(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 90, 28
 	m.busy = true
 	m.layout()
@@ -634,7 +624,7 @@ func TestCLIOrderedEventDelivery(t *testing.T) {
 func TestCLIToolRowSemanticSummary(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 100, 30
 	m.layout()
 
@@ -718,7 +708,7 @@ func TestCLIPickerModelSingleStepFlatSelection(t *testing.T) {
 		{Provider: "qoder", APIKey: "jt-demo", Model: ""},
 	})
 
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 100, 28
 	m.layout()
 
@@ -759,7 +749,7 @@ func TestCLISlashSpaceOpensInlinePicker(t *testing.T) {
 	other := mgr.Create("agent-prev", "前端工程师", "前端")
 	_ = mgr.SetAgentWorkDir(other.ID, dir)
 
-	m := newCLIModel(context.Background(), mgr, "", dir, false)
+	m := readyCLIModel(t, mgr, dir)
 	m.width, m.height = 100, 28
 	m.layout()
 
@@ -790,7 +780,7 @@ func TestCLIStatusFooterNoTruncatedGarbage(t *testing.T) {
 	t.Cleanup(mgr.Shutdown)
 
 	dir := testWorkDir(t)
-	m := newCLIModel(context.Background(), mgr, "", dir, false)
+	m := readyCLIModel(t, mgr, dir)
 	m.width, m.height = 96, 26
 	// 模拟会话之前报错导致 Snapshot.Status == "error"
 	m.onEvent(cliMsg{
@@ -816,7 +806,7 @@ func TestCLISubAgentLiveTree(t *testing.T) {
 	t.Cleanup(mgr.Shutdown)
 
 	dir := testWorkDir(t)
-	m := newCLIModel(context.Background(), mgr, "", dir, false)
+	m := readyCLIModel(t, mgr, dir)
 	m.width, m.height = 104, 28
 	m.busy = true
 	m.layout()
@@ -884,7 +874,7 @@ func TestCLIPluginInitAndSlashExecution(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
 
-	m := newCLIModel(context.Background(), mgr, "", ws, false)
+	m := readyCLIModel(t, mgr, ws)
 	m.width, m.height = 100, 28
 	m.layout()
 
@@ -911,7 +901,7 @@ func TestBannerAnimationAdvancesAndSettles(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "qoder", APIKey: "jt", Model: "Auto"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
 
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 100, 28
 	m.layout()
 
@@ -1037,7 +1027,7 @@ func TestCLIPasteAttachesImageAndSubmitsBlocks(t *testing.T) {
 	mgr.SetImageDir(t.TempDir())
 	t.Cleanup(mgr.Shutdown)
 
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 100, 28
 	m.layout()
 
@@ -1069,7 +1059,7 @@ func TestMouseDragSelectAutoCopiesOutputText(t *testing.T) {
 
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.cells = nil
 	m.cells = append(m.cells, transcriptCell{
 		kind: cellAssistant,
@@ -1114,7 +1104,7 @@ func TestThinkingStaysVisiblyRenderedAndRestoresFromHistory(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
 	dir := testWorkDir(t)
-	m := newCLIModel(context.Background(), mgr, "", dir, false)
+	m := readyCLIModel(t, mgr, dir)
 	m.width, m.height = 100, 28
 	m.layout()
 
@@ -1162,7 +1152,7 @@ func TestThinkingStaysVisiblyRenderedAndRestoresFromHistory(t *testing.T) {
 func TestFileEditShowsNumberedDiffInTranscriptAndApprovalCard(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 100, 30
 	m.layout()
 
@@ -1229,7 +1219,7 @@ func TestMainstreamCLICommandsSkillsContextAndBangShell(t *testing.T) {
 
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", dir, false)
+	m := readyCLIModel(t, mgr, dir)
 	m.width, m.height = 120, 30
 	m.layout()
 
@@ -1284,9 +1274,9 @@ func TestMainstreamCLICommandsSkillsContextAndBangShell(t *testing.T) {
 			)
 		}
 	}
-	_, _ = m.submit("/undo")
+	_, _ = m.submit("/undo chat")
 	if !strings.Contains(m.plainTranscript(), "已撤回") {
-		t.Fatalf("/undo 未成功撤回上一轮消息：\n%s", m.plainTranscript())
+		t.Fatalf("/undo chat 未成功撤回上一轮消息：\n%s", m.plainTranscript())
 	}
 }
 
@@ -1330,7 +1320,7 @@ func TestCLIPasteImageTagAtomicBackspaceAndPathClick(t *testing.T) {
 	mgr.SetImageDir(filepath.Join(tmpDir, "store"))
 	t.Cleanup(mgr.Shutdown)
 
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 180, 28
 	m.layout()
 

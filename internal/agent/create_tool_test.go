@@ -17,7 +17,8 @@ func TestCreateAgentCopiesParent(t *testing.T) {
 	if err := m.SetAgentLLM(a.ID, cfg); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.SetAgentWorkDir(a.ID, "/tmp/work"); err != nil {
+	work := t.TempDir()
+	if err := m.SetAgentWorkDir(a.ID, work); err != nil {
 		t.Fatal(err)
 	}
 
@@ -36,8 +37,8 @@ func TestCreateAgentCopiesParent(t *testing.T) {
 	if got.Provider != "deepseek" || got.Model != "deepseek-flash" || got.APIKey != "k" {
 		t.Fatalf("llm=%+v", got)
 	}
-	if b.WorkDir != "/tmp/work" {
-		t.Fatalf("workdir=%s", b.WorkDir)
+	if b.WorkDir != work {
+		t.Fatalf("workdir=%s want %s", b.WorkDir, work)
 	}
 	if b.ParentID != a.ID {
 		t.Fatalf("parent=%q, want %s", b.ParentID, a.ID)

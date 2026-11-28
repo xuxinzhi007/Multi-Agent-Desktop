@@ -2,11 +2,9 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -18,8 +16,6 @@ import (
 	"multi-agent-desktop/internal/mcp"
 	"multi-agent-desktop/internal/memory"
 	"multi-agent-desktop/internal/tool"
-	"multi-agent-desktop/internal/workdir"
-	"multi-agent-desktop/internal/worktree"
 )
 
 type Status string
@@ -186,7 +182,13 @@ type Manager struct {
 	saveStateMu sync.Mutex
 	saveRunning bool
 	saveDirty   bool
-	assistMu    sync.Mutex
+	// loadedCanon 是本进程上次从磁盘读到、或自己成功写入的会话规范快照哈希。
+	// 落盘时只覆盖哈希变了的会话，其它进程新增或改过的会话保持磁盘原样。
+	loadedCanon map[string]string
+	// cps 是文件工具写入前的检查点（在数据目录语义下由 Manager 持有，不进仓库）。
+	cps      map[string]*agentCheckpoints
+	cpsMu    sync.Mutex
+	assistMu sync.Mutex
 	// saveWG 跟踪异步 Save，测试可用 waitSaves 等待落盘结束。
 	saveWG sync.WaitGroup
 	// workerWG 跟踪每个 agent 的 workerLoop 协程；WaitWorkers 供退出/测试排干。
@@ -199,15 +201,11 @@ func NewManager(cfg llm.Config, emit Emitter) *Manager {
 		llmCfg:       cfg,
 		emit:         emit,
 		worktreeMode: "children",
+		loadedCanon:  make(map[string]string),
 	}
 }
 
 // SetWorkDir 设置 CLI agent 默认工作目录。
-func (m *Manager) SetWorkDir(dir string) {
-	m.mu.Lock()
-	m.workDir = dir
-	m.mu.Unlock()
-}
 
 // SetPluginTools 注入外部可执行插件提供的动态工具表。
 func (m *Manager) SetPluginTools(fn func(workDir, agentID string) []tool.Tool) {
@@ -331,184 +329,6 @@ func (m *Manager) ImageDir() string {
 	return m.imageDir
 }
 
-// SetStore 设置持久化文件路径，并尝试加载。
-func (m *Manager) SetStore(path string) error {
-	// 换路径前排干在飞的旧路径写：pending 协程必须在换路径前落定，
-	// 否则旧快照会按新路径再写一遍（或把旧目录的 .tmp 留到清理之后）。
-	m.saveWG.Wait()
-	m.mu.Lock()
-	m.store = path
-	m.mu.Unlock()
-	return m.Load()
-}
-
-// Save 把所有 agent 序列化到磁盘。
-//
-// 同步语义：返回时，本次调用之前触发的所有异步落盘（goSave）都已落定，
-// 磁盘上的文件是最终快照；Save 自身不计入 saveWG，不会自等待死锁。
-// Save 返回之后新触发的 goSave 属于后续变更，不在本契约内。
-// 串行写 + 写临时文件再 rename，保证读者永远看到完整 JSON。
-func (m *Manager) Save() error {
-	// 先排干在飞的异步快照：它们各自是一份当时的状态，必须在本次同步写之前落定，
-	// 否则同步写完后又会被旧快照覆盖上来。
-	m.saveWG.Wait()
-	return m.saveNow()
-}
-
-// saveNow 持锁写盘，供同步 Save 与异步 goSave 复用。
-// 异步协程走这里、不走 Save，避免在 saveWG 里等待自己造成死锁。
-func (m *Manager) saveNow() error {
-	m.mu.RLock()
-	store := m.store
-	m.mu.RUnlock()
-	if store == "" {
-		return nil
-	}
-
-	m.saveMu.Lock()
-	defer m.saveMu.Unlock()
-
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	data := make([]Agent, 0, len(m.order))
-	for _, id := range m.order {
-		if a, ok := m.agents[id]; ok {
-			a.mu.Lock()
-			data = append(data, Agent{
-				ID:             a.ID,
-				Name:           a.Name,
-				Role:           a.Role,
-				Color:          a.Color,
-				Status:         StatusIdle, // 重启后都是空闲
-				CreatedAt:      a.CreatedAt,
-				Messages:       append([]llm.Message(nil), a.Messages...),
-				Backend:        a.Backend,
-				Runtime:        a.Runtime,
-				ACP:            a.ACP.Copy(),
-				WorkDir:        a.WorkDir,
-				ExtraDirs:      append([]string(nil), a.ExtraDirs...),
-				LLMCfg:         a.LLMCfg,
-				ParentID:       a.ParentID,
-				Depth:          a.Depth,
-				Worktree:       a.Worktree,
-				WorktreeBranch: a.WorktreeBranch,
-				WorktreeRepo:   a.WorktreeRepo,
-				WorktreeFrom:   a.WorktreeFrom,
-				BioPinned:      a.BioPinned,
-				PermissionMode: a.PermissionMode,
-				AllowedTools:   append([]string(nil), a.AllowedTools...),
-				Proposal:       a.Proposal,
-				CtxSummary:     a.CtxSummary,
-				CtxCovered:     a.CtxCovered,
-				Knowledge:      append([]string(nil), a.Knowledge...),
-			})
-			a.mu.Unlock()
-		}
-	}
-
-	buf, err := json.Marshal(data)
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(store, buf)
-}
-
-// goSave 异步落盘，对高频连续触发做合并去抖，并登记到 saveWG 便于测试同步等待。
-func (m *Manager) goSave() {
-	m.saveStateMu.Lock()
-	if m.saveRunning {
-		m.saveDirty = true
-		m.saveStateMu.Unlock()
-		return
-	}
-	m.saveRunning = true
-	m.saveDirty = false
-	m.saveWG.Add(1)
-	m.saveStateMu.Unlock()
-
-	go func() {
-		defer m.saveWG.Done()
-		for {
-			_ = m.saveNow()
-			m.saveStateMu.Lock()
-			if !m.saveDirty {
-				m.saveRunning = false
-				m.saveStateMu.Unlock()
-				return
-			}
-			m.saveDirty = false
-			m.saveStateMu.Unlock()
-		}
-	}()
-}
-
-// waitSaves 阻塞直到所有异步落盘结束（测试用）。
-func (m *Manager) waitSaves() { m.saveWG.Wait() }
-
-// WaitWorkers 阻塞直到所有 workerLoop 协程退出。
-// 前提：先 Delete（关闭各 agent 的 done）或 Shutdown 收尾；Stop/StopAll 只取消当前执行、
-// 不终止 worker，单独调用本方法不会返回。
-func (m *Manager) WaitWorkers() { m.workerWG.Wait() }
-
-// drainTest 停掉并删掉全部 agent，再排干 worker 协程与落盘协程。测试 cleanup 用：
-// 返回后没有后台 goroutine 再读写本 Manager 的请求/会话内存。
-func (m *Manager) drainTest() {
-	for _, a := range m.List() {
-		m.remove(a.ID, true)
-	}
-	m.WaitWorkers()
-	m.waitSaves()
-}
-
-// WaitSaves 阻塞直到所有在飞的异步落盘结束。进程退出、测试清理时调用：
-// 返回后不会再有后台协程往 store 路径写文件。
-func (m *Manager) WaitSaves() { m.saveWG.Wait() }
-
-// Shutdown 停掉进行中的请求并等落盘结束。进程收到退出信号后调用。
-func (m *Manager) Shutdown() {
-	m.mu.RLock()
-	list := make([]*Agent, 0, len(m.order))
-	for _, id := range m.order {
-		if a, ok := m.agents[id]; ok {
-			list = append(list, a)
-		}
-	}
-	m.mu.RUnlock()
-	for _, a := range list {
-		a.StopAll()
-	}
-	_ = m.Save()
-	m.waitSaves()
-}
-
-// writeFileAtomic 先写同目录临时文件再 rename，避免并发/崩溃留下半个文件。
-func writeFileAtomic(path string, buf []byte) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	_, werr := f.Write(buf)
-	serr := f.Sync()
-	cerr := f.Close()
-	if werr != nil || serr != nil || cerr != nil {
-		_ = os.Remove(tmp)
-		if werr != nil {
-			return werr
-		}
-		if serr != nil {
-			return serr
-		}
-		return cerr
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
 func uniqueAgentID(now int64, existing map[string]*Agent) string {
 	id := fmt.Sprintf("agent-%d", now)
 	if _, ok := existing[id]; !ok {
@@ -535,297 +355,6 @@ func (m *Manager) FeishuOn() bool {
 }
 
 // Load 从磁盘恢复 agent。
-func (m *Manager) Load() error {
-	m.mu.RLock()
-	store := m.store
-	m.mu.RUnlock()
-	if store == "" {
-		return nil
-	}
-
-	// 与 Save 互斥，避免读到正在被替换的文件。
-	m.saveMu.Lock()
-	defer m.saveMu.Unlock()
-
-	buf, err := os.ReadFile(store)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-
-	var data []*Agent
-	if err := json.Unmarshal(buf, &data); err != nil {
-		return err
-	}
-
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, saved := range data {
-		// Load 是幂等的：同一个 ID 已经在内存里就不再造第二个 Agent。
-		// 早先这里无条件 append + 起 worker，第二次 Load（SetStore 内部一次、
-		// 调用方再显式一次）会把同一会话的旧 worker 变成孤儿：done 永远不会被
-		// close，WaitWorkers 永远不返回，测试直接挂死，m.order 里还会出现重复 ID。
-		if saved.ID == "" {
-			continue
-		}
-		if _, exists := m.agents[saved.ID]; exists {
-			continue
-		}
-		if leftoverLearner(saved) {
-			continue
-		}
-		a := &Agent{
-			ID:             saved.ID,
-			Name:           saved.Name,
-			Role:           saved.Role,
-			Color:          saved.Color,
-			Status:         StatusIdle,
-			CreatedAt:      saved.CreatedAt,
-			Messages:       saved.Messages,
-			Backend:        canonicalBackend(saved.Backend),
-			Runtime:        normalizeRuntime(saved.Runtime),
-			ACP:            saved.ACP.Copy(),
-			WorkDir:        saved.WorkDir,
-			ExtraDirs:      append([]string(nil), saved.ExtraDirs...),
-			LLMCfg:         saved.LLMCfg,
-			ParentID:       saved.ParentID,
-			Depth:          saved.Depth,
-			Worktree:       saved.Worktree,
-			WorktreeBranch: saved.WorktreeBranch,
-			WorktreeRepo:   saved.WorktreeRepo,
-			WorktreeFrom:   saved.WorktreeFrom,
-			Knowledge:      append([]string(nil), saved.Knowledge...),
-			BlockedReason:  saved.BlockedReason,
-			BioPinned:      saved.BioPinned,
-			PermissionMode: saved.PermissionMode,
-			AllowedTools:   append([]string(nil), saved.AllowedTools...),
-			Proposal:       saved.Proposal,
-			CtxSummary:     saved.CtxSummary,
-			CtxCovered:     saved.CtxCovered,
-			queue:          make(chan PromptRequest, 32),
-			done:           make(chan struct{}),
-		}
-		m.agents[a.ID] = a
-		m.order = append(m.order, a.ID)
-		m.workerWG.Add(1)
-		go a.workerLoop(m)
-	}
-	return nil
-}
-
-func (m *Manager) SetLLMConfig(cfg llm.Config) {
-	m.mu.Lock()
-	m.llmCfg = cfg
-	m.mu.Unlock()
-}
-
-func (m *Manager) SetProviders(list []llm.Config) {
-	m.mu.Lock()
-	m.providers = append([]llm.Config(nil), list...)
-	m.mu.Unlock()
-}
-
-// ApplyProviderCreds 把这个厂商刚保存的地址和 Key 写进已经选了它的会话。
-// 否则会话里留着上一把 Key，换过之后对话仍用旧登录。
-func (m *Manager) ApplyProviderCreds(provider, apiKey, baseURL string) {
-	if provider == "" {
-		return
-	}
-	m.mu.RLock()
-	list := make([]*Agent, 0, len(m.agents))
-	for _, a := range m.agents {
-		list = append(list, a)
-	}
-	m.mu.RUnlock()
-	changed := false
-	for _, a := range list {
-		a.mu.Lock()
-		if a.LLMCfg != nil && a.LLMCfg.Provider == provider {
-			if apiKey != "" && a.LLMCfg.APIKey != apiKey {
-				a.LLMCfg.APIKey = apiKey
-				changed = true
-			}
-			if baseURL != "" && a.LLMCfg.BaseURL != baseURL {
-				a.LLMCfg.BaseURL = baseURL
-				changed = true
-			}
-		}
-		a.mu.Unlock()
-	}
-	if changed {
-		m.goSave()
-	}
-}
-
-func (m *Manager) Providers() []llm.Config {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return append([]llm.Config(nil), m.providers...)
-}
-
-func (m *Manager) SavedProvider(id string) (llm.Config, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, p := range m.providers {
-		if p.Provider == id {
-			return p, true
-		}
-	}
-	return llm.Config{}, false
-}
-
-func (m *Manager) LLMConfig() llm.Config {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.llmCfg
-}
-
-// LLMConfigFor 返回这个会话自己的模型。没有该会话，或它还没选模型，就返回空配置。
-func (m *Manager) LLMConfigFor(id string) llm.Config {
-	a, ok := m.Get(id)
-	if !ok {
-		return llm.Config{}
-	}
-	return a.EffectiveLLM(m)
-}
-
-// SetWorktreeMode 设置自动隔离的范围：children / all / off。
-func (m *Manager) SetWorktreeMode(mode string) {
-	switch mode {
-	case "all", "off", "children":
-	default:
-		// 非法值按默认处理，不让一条写错的配置把隔离能力全关掉。
-		mode = "children"
-	}
-	m.mu.Lock()
-	m.worktreeMode = mode
-	m.mu.Unlock()
-}
-
-// autoIsolate 判断这个会话选目录时是否该自动开工作树。
-func (m *Manager) autoIsolate(a *Agent) bool {
-	m.mu.RLock()
-	mode := m.worktreeMode
-	m.mu.RUnlock()
-	switch mode {
-	case "off":
-		return false
-	case "all":
-		return true
-	default:
-		// children：只有委派出来的子会话隔离。read 临时运行不建常驻会话、
-		// 也不会走到这里，天然不隔离。
-		return a.ParentID != ""
-	}
-}
-
-// SetAgentWorkDir 设置会话级工作目录（不影响其他会话）。
-func (m *Manager) SetAgentWorkDir(id, dir string) error {
-	a, ok := m.Get(id)
-	if !ok {
-		return fmt.Errorf("agent %s not found", id)
-	}
-	// 换目录等于离开隔离的工作树。先收掉它，否则会留下一个孤儿检出。
-	if sn := a.Snapshot(); sn.Worktree != "" {
-		m.disableWorktreeQuiet(id)
-	}
-	a.mu.Lock()
-	a.WorkDir = dir
-	a.mu.Unlock()
-	m.syncApprovalRoots(a)
-	m.goSave()
-
-	// 默认隔离：目录是 git 仓库时给这个会话一份独立检出，避免和别的会话抢同一份。
-	// 失败静默——不是仓库、没有权限、目录太宽，都不该拦住"选目录"这件正事；
-	// 写安全的版本校验仍会在共享检出时兜住覆盖。
-	if dir != "" && m.autoIsolate(a) {
-		if err := m.EnableWorktree(context.Background(), id); err != nil {
-			log.Printf("auto worktree for %s: %v", id, err)
-		}
-	}
-	return nil
-}
-
-// SetAgentExtraDirs 换这个会话主目录之外声明的工作区根。
-//
-// 校验和主目录一样严：不能是主目录/桌面/文稿/下载，必须真实存在。
-// 这些根同时开放给文件读写、跨根检索和 bash 的可选 cwd。
-func (m *Manager) SetAgentExtraDirs(id string, dirs []string) error {
-	a, ok := m.Get(id)
-	if !ok {
-		return fmt.Errorf("agent %s not found", id)
-	}
-	main := a.EffectiveWorkDir(m)
-	if main == "" {
-		return fmt.Errorf("先给这个会话选一个主工作目录，再加工作区根")
-	}
-	roots, err := workdir.NewRoots(main, dirs...)
-	if err != nil {
-		return err
-	}
-	a.mu.Lock()
-	a.ExtraDirs = append([]string(nil), roots[1:]...)
-	a.mu.Unlock()
-	m.syncApprovalRoots(a)
-	m.emit("agent.config", a.viewMap())
-	m.goSave()
-	return nil
-}
-
-// EffectiveExtraDirs 是这个会话主目录之外声明的工作区根。
-func (a *Agent) EffectiveExtraDirs() []string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return append([]string(nil), a.ExtraDirs...)
-}
-
-// WorkspaceRoots 返回这个会话当前的工作区根集合（主目录 + 附加根）。
-// 主目录为空、或目录非法时退化为只含主目录的集合，调用方拿到的不会是碎的半组。
-func (a *Agent) WorkspaceRoots(m *Manager) workdir.Roots {
-	main := a.EffectiveWorkDir(m)
-	if main == "" {
-		return nil
-	}
-	roots, err := workdir.NewRoots(main, a.EffectiveExtraDirs()...)
-	if err != nil {
-		return workdir.Roots{main}
-	}
-	return roots
-}
-
-// SetAgentLLM 设置会话级模型配置（不影响其他会话）。
-// TODO(secrets): LLMCfg 含 API Key，目前明文落盘到 agents.json，后续迁移到 mygo.Secrets。
-func (m *Manager) SetAgentLLM(id string, cfg llm.Config) error {
-	a, ok := m.Get(id)
-	if !ok {
-		return fmt.Errorf("agent %s not found", id)
-	}
-	a.mu.Lock()
-	// 零值配置表示这个会话还没选模型。用 nil，避免留下一份空配置。
-	if cfg.Provider == "" {
-		a.LLMCfg = nil
-	} else {
-		if cfg.APIKey == "" && a.LLMCfg != nil && a.LLMCfg.Provider == cfg.Provider {
-			cfg.APIKey = a.LLMCfg.APIKey
-		}
-		cfg = fillSavedCreds(m, cfg)
-		cfg = llm.ApplyDefaults(cfg)
-		a.LLMCfg = &cfg
-	}
-	// 选了豆包 CLI 就走 CLI 后端：这条通道的工具循环在 CLI 进程里，
-	// 不能再按 loop 去拼我们自己的工具注册表。换回别的模型时还原 loop。
-	switch {
-	case cfg.Provider == llm.DoubaoCLIProvider:
-		a.Backend = "doubao"
-	case a.Backend == "doubao":
-		a.Backend = "loop"
-	}
-	a.mu.Unlock()
-	m.goSave()
-	return nil
-}
 
 // AttachNote 把知识笔记附加到 agent（幂等，重复 attach 不新增）。
 func (m *Manager) AttachNote(agentId, noteId string) error {
@@ -1149,96 +678,6 @@ func (m *Manager) CreateWithBackend(id, name, role, backend string) *Agent {
 	return a
 }
 
-func (m *Manager) Get(id string) (*Agent, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	a, ok := m.agents[id]
-	return a, ok
-}
-
-// RootID 沿 ParentID 往上找到根会话。子会话的审批卡要挂在根会话的
-// 飞书 run 上；找不到或成环时返回当前 id，调用方按原样处理。
-func (m *Manager) RootID(id string) string {
-	if m == nil || id == "" {
-		return id
-	}
-	cur := id
-	for i := 0; i < 32; i++ {
-		a, ok := m.Get(cur)
-		if !ok {
-			return cur
-		}
-		p := a.Snapshot().ParentID
-		if p == "" || p == cur {
-			return cur
-		}
-		cur = p
-	}
-	return cur
-}
-
-func (m *Manager) List() []*Agent {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := make([]*Agent, 0, len(m.order))
-	for _, id := range m.order {
-		if a, ok := m.agents[id]; ok {
-			out = append(out, a)
-		}
-	}
-	return out
-}
-
-func (m *Manager) Delete(id string) bool {
-	return m.remove(id, true)
-}
-
-// remove 从名单里拿掉一个会话。cancel 为假时不打断正在跑的这一轮，
-// 这样会话可以在删掉自己之后把这句话说完。
-func (m *Manager) remove(id string, cancel bool) bool {
-	m.mu.Lock()
-	a, ok := m.agents[id]
-	if ok {
-		delete(m.agents, id)
-		for i, x := range m.order {
-			if x == id {
-				m.order = append(m.order[:i], m.order[i+1:]...)
-				break
-			}
-		}
-	}
-	m.mu.Unlock()
-
-	if !ok {
-		return false
-	}
-
-	// 会话没了，它的独立工作树也该收掉。失败只记日志：
-	// 删会话是用户意图，不能被一个 git 锁挡住。
-	if sn := a.Snapshot(); sn.Worktree != "" {
-		info := worktree.Info{Repo: sn.WorktreeRepo, Path: sn.Worktree, Branch: sn.WorktreeBranch}
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			if err := worktree.Remove(ctx, info); err != nil {
-				log.Printf("清理 worktree 失败：%v", err)
-			}
-		}()
-	}
-
-	close(a.done)
-	if cancel {
-		a.stop()
-	}
-	// 会话删了，「本会话允许」的授权没有意义，避免同名新会话继承旧授权。
-	if appr := m.Approvals(); appr != nil {
-		appr.Forget(id)
-	}
-	go m.emit("agent.deleted", map[string]any{"id": id})
-	m.goSave()
-	return true
-}
-
 type PromptRequest struct {
 	AgentID string `json:"agentId"`
 	Text    string `json:"text"`
@@ -1515,26 +954,6 @@ func (m *Manager) clearRoute(from, to string) {
 }
 
 // FindByName 按会话名字找 agent。重名时返回错误，避免问错人。
-func (m *Manager) FindByName(name string) (*Agent, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil, fmt.Errorf("agent name is empty")
-	}
-	var hit *Agent
-	for _, a := range m.List() {
-		if a.Name != name && a.ID != name {
-			continue
-		}
-		if hit != nil {
-			return nil, fmt.Errorf("多个会话都叫 %s", name)
-		}
-		hit = a
-	}
-	if hit == nil {
-		return nil, fmt.Errorf("没有叫 %s 的会话", name)
-	}
-	return hit, nil
-}
 
 // beginAsk 记下 from 正在等 to。已经形成环就拒绝。
 func (m *Manager) beginAsk(from, to string) error {
@@ -1697,6 +1116,8 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 	if a.testHookPanic != nil {
 		a.testHookPanic()
 	}
+	m.beginFileCheckpoints(a.ID)
+	defer m.endFileCheckpoints(a.ID)
 	a.mu.Lock()
 	if req.outcome != nil {
 		req.outcome.base = len(a.Messages)
@@ -1851,62 +1272,6 @@ func canonicalBackend(b string) string {
 }
 
 // EffectiveWorkDir 只返回这个会话自己的文件夹。没选就是空，不借用别的会话或一份默认目录。
-func (a *Agent) EffectiveWorkDir(m *Manager) string {
-	a.mu.Lock()
-	dir := a.WorkDir
-	a.mu.Unlock()
-	return dir
-}
-
-// defaultWorkDir 是全局工作目录，子会话没拿到父目录时的兵底。
-func (m *Manager) defaultWorkDir() string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.workDir
-}
-
-// EffectiveLLM 只使用这个会话自己选的模型。
-// 地址和 Key 从该厂商已保存的连接里补，不从另一份「当前模型」里拿名字。
-func (a *Agent) EffectiveLLM(m *Manager) llm.Config {
-	a.mu.Lock()
-	cfg := a.LLMCfg
-	a.mu.Unlock()
-	if cfg == nil || cfg.Provider == "" {
-		return llm.Config{}
-	}
-	out := *cfg
-	saved := fillSavedCreds(m, out)
-	if saved.BaseURL != "" {
-		out.BaseURL = saved.BaseURL
-	}
-	if saved.APIKey != "" {
-		out.APIKey = saved.APIKey
-	}
-	base := m.LLMConfig()
-	if out.Provider == base.Provider {
-		if out.BaseURL == "" {
-			out.BaseURL = base.BaseURL
-		}
-		if out.APIKey == "" {
-			out.APIKey = base.APIKey
-		}
-	}
-	return out
-}
-
-func fillSavedCreds(m *Manager, cfg llm.Config) llm.Config {
-	saved, ok := m.SavedProvider(cfg.Provider)
-	if !ok {
-		return cfg
-	}
-	if saved.BaseURL != "" {
-		cfg.BaseURL = saved.BaseURL
-	}
-	if saved.APIKey != "" {
-		cfg.APIKey = saved.APIKey
-	}
-	return cfg
-}
 
 // AppendSystemMessage 追加一条 system message（用于注入知识库内容）。
 func (a *Agent) AppendSystemMessage(content string) {

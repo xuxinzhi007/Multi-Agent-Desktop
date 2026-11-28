@@ -106,7 +106,8 @@ func TestSystemPromptStaticByteStableAcrossRuns(t *testing.T) {
 	staticFirst := loopSystemPromptStatic(who)
 
 	// 动态输入固定，模拟同一 Run 内多次装配。
-	dyn := loopSystemPromptDynamic("/tmp/work/main", []string{"/tmp/work/data-service"}, true)
+	base := t.TempDir()
+	dyn := loopSystemPromptDynamic(base+"/main", []string{base + "/data-service"}, true)
 	dynamicParts := []string{"知识命中块", "领域板块", dyn}
 
 	first := assembleSystemPrompt(staticFirst, dynamicParts)
@@ -132,8 +133,9 @@ func TestSystemPromptStaticByteStableAcrossRuns(t *testing.T) {
 func TestSystemPromptDynamicContentStaysInDynamic(t *testing.T) {
 	static := loopSystemPromptStatic(identity{Name: "后端", ID: "a1"})
 
-	single := loopSystemPromptDynamic("/tmp/work", nil, false)
-	for _, want := range []string{"/tmp/work"} {
+	work := t.TempDir()
+	single := loopSystemPromptDynamic(work, nil, false)
+	for _, want := range []string{work} {
 		if strings.Contains(static, want) {
 			t.Fatalf("static segment must not contain %q", want)
 		}
@@ -165,7 +167,7 @@ func TestSystemPromptDynamicContentStaysInDynamic(t *testing.T) {
 // 历史消息在系统消息之后的顺序是 loop.Runner.context() 的既有行为，未改动。
 func TestSystemPromptSegmentOrder(t *testing.T) {
 	static := loopSystemPromptStatic(identity{Name: "后端", ID: "a1"})
-	dynamic := loopSystemPromptDynamic("/tmp/work", nil, false)
+	dynamic := loopSystemPromptDynamic(t.TempDir(), nil, false)
 	combined := assembleSystemPrompt(static, []string{dynamic})
 
 	if !strings.HasPrefix(combined, static) {

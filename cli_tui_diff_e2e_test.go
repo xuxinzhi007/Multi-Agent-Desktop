@@ -137,7 +137,7 @@ func TestCLIShowsDiffForDelegatedEdit(t *testing.T) {
 	})
 	t.Cleanup(mgr.Shutdown)
 
-	m := newCLIModel(context.Background(), mgr, "", dir, false)
+	m := readyCLIModel(t, mgr, dir)
 	m.width, m.height = 100, 44
 	m.layout()
 	sessionsBefore := len(mgr.List())
@@ -216,7 +216,7 @@ func TestCLIShowsDiffForRealEditFileCall(t *testing.T) {
 	})
 	t.Cleanup(mgr.Shutdown)
 
-	m := newCLIModel(context.Background(), mgr, "", dir, false)
+	m := readyCLIModel(t, mgr, dir)
 	m.width, m.height = 100, 40
 	m.layout()
 

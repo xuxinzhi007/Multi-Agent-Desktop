@@ -18,6 +18,7 @@ import (
 	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/clitui"
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/proc"
 	"multi-agent-desktop/internal/skill"
 )
 
@@ -120,10 +121,11 @@ func (m *cliModel) execBangCommand(rawCmd string) (tea.Model, tea.Cmd) {
 		start := time.Now()
 		cctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 		defer cancel()
-		c := exec.CommandContext(cctx, "sh", "-c", cmdText)
+		c := proc.CommandContext(cctx, cmdText)
 		if cwd != "" {
 			c.Dir = cwd
 		}
+		proc.Setup(c)
 		var out bytes.Buffer
 		c.Stdout = &out
 		c.Stderr = &out
@@ -300,22 +302,58 @@ func (m *cliModel) onCompactDone(msg cliCompactDoneMsg) {
 	m.refreshContextStats()
 	m.layout()
 }
-func (m *cliModel) cmdUndo() string {
+func (m *cliModel) cmdUndo(arg string) string {
 	if m.mgr == nil || m.agentID == "" {
 		return "还没有当前会话"
 	}
-	removed, err := m.mgr.UndoLastTurn(m.agentID)
-	if err != nil {
-		return err.Error()
+	mode := strings.ToLower(strings.TrimSpace(arg))
+	switch mode {
+	case "", "both", "all", "都撤":
+		mode = "both"
+	case "chat", "talk", "对话", "只撤对话":
+		mode = "chat"
+	case "files", "file", "文件", "只撤文件":
+		mode = "files"
+	default:
+		return "用法：/undo chat（只撤对话）、/undo files（只撤文件）或 /undo both（都撤）"
 	}
-	if a, ok := m.mgr.Get(m.agentID); ok {
-		m.cells = nil
-		m.liveIdx = -1
-		m.thinkIdx = -1
-		m.syncAgentState(a, false)
+	var parts []string
+	if mode == "files" || mode == "both" {
+		n, shell, err := m.mgr.UndoLastTurnFiles(m.agentID)
+		if err != nil {
+			return err.Error()
+		}
+		if n == 0 {
+			parts = append(parts, "没有可撤回的文件改动")
+		} else {
+			parts = append(parts, fmt.Sprintf("已撤回 %d 个文件，内容已恢复到该轮写入前", n))
+		}
+		if shell {
+			parts = append(parts, "命令改的文件不在检查点里，请用 Git 找回")
+		}
 	}
-	m.refreshContextStats()
-	return fmt.Sprintf("✓ 已撤回上一轮对话（移除 %d 条记录，当前剩余 %d 条消息）", removed, m.ctxStats.Messages)
+	if mode == "chat" || mode == "both" {
+		removed, err := m.mgr.UndoLastTurn(m.agentID)
+		if err != nil {
+			if len(parts) == 0 {
+				return err.Error()
+			}
+			parts = append(parts, err.Error())
+		} else {
+			parts = append(parts, fmt.Sprintf("已撤回上一轮对话（移除 %d 条记录）", removed))
+		}
+		if a, ok := m.mgr.Get(m.agentID); ok {
+			m.cells = nil
+			m.liveIdx = -1
+			m.thinkIdx = -1
+			m.syncAgentState(a, false)
+		}
+		m.refreshContextStats()
+	}
+	if len(parts) == 0 {
+		return "没有可撤回的内容"
+	}
+	return "✓ " + strings.Join(parts, "。")
 }
 
 func (m *cliModel) cmdStatus() string {
@@ -375,38 +413,24 @@ func gitQuickSummary(cwd string) (branch string, dirtyDesc string) {
 }
 
 func (m *cliModel) cmdDiff(arg string) string {
-	if strings.TrimSpace(m.cwd) == "" {
-		return "当前未设置工作目录"
+	if m.mgr == nil || m.agentID == "" {
+		return "还没有当前会话"
 	}
-	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	args := []string{"-C", m.cwd, "diff", "--stat"}
-	if strings.TrimSpace(arg) != "" {
-		args = append(args, strings.Fields(arg)...)
-	}
-	statOut, err := exec.CommandContext(cctx, "git", args...).CombinedOutput()
+	out, err := m.mgr.SessionFileDiff(m.agentID)
 	if err != nil {
-		return "执行 git diff 失败：" + strings.TrimSpace(string(statOut))
+		return err.Error()
 	}
-	stOut, _ := exec.CommandContext(cctx, "git", "-C", m.cwd, "status", "--short").Output()
-	statStr := strings.TrimSpace(string(statOut))
-	shortStr := strings.TrimSpace(string(stOut))
-	if statStr == "" && shortStr == "" {
-		return "当前 Git 工作树干净，无未提交改动。"
+	if strings.TrimSpace(out) == "" {
+		return "本会话还没有文件工具改动（命令造成的改动不在这里，可用 Git 查看）。"
 	}
 	var b strings.Builder
-	b.WriteString("Git 变更概览\n")
-	if shortStr != "" {
-		lines := strings.Split(shortStr, "\n")
-		if len(lines) > 25 {
-			shortStr = strings.Join(lines[:25], "\n") + fmt.Sprintf("\n...（其余 %d 项略）", len(lines)-25)
-		}
-		b.WriteString(shortStr + "\n")
+	b.WriteString("本会话改动\n")
+	b.WriteString(out)
+	if m.mgr.LastTurnUsedShell(m.agentID) {
+		b.WriteString("\n命令改的文件不在检查点里，请用 Git 找回。")
 	}
-	if statStr != "" {
-		b.WriteString("\n" + statStr)
-	}
-	return b.String()
+	_ = arg
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func (m *cliModel) cmdReview(arg string) string {

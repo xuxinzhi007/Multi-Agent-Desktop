@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -167,10 +168,14 @@ func (b *Bash) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 		// 它同样满足 *exec.ExitError，所以顺序不能反 ——
 		// 反了就会把「超时」误报成「退出码 -1」，模型会以为是命令写错了
 		// 而不是执行超时，于是重试同一个命令。
-		if execCtx.Err() == context.DeadlineExceeded || execCtx.Err() == context.Canceled {
+		if st, text := toolStatusFromContext(execCtx.Err()); st != "" {
+			content := text
+			if out != "" {
+				content = text + "\n" + out
+			}
 			return tool.Result{
-				Status:  tool.StatusTimeout,
-				Content: fmt.Sprintf("超时\n%s", out),
+				Status:  st,
+				Content: content,
 				Meta:    tool.Meta{DurationMS: dur},
 			}
 		}
@@ -623,4 +628,17 @@ func detectSupportedImage(path string, data []byte) string {
 		}
 	}
 	return ""
+}
+
+func toolStatusFromContext(err error) (tool.Status, string) {
+	switch {
+	case err == nil:
+		return "", ""
+	case errors.Is(err, context.DeadlineExceeded):
+		return tool.StatusTimeout, "超时"
+	case errors.Is(err, context.Canceled):
+		return tool.StatusCanceled, "已停止"
+	default:
+		return "", ""
+	}
 }

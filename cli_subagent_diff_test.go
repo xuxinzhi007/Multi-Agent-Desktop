@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"strings"
 	"testing"
 
@@ -19,7 +18,7 @@ const subagentEditDiff = "--- a/notes.md\n+++ b/notes.md\n@@ -1 +1 @@\n-旧的�
 func TestCLIShowsSubAgentEditsInParentTranscript(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 104, 40
 	m.busy = true
 	m.layout()
@@ -63,7 +62,7 @@ func TestCLIShowsSubAgentEditsInParentTranscript(t *testing.T) {
 func TestCLISubAgentLabelKeepsBranchForIsolated(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
-	m := newCLIModel(context.Background(), mgr, "", testWorkDir(t), false)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
 	m.width, m.height = 104, 30
 	m.layout()
 	m.onEvent(cliMsg{
@@ -151,9 +150,10 @@ func TestHeadlessPlainDiffIsCapped(t *testing.T) {
 
 // 纯文本模式的审批：要让人看到这次到底要改什么，再决定放不放行。
 func TestHeadlessPlainApprovalShowsDetailAndDiff(t *testing.T) {
-	var outBuf bytes.Buffer
+	var outBuf, errBuf bytes.Buffer
 	h := &headlessIO{
 		out:    &outBuf,
+		errOut: &errBuf,
 		in:     bufio.NewReader(strings.NewReader("n\n")),
 		center: approval.New(func(string, any) {}),
 	}
@@ -161,10 +161,16 @@ func TestHeadlessPlainApprovalShowsDetailAndDiff(t *testing.T) {
 		"id": "ap-1", "tool": "edit_file", "title": "修改 notes.md",
 		"detail": "notes.md", "diff": subagentEditDiff, "agentName": "主对话 › 改说明",
 	})
-	got := outBuf.String()
-	for _, want := range []string{"修改 notes.md", "主对话 › 改说明", "-旧的一行", "+新的一行", "[y/n/always]"} {
+	got := errBuf.String()
+	for _, want := range []string{"修改 notes.md", "主对话 › 改说明", "-旧的一行", "+新的一行", "[y 允许本次 / a 本会话记住 / n 拒绝]", "当前没有交互终端，已拒绝这次审批。"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("审批提示缺少 %q：\n%s", want, got)
 		}
+	}
+	if outBuf.Len() != 0 {
+		t.Fatalf("审批提示不该写到 stdout：%q", outBuf.String())
+	}
+	if !h.deniedNoTTY {
+		t.Fatal("没有交互终端时应当拒绝审批")
 	}
 }

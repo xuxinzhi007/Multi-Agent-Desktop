@@ -676,3 +676,42 @@ func TestDegenerateBashSignatureNotRemembered(t *testing.T) {
 	}()
 	waitPending(t, c)
 }
+
+// 记住 ls 之后，ls && git push 与 ls; git push 仍要问：必须逐段判断，
+// 且 git push 永不进记忆清单。
+func TestRememberLSDoesNotAllowGitPushCompound(t *testing.T) {
+	dir := t.TempDir()
+	c := New(nil)
+	c.SetMode("a1", ModeAsk)
+	c.SetRoots("a1", dir, nil)
+	approveRemember(t, c, "a1", bashCall("ls"))
+
+	for _, cmd := range []string{"ls && git push", "ls; git push", "ls | git push"} {
+		cmd := cmd
+		t.Run(cmd, func(t *testing.T) {
+			go func() {
+				_, _ = c.Approve(context.Background(), "a1", "A", bashCall(cmd))
+			}()
+			waitPending(t, c)
+			pending := c.Pending()
+			if len(pending) == 0 {
+				t.Fatalf("%s 被记忆放行了", cmd)
+			}
+			_ = c.Decide(pending[0].ID, false, false, "test")
+		})
+	}
+}
+
+func TestRememberCompoundDoesNotStoreGitPush(t *testing.T) {
+	dir := t.TempDir()
+	c := New(nil)
+	c.SetMode("a1", ModeAsk)
+	c.SetRoots("a1", dir, nil)
+	approveRemember(t, c, "a1", bashCall("ls && git push"))
+
+	// ls 可以被记下，但 git push 单独出现仍要问。
+	go func() {
+		_, _ = c.Approve(context.Background(), "a1", "A", bashCall("git push"))
+	}()
+	waitPending(t, c)
+}

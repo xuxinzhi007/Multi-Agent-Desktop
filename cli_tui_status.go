@@ -1,0 +1,205 @@
+package main
+
+// cli_tui_status.go 渲染状态栏、活动行和 banner 数据。
+
+import (
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/charmbracelet/lipgloss"
+
+	"multi-agent-desktop/internal/clitui"
+	"multi-agent-desktop/internal/llm"
+)
+
+func (m *cliModel) activityLine() string {
+	spin := spinFrames[m.spin%len(spinFrames)]
+	elapsed := time.Duration(0)
+	if !m.turnStart.IsZero() {
+		elapsed = time.Since(m.turnStart)
+	}
+
+	var desc string
+	if m.approvals.Active() {
+		desc = "等待你确认工具权限（y/a/n）…"
+	} else if m.prepHint != "" {
+		desc = m.prepHint
+	} else {
+		switch m.phase {
+		case "subagent":
+			cnt := m.activeSubAgentCount()
+			if cnt > 0 {
+				desc = fmt.Sprintf("子智能体并行协助中（%d 个运行中）…", cnt)
+			} else {
+				desc = "正在汇总子智能体结果…"
+			}
+		case "thinking":
+			desc = "正在思考与推理…"
+		case "tool":
+			var active []string
+			for i := len(m.cells) - 1; i >= 0; i-- {
+				if m.cells[i].kind == cellUser {
+					break
+				}
+				if m.cells[i].kind == cellTool && !m.cells[i].done {
+					v, t := semanticToolCall(m.cells[i].tool, m.cells[i].path, m.cells[i].title, m.cells[i].input)
+					if t != "" {
+						active = append(active, v+" "+t)
+					} else {
+						active = append(active, v)
+					}
+				}
+			}
+			if len(active) > 1 {
+				desc = fmt.Sprintf("正在并发执行 %d 个工具（%s）…", len(active), active[0])
+			} else if len(active) == 1 {
+				desc = "正在执行 " + active[0] + "…"
+			} else {
+				desc = "正在执行工具…"
+			}
+		case "analyzing":
+			if m.round > 1 {
+				desc = fmt.Sprintf("正在分析工具结果（第 %d 轮）…", m.round)
+			} else {
+				desc = "正在汇总工具结果…"
+			}
+		case "streaming":
+			desc = "正在输出回复…"
+		default:
+			if m.round > 1 {
+				desc = fmt.Sprintf("正在规划下一步（第 %d 轮）…", m.round)
+			} else {
+				desc = "正在连接模型并思考…"
+			}
+		}
+	}
+
+	right := fmt.Sprintf(" %s · Esc 停止 · ^T 思考 · ^O 工具 ", humanDuration(elapsed))
+	maxDesc := max(10, m.width-lipgloss.Width(right)-6)
+	desc = clitui.FitWidth(desc, maxDesc)
+	leftPlain := "  " + spin + " " + desc
+	gap := max(1, m.width-lipgloss.Width(leftPlain)-lipgloss.Width(right))
+	return m.theme.Accent.Render("  "+spin+" ") +
+		m.theme.Text.Render(desc) +
+		strings.Repeat(" ", gap) +
+		m.theme.Muted.Render(right)
+}
+
+func (m *cliModel) sessionView() cliView {
+	return resolveCLIView(m.mgr, m.agentID, m.cwd, m.wantModel)
+}
+
+func (m *cliModel) ensureActiveSession() error {
+	if m.mgr == nil {
+		return fmt.Errorf("没有会话内核")
+	}
+	if m.agentID != "" {
+		if _, ok := m.mgr.Get(m.agentID); !ok {
+			return fmt.Errorf("当前会话不存在，用 /resume 或 /new。")
+		}
+		return applyCLIModel(m.mgr, m.agentID, m.wantModel)
+	}
+	id, err := startCLISession(m.mgr, "", m.cwd, false, m.wantModel)
+	if err != nil {
+		if id == "" {
+			return fmt.Errorf("会话没起来：%s", err.Error())
+		}
+		// 会话已建但 -m 没绑上：仍然记下 id，把错误交给调用方。
+		m.agentID = id
+		return err
+	}
+	m.agentID = id
+	return nil
+}
+
+func (m *cliModel) statusLine() string {
+	view := m.sessionView()
+	modelLabel := view.ModelLabel
+	mode := view.ApprovalMode
+	parts := []string{shortPath(m.cwd), modelLabel}
+	if mode != "" {
+		parts = append(parts, mode)
+	}
+	parts = append(parts, m.formatContextStatusBadge())
+	if subCnt := m.activeSubAgentCount(); subCnt > 0 {
+		parts = append(parts, fmt.Sprintf("%d sub-agents", subCnt))
+	}
+	if totalTok := m.tokensIn + m.tokensOut; totalTok > 0 {
+		parts = append(parts, fmt.Sprintf("耗 %s tok", formatCompactTokens(totalTok)))
+	}
+	if m.vp.HasSelection() {
+		selTxt := m.vp.SelectedText()
+		parts = append([]string{fmt.Sprintf("已选中 %d 字（Ctrl+C / y 复制 · Esc 取消）", utf8.RuneCountInString(selTxt))}, parts...)
+	} else if m.copyNotice != "" && time.Now().Before(m.copyNoticeUntil) {
+		parts = append([]string{m.copyNotice}, parts...)
+	}
+	left := strings.Join(parts, "  ·  ")
+
+	right := "/ 指令  ^K 模型  ^T 思考  ^O 详情"
+	if m.busy {
+		right = "Esc 停止  ^T 思考  ^O 详情  ^C 退出"
+	}
+	maxLeft := m.width - lipgloss.Width(right) - 2
+	if maxLeft < 8 {
+		return fitWidth(left, m.width)
+	}
+	left = fitWidth(left, maxLeft)
+	gap := m.width - lipgloss.Width(left) - lipgloss.Width(right)
+	if gap < 1 {
+		return fitWidth(left, m.width)
+	}
+	return left + strings.Repeat(" ", gap) + right
+}
+
+func (m *cliModel) currentBannerInfo() clitui.BannerInfo {
+	view := m.sessionView()
+	info := clitui.BannerInfo{
+		WorkDir:   shortPath(m.cwd),
+		Model:     view.ModelLabel,
+		Mode:      view.ApprovalMode,
+		ExtraDirs: view.ExtraDirs,
+	}
+	if info.Mode == "" {
+		info.Mode = "ask"
+	}
+	if m.plugins != nil {
+		info.PluginCount = len(m.plugins.List())
+	}
+	cfg := view.Model
+	if (cfg.Provider == "llamacpp" || cfg.Provider == "ollama") && !probeLocalEndpoint(cfg.BaseURL, 40*time.Millisecond) {
+		info.Warning = fmt.Sprintf("本地模型 %s 未启动，按 Ctrl+K 切换可用模型", cfg.BaseURL)
+	}
+	if cfg.Provider == llm.DoubaoCLIProvider {
+		if info.Mode != "" {
+			info.Mode += "（不受权限模式控制）"
+		} else {
+			info.Mode = "不受权限模式控制"
+		}
+	}
+	return info
+}
+
+func (m *cliModel) invalidateBannerCache() {
+	for i := range m.cells {
+		if m.cells[i].kind == cellBanner {
+			m.cells[i].cacheWidth = 0
+			m.cells[i].cachedView = ""
+		}
+	}
+}
+
+func (m *cliModel) settleBanner() {
+	m.bannerFrame = clitui.BannerMaxFrame
+	for i := range m.cells {
+		if m.cells[i].kind == cellBanner {
+			m.cells[i].done = true
+			m.cells[i].cacheWidth = 0
+			m.cells[i].cachedView = ""
+			if m.vp.ItemCount() == len(m.cells) {
+				m.vp = m.vp.ReplaceItem(i, m.renderCellCached(i))
+			}
+		}
+	}
+}

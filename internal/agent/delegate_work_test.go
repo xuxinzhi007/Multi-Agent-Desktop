@@ -181,8 +181,9 @@ func TestWorkRegistryHasCodingToolsButNoSpawnTools(t *testing.T) {
 // 以前它用主会话那份，被要求调用自己没有的 verify。
 func TestSubagentPromptsOnlyMentionAvailableTools(t *testing.T) {
 	who := identity{Name: "查调用链", ID: "sub-1"}
+	work := t.TempDir()
 
-	read := subagentSystemPrompt(who, false, "/tmp/work", nil)
+	read := subagentSystemPrompt(who, false, work, nil)
 	for _, absent := range []string{"verify", "list_notes", "edit_file", "bash"} {
 		if strings.Contains(read, absent) {
 			t.Fatalf("只读子任务的提示词不该提 %s：\n%s", absent, read)
@@ -199,7 +200,7 @@ func TestSubagentPromptsOnlyMentionAvailableTools(t *testing.T) {
 		t.Fatalf("只读子任务的工具表里应当有 repo_map：%v", names)
 	}
 
-	write := subagentSystemPrompt(who, true, "/tmp/work", nil)
+	write := subagentSystemPrompt(who, true, work, nil)
 	for _, want := range []string{"verify", "STALE_WRITE", "read_file"} {
 		if !strings.Contains(write, want) {
 			t.Fatalf("写子任务的提示词应当提到 %s：\n%s", want, write)
