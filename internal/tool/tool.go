@@ -139,7 +139,8 @@ type Registry struct {
 	// ObservDir 是观察原文的目录（会话数据目录）。非空时，被截断的输出会先
 	// 原样落盘，模型之后能用 restore_observation 取回。空则退回「裁了就没了」。
 	ObservDir string
-	// Timeout 是单次工具执行的硬上限。0 表示用默认值。
+	// Timeout 是单次工具执行的可选硬上限。0 表示不再额外加帽，
+	// 只跟父 ctx（用户取消 / 停止这一轮）走；长命令不会被默认秒数杀掉。
 	Timeout time.Duration
 }
 
@@ -156,7 +157,8 @@ type seenEntry struct {
 
 const (
 	DefaultMaxResultBytes = 8 << 10 // 8KB
-	DefaultTimeout        = 120 * time.Second
+	// DefaultTimeout 留给想显式加帽的调用方。注册表默认不再套这个上限。
+	DefaultTimeout = 120 * time.Second
 	// repeatLimit 是同一调用允许连续出现的次数。超过即拦截。
 	repeatLimit = 3
 )
@@ -175,7 +177,6 @@ func NewRegistry() *Registry {
 		seen:           map[string]*seenEntry{},
 		repeats:        map[string]int{},
 		MaxResultBytes: DefaultMaxResultBytes,
-		Timeout:        DefaultTimeout,
 	}
 }
 
@@ -348,13 +349,18 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 	}
 
 	timeout := r.Timeout
-	if timeout <= 0 {
-		timeout = DefaultTimeout
+	if slow, ok := t.(interface{ Timeout() time.Duration }); ok && slow.Timeout() > 0 {
+		if timeout <= 0 || slow.Timeout() < timeout {
+			timeout = slow.Timeout()
+		}
 	}
-	if slow, ok := t.(interface{ Timeout() time.Duration }); ok && slow.Timeout() > timeout {
-		timeout = slow.Timeout()
+	var execCtx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		execCtx, cancel = context.WithCancel(ctx)
 	}
-	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	res := t.Execute(execCtx, c.Input)

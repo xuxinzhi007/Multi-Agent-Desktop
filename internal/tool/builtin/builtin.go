@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"multi-agent-desktop/internal/diff"
@@ -32,7 +33,8 @@ type Bash struct {
 	WorkDir string
 	// ExtraDirs 是主根之外声明的工作区根；cwd 只能落在这些根或主根内。
 	ExtraDirs []string
-	// Timeout 是单条命令的硬上限。
+	// Timeout 是单条命令的可选硬上限。0（默认）表示不加帽，
+	// 命令一直跑到结束或被用户取消（Esc / Ctrl+C 停这一轮）。
 	Timeout time.Duration
 	// MaxOutput 限制 stdout+stderr 合计采集的字节数。
 	MaxOutput int
@@ -60,7 +62,8 @@ func (*Bash) Schema() json.RawMessage {
 		"properties": {
 			"command": {"type": "string"},
 			"description": {"type": "string"},
-			"cwd": {"type": "string", "description": "Working directory for this command; must be inside a declared workspace root. Defaults to the main root."}
+			"cwd": {"type": "string", "description": "Working directory for this command; must be inside a declared workspace root. Defaults to the main root."},
+			"timeout_ms": {"type": "integer", "description": "Optional cap in milliseconds. Omit to let the command run until the user cancels."}
 		},
 		"required": ["command"],
 		"additionalProperties": false
@@ -115,6 +118,7 @@ func (b *Bash) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 		Command     string `json:"command"`
 		Description string `json:"description"`
 		Cwd         string `json:"cwd"`
+		TimeoutMS   int    `json:"timeout_ms"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return tool.Fail("cannot parse arguments: %v", err)
@@ -131,10 +135,16 @@ func (b *Bash) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 	}
 
 	timeout := b.Timeout
-	if timeout <= 0 {
-		timeout = 60 * time.Second
+	if in.TimeoutMS > 0 {
+		timeout = time.Duration(in.TimeoutMS) * time.Millisecond
 	}
-	execCtx, cancel := context.WithTimeout(ctx, timeout)
+	var execCtx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		execCtx, cancel = context.WithCancel(ctx)
+	}
 	defer cancel()
 
 	cmd := proc.CommandContext(execCtx, in.Command)
@@ -154,8 +164,10 @@ func (b *Bash) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 	// 用 limitWriter 而不是 bytes.Buffer 直接接管道：
 	// 超大输出（比如 cat 一个二进制文件）会把内存吃掉
 	lw := &limitWriter{w: &buf, n: limit}
-	cmd.Stdout = lw
-	cmd.Stderr = lw
+	sw := newStreamWriter(execCtx, lw)
+	cmd.Stdout = sw
+	cmd.Stderr = sw
+	defer sw.Flush()
 
 	start := time.Now()
 	runErr := cmd.Run()
@@ -224,6 +236,55 @@ func (l *limitWriter) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	return l.w.Write(p)
+}
+
+// streamWriter 一边采集完整输出，一边把增量推给界面。
+type streamWriter struct {
+	mu      sync.Mutex
+	lim     *limitWriter
+	ctx     context.Context
+	pending []byte
+}
+
+func newStreamWriter(ctx context.Context, lim *limitWriter) *streamWriter {
+	return &streamWriter{lim: lim, ctx: ctx}
+}
+
+func (s *streamWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	before := s.lim.w.Len()
+	n, err := s.lim.Write(p)
+	if kept := s.lim.w.Len() - before; kept > 0 {
+		s.pending = append(s.pending, s.lim.w.Bytes()[before:]...)
+		s.flushLocked(false)
+	}
+	return n, err
+}
+
+func (s *streamWriter) Flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flushLocked(true)
+}
+
+func (s *streamWriter) flushLocked(all bool) {
+	if len(s.pending) == 0 {
+		return
+	}
+	if !all {
+		i := bytes.LastIndexByte(s.pending, '\n')
+		if i < 0 && len(s.pending) < 1024 {
+			return
+		}
+		if i >= 0 {
+			tool.EmitOutput(s.ctx, string(s.pending[:i+1]))
+			s.pending = append([]byte(nil), s.pending[i+1:]...)
+			return
+		}
+	}
+	tool.EmitOutput(s.ctx, string(s.pending))
+	s.pending = nil
 }
 
 // safePath 把模型给的路径解析成绝对路径，并限制在工作目录内。

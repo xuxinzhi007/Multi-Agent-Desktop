@@ -10,17 +10,22 @@ import (
 )
 
 type ApprovalReq struct {
-	ID     string
-	Tool   string
-	Title  string
-	Detail string
-	Diff   string
-	Root   string
+	ID        string
+	Tool      string
+	Title     string
+	Detail    string
+	Diff      string
+	Root      string
+	AgentID   string
+	AgentName string
+	// AgentFrom 是给用户看的申请方，例如「当前会话」或「子智能体「data-workflow 阅读」」。
+	AgentFrom string
 }
 
 type ApprovalChoice struct {
 	Allow    bool
 	Remember bool
+	Project  bool // 本项目总是允许
 	Label    string
 }
 
@@ -91,7 +96,8 @@ func (a ApprovalBar) Clear() ApprovalBar {
 func (a ApprovalBar) options() []ApprovalChoice {
 	return []ApprovalChoice{
 		{Allow: true, Remember: false, Label: "y 允许本次"},
-		{Allow: true, Remember: true, Label: "a 记住允许"},
+		{Allow: true, Remember: true, Label: "a 本会话记住"},
+		{Allow: true, Project: true, Label: "p 本项目总是允许"},
 		{Allow: false, Remember: false, Label: "n 拒绝"},
 	}
 }
@@ -130,8 +136,11 @@ func (a ApprovalBar) HandleKey(msg tea.KeyMsg) (ApprovalBar, *ApprovalChoice, bo
 		case "a", "2":
 			c := opts[1]
 			return a, &c, true
-		case "n", "3":
+		case "p", "3":
 			c := opts[2]
+			return a, &c, true
+		case "n", "4":
+			c := opts[3]
 			return a, &c, true
 		}
 	}
@@ -173,6 +182,9 @@ func (a ApprovalBar) View() string {
 		head += fmt.Sprintf("  （还有 %d 项）", len(a.queue)-1)
 	}
 	body = append(body, a.theme.Warn.Render(FitWidth(head, innerW)))
+	if who := approvalRequesterLabel(cur); who != "" {
+		body = append(body, a.theme.Accent.Render(FitWidth("   申请方："+who, innerW)))
+	}
 	if detail := strings.TrimSpace(cur.Detail); detail != "" {
 		for i, ln := range strings.Split(detail, "\n") {
 			if i >= 3 {
@@ -441,4 +453,14 @@ func (m ToolModal) View(height int) string {
 		rows = append(rows, m.theme.Border.Render("╰"+strings.Repeat("─", innerW)+"╯"))
 	}
 	return strings.Join(rows[:height], "\n")
+}
+
+func approvalRequesterLabel(req ApprovalReq) string {
+	if s := strings.TrimSpace(req.AgentFrom); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(req.AgentName); s != "" {
+		return "会话「" + s + "」"
+	}
+	return ""
 }

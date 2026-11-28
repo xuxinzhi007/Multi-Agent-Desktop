@@ -25,6 +25,7 @@ import DirectoryPicker from './DirectoryPicker'
 import { VirtualList } from './VirtualList'
 import { contextMeter, estimateTokens } from '../lib/contextMeter'
 import { previewMode } from '../lib/preview-runtime'
+import { isNearBottom, nextStickToBottom, transcriptAppendedUser } from '../lib/stickToBottom'
 
 type Props = {
   agent: Agent | null
@@ -333,7 +334,7 @@ export default function AgentView(p: Props) {
     if (programmaticScroll.current) return
     const el = scrollRef.current
     if (!el) return
-    stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+    stickToBottom.current = nextStickToBottom({ nearBottom: isNearBottom(el) })
   }
 
   const followBottom = () => {
@@ -358,13 +359,20 @@ export default function AgentView(p: Props) {
   }, [p.agent?.id])
 
   const seenAgent = useRef(p.agent?.id)
+  const seenMsgCount = useRef(p.agent?.messages?.length ?? 0)
   useEffect(() => {
-    if (seenAgent.current !== p.agent?.id) {
-      seenAgent.current = p.agent?.id
-      stickToBottom.current = true
-    }
-    const last = p.agent?.messages?.[p.agent.messages.length - 1]
-    if (last?.role === 'user') stickToBottom.current = true
+    const msgs = p.agent?.messages ?? []
+    const agentChanged = seenAgent.current !== p.agent?.id
+    const userJustSent = !agentChanged && transcriptAppendedUser(seenMsgCount.current, msgs)
+    // 流式/推理/工具过程中最后一条常常仍是 user，不能据此重新钉住，
+    // 否则用户上翻阅读时会被强制拉回底部。
+    stickToBottom.current = nextStickToBottom({
+      nearBottom: stickToBottom.current,
+      agentChanged,
+      userJustSent,
+    })
+    seenAgent.current = p.agent?.id
+    seenMsgCount.current = msgs.length
     followBottom()
   }, [p.agent?.id, p.agent?.messages.length, p.streaming, p.reasoning, p.error?.text, p.error?.after])
 

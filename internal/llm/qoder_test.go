@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -239,5 +240,46 @@ func TestQoderQuotaIncludesResourcePackage(t *testing.T) {
 	quota, err := QoderAccountStatus(context.Background(), "dt-pack")
 	if err != nil || quota != "订阅剩余 0 / 3000 credits；资源包剩余 211 / 11000 credits" {
 		t.Fatalf("quota = %q err=%v", quota, err)
+	}
+}
+
+func TestQoderRequestBodyPutsImageBytesInMessageContent(t *testing.T) {
+	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3, 4}
+	msgs := []Message{{
+		Role:    "user",
+		Content: "请结合附图分析 [Image #2]",
+		Blocks:  []Block{{ID: "shot", MIME: "image/png", Data: png}},
+	}}
+	raw, err := qoderRequestBody(qoderModel{id: "DeepSeek-V4-Pro", key: "dmodel"}, false, "", msgs, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	wireMsgs, _ := parsed["messages"].([]any)
+	if len(wireMsgs) == 0 {
+		t.Fatal("missing messages")
+	}
+	msgBlob, err := json.Marshal(wireMsgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(msgBlob)
+	b64 := base64.StdEncoding.EncodeToString(png)
+	if !strings.Contains(s, `"image_url"`) {
+		t.Fatalf("messages must carry image_url parts, not a text placeholder only: %s", s)
+	}
+	if !strings.Contains(s, b64) {
+		t.Fatalf("image bytes missing from messages content: %s", s)
+	}
+	if !strings.Contains(s, "data:image/png;base64,") {
+		t.Fatalf("expected data URL in message parts: %s", s)
+	}
+	// 顶层字段可以保留作兼容，但不能代替 messages 里的像素。
+	top, _ := parsed["image_urls"].([]any)
+	if len(top) == 0 {
+		t.Fatal("expected compatibility image_urls at request root")
 	}
 }

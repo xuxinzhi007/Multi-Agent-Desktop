@@ -200,7 +200,7 @@ type Spec struct {
 	AgentID   string   `json:"agentId,omitempty"`
 	WorkDir   string   `json:"workDir"`
 	ExtraDirs []string `json:"extraDirs,omitempty"`
-	// PermissionMode 是 ask / auto / readonly。适配器不得自行放宽这个档位。
+	// PermissionMode 是 ask / auto / full / readonly / plan。适配器不得自行放宽这个档位。
 	PermissionMode string            `json:"permissionMode,omitempty"`
 	Model          string            `json:"model,omitempty"`
 	Env            []string          `json:"env,omitempty"`

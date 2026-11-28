@@ -3,7 +3,6 @@ package main
 // cli_tui_submit.go 处理任务提交和运行中插入说明。
 
 import (
-	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/clitui"
@@ -12,6 +11,10 @@ import (
 )
 
 func (m *cliModel) submit(line string) (tea.Model, tea.Cmd) {
+	return m.submitPrompt("", line)
+}
+
+func (m *cliModel) submitPrompt(display, line string) (tea.Model, tea.Cmd) {
 	line = strings.TrimSpace(line)
 	if line == "/" {
 		m.pushSystem(slashHelp(m.cmds))
@@ -55,24 +58,17 @@ func (m *cliModel) submit(line string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	m.extractInlineImagePaths(&line)
-	blocks, imgPaths, imgErr := m.consumeDraftImages()
+	promptText, blocks, builtLabel, imgErr := m.takePromptImages(line)
 	if imgErr != nil {
 		m.pushError("图片保存失败：" + imgErr.Error())
 		m.layout()
 		return m, nil
 	}
-	promptText := line
-	if stripOnlyImageTags(promptText) == "" && len(blocks) > 0 {
-		promptText = "请结合附图分析"
-	}
-	userLabel := promptText
-	if len(blocks) > 0 {
-		if len(imgPaths) > 0 {
-			userLabel = fmt.Sprintf("[附图 ×%d · %s] %s", len(blocks), strings.Join(imgPaths, ", "), promptText)
-		} else {
-			userLabel = fmt.Sprintf("[附图 ×%d] %s", len(blocks), promptText)
-		}
+	userLabel := strings.TrimSpace(display)
+	if userLabel == "" {
+		userLabel = builtLabel
+	} else if len(blocks) > 0 {
+		userLabel = formatAttachedImageLabel(len(blocks), userLabel, m.currentModelSeesImages())
 	}
 
 	m.busy = true
@@ -107,9 +103,18 @@ func (m *cliModel) steerTurn(line string) (tea.Model, tea.Cmd) {
 		m.layout()
 		return m, nil
 	}
-	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: line, done: true})
+	promptText, blocks, userLabel, imgErr := m.takePromptImages(line)
+	if imgErr != nil {
+		m.pushError("图片保存失败：" + imgErr.Error())
+		m.layout()
+		return m, nil
+	}
+	if userLabel == "" {
+		userLabel = promptText
+	}
+	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, done: true})
 	m.rebuildViewport(true)
-	if err := m.mgr.Prompt(m.ctx, agent.PromptRequest{AgentID: m.agentID, Text: line, Ctx: m.ctx}); err != nil {
+	if err := m.mgr.Prompt(m.ctx, agent.PromptRequest{AgentID: m.agentID, Text: promptText, Blocks: blocks, Ctx: m.ctx}); err != nil {
 		m.pushError("没能插入这一轮：" + err.Error())
 	} else {
 		m.pushSystem("已并入当前这一轮。")

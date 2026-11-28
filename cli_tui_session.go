@@ -348,17 +348,19 @@ func candidateModelsForProvider(p llm.Config) []string {
 }
 
 func (m *cliModel) openModePicker() bool {
-	if m.mgr == nil || m.mgr.Approvals() == nil || m.agentID == "" {
+	if m.mgr == nil || m.mgr.Approvals() == nil {
 		return false
 	}
-	cur := m.mgr.Approvals().ModeOf(m.agentID)
+	cur := m.currentPermissionMode()
 	modes := []struct {
 		mode approval.Mode
 		hint string
 	}{
 		{approval.ModeAsk, "修改文件或执行命令前弹窗询问（推荐日常开发）"},
 		{approval.ModeAuto, "工作区内文件编辑自动放行，命令仍会询问"},
+		{approval.ModeFull, "全部放开：所有工具和命令都不再询问（危险）"},
 		{approval.ModeReadOnly, "纯只读分析，禁止任何文件修改或命令执行"},
+		{approval.ModePlan, "只阅读并给出计划，不写文件、不跑会改环境的命令"},
 	}
 	items := make([]clitui.PickerItem, 0, len(modes))
 	for _, it := range modes {

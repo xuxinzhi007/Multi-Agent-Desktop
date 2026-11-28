@@ -283,6 +283,15 @@ func WireJSON(msgs []Message) ([]byte, error) {
 	return json.Marshal(toWire(msgs, false))
 }
 
+// ProviderWireJSON 是发给指定供应商的请求体（或其中的 messages）。
+// 测试用它确认图片走的是像素，而不是 [Image #N] 这类占位符。
+func ProviderWireJSON(provider, model string, msgs []Message) ([]byte, error) {
+	if strings.EqualFold(strings.TrimSpace(provider), "qoder") {
+		return qoderRequestBody(qoderModelByID(model), false, "", msgs, nil)
+	}
+	return WireJSON(msgs)
+}
+
 func decodeImage(s string) ([]byte, error) {
 	s = strings.TrimSpace(s)
 	if i := strings.Index(s, ","); i >= 0 && strings.Contains(s[:i], "base64") {

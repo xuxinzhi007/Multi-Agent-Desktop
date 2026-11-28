@@ -162,7 +162,7 @@ func TestHeadlessPlainApprovalShowsDetailAndDiff(t *testing.T) {
 		"detail": "notes.md", "diff": subagentEditDiff, "agentName": "主对话 › 改说明",
 	})
 	got := errBuf.String()
-	for _, want := range []string{"修改 notes.md", "主对话 › 改说明", "-旧的一行", "+新的一行", "[y 允许本次 / a 本会话记住 / n 拒绝]", "当前没有交互终端，已拒绝这次审批。"} {
+	for _, want := range []string{"修改 notes.md", "主对话 › 改说明", "-旧的一行", "+新的一行", "[y 允许本次 / a 本会话记住 / p 本项目总是允许 / n 拒绝]", "当前没有交互终端，已拒绝这次审批。"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("审批提示缺少 %q：\n%s", want, got)
 		}

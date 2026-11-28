@@ -16,7 +16,7 @@ import (
 
 func TestSlashHelpGroupsCommands(t *testing.T) {
 	text := slashHelp(cliSlashCommands())
-	for _, want := range []string{"【会话】", "【上下文】", "【工作区与代码】", "【模型与权限】", "【扩展与协作】", "【帮助】", "/compact", "/mode"} {
+	for _, want := range []string{"控制面", "【会话】", "【上下文】", "【工作区与代码】", "【模型与权限】", "【扩展与协作】", "【帮助】", "/compact", "/mode", "/diff", "/undo"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("help missing %q\n%s", want, text)
 		}
@@ -208,8 +208,21 @@ func TestEmptyArgPickerIsRegistryDriven(t *testing.T) {
 	if _, ok := slashPickerKinds["/mode"]; ok {
 		t.Fatal("/mode 应交给参数补全处理")
 	}
-	if _, ok := slashArgItems(m.cmds)["/mode"]; !ok {
+	modeArgs, ok := slashArgItems(m.cmds)["/mode"]
+	if !ok {
 		t.Fatal("/mode 缺少二级候选")
+	}
+	foundFull := false
+	for _, it := range modeArgs {
+		if it.Name == "full" {
+			foundFull = true
+			if !strings.Contains(it.Hint, "危险") && !strings.Contains(it.Hint, "不再询问") {
+				t.Fatalf("/mode full 的补全说明应写出含义：%q", it.Hint)
+			}
+		}
+	}
+	if !foundFull {
+		t.Fatal("/mode 二级候选必须包含 full")
 	}
 	// 未登记的指令即使参数为空也不该拉起选择器
 	if m.tryOpenSlashPicker("/help") {
@@ -480,5 +493,23 @@ func TestMergedCommandsRemoved(t *testing.T) {
 	out := m.cmdContext()
 	if !strings.Contains(out, "估算") || !strings.Contains(out, "窗口约") {
 		t.Fatalf("/context 应包含窗口估算：\n%s", out)
+	}
+}
+
+func TestSlashHidesInternalLogsAndPlaceholders(t *testing.T) {
+	cmds := cliSlashCommands()
+	help := slashHelp(cmds)
+	for _, hidden := range []string{"/logs", "/cost", "/session", "/cd"} {
+		for _, c := range cmds {
+			if c.Name == hidden {
+				t.Fatalf("%s 不应再出现在可发现指令表里", hidden)
+			}
+		}
+		if strings.Contains(help, hidden+" ") || strings.Contains(help, hidden+"\n") || strings.Contains(help, hidden+"\t") {
+			t.Fatalf("帮助里不该再推荐 %s\n%s", hidden, help)
+		}
+	}
+	if strings.Contains(help, "/logs") {
+		t.Fatalf("帮助里不该再推荐公司内部 /logs\n%s", help)
 	}
 }

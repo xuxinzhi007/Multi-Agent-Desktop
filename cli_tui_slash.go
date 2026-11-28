@@ -67,6 +67,13 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 		m.layout()
 		return m.submit(m.cmdInitRepo())
 	case "/skills":
+		trimmed := strings.TrimSpace(arg)
+		if m.mgr != nil && trimmed != "" && trimmed != "reload" {
+			skName, extra := splitSlash(trimmed)
+			if sk, ok := m.mgr.ReadSkillFor(m.cwd, skName); ok {
+				return m.submitSkill(sk, extra)
+			}
+		}
 		out, prompt := m.cmdSkills(arg)
 		if out != "" {
 			m.pushSystem(out)
@@ -155,9 +162,8 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 			m.layout()
 			return m, nil
 		}
-		if prompt, ok := m.tryInvokeSkillSlash(name, arg); ok {
-			m.layout()
-			return m.submit(prompt)
+		if sk, extra, ok := m.tryInvokeSkillSlash(name, arg); ok {
+			return m.submitSkill(sk, extra)
 		}
 		msg := "未知指令 " + name + "，/help 看系统命令，/skills 看已发现技能，或用 /plugins init <名> 创建插件"
 		// 技能在列表里出现过、执行时却读不到：说明目录刚变过。明确说出来，
@@ -277,11 +283,9 @@ func slashArgItems(cmds []slashCmd) map[string][]clitui.SuggestItem {
 	arg["/mode"] = []clitui.SuggestItem{
 		{Name: "ask", Hint: "写文件或跑命令前询问（推荐日常）", Kind: "模式"},
 		{Name: "auto", Hint: "工作区内文件编辑自动放行，命令仍会询问", Kind: "模式"},
+		{Name: "full", Hint: "全部放开：所有工具和命令都不再询问（危险）", Kind: "模式"},
 		{Name: "readonly", Hint: "纯只读，禁止修改", Kind: "模式"},
-	}
-	arg["/logs"] = []clitui.SuggestItem{
-		{Name: "status", Hint: "查看凭证与连通状态", Kind: "子命令"},
-		{Name: "auth", Args: "<token>", Hint: "写入 devops.x2robot.com 凭证", Kind: "子命令"},
+		{Name: "plan", Hint: "只阅读并给出计划，不写文件、不跑会改环境的命令", Kind: "模式"},
 	}
 	arg["/paste"] = []clitui.SuggestItem{{Name: "clear", Hint: "清空待发送的附图", Kind: "子命令"}}
 	arg["/add-dir"] = []clitui.SuggestItem{{Name: "clear", Hint: "清空所有附加目录", Kind: "子命令"}}

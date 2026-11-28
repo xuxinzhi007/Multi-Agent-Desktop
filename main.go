@@ -1666,7 +1666,9 @@ func main() {
 	// 不限量时一次 delegate 就能把机器拖死。测试不调这个，保持不限。
 	mgr.SetMaxConcurrent(3)
 	// 写操作审批与审计：生产路径必须有，测试里不装就是放行。
-	mgr.SetApprovals(approval.New(func(event string, data any) { emit(event, data) }))
+	center := approval.New(func(event string, data any) { emit(event, data) })
+	center.SetProjectStore(approval.NewProjectStore(filepath.Join(dataDir, "project-allow.json")))
+	mgr.SetApprovals(center)
 	mgr.SetAudit(audit.Open(filepath.Join(dataDir, "audit.jsonl")))
 	mgr.SetProviders(effective.Providers)
 	// Qoder 的 access token 会自动刷新。刷新后把新 Key 写回已保存的厂商配置，

@@ -11,7 +11,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"multi-agent-desktop/internal/clitui"
-	"multi-agent-desktop/internal/llm"
 )
 
 func (m *cliModel) activityLine() string {
@@ -23,7 +22,12 @@ func (m *cliModel) activityLine() string {
 
 	var desc string
 	if m.approvals.Active() {
-		desc = "等待你确认工具权限（y/a/n）…"
+		desc = "等待你确认工具权限（y/a/p/n）…"
+		if req, ok := m.approvals.Current(); ok {
+			if who := strings.TrimSpace(req.AgentFrom); who != "" {
+				desc = "等待你确认" + who + "的工具权限（y/a/p/n）…"
+			}
+		}
 	} else if m.prepHint != "" {
 		desc = m.prepHint
 	} else {
@@ -99,7 +103,11 @@ func (m *cliModel) ensureActiveSession() error {
 		if _, ok := m.mgr.Get(m.agentID); !ok {
 			return fmt.Errorf("当前会话不存在，用 /resume 或 /new。")
 		}
-		return applyCLIModel(m.mgr, m.agentID, m.wantModel)
+		if err := applyCLIModel(m.mgr, m.agentID, m.wantModel); err != nil {
+			return err
+		}
+		m.consumePendingPermissionMode()
+		return nil
 	}
 	id, err := startCLISession(m.mgr, "", m.cwd, false, m.wantModel)
 	if err != nil {
@@ -108,9 +116,11 @@ func (m *cliModel) ensureActiveSession() error {
 		}
 		// 会话已建但 -m 没绑上：仍然记下 id，把错误交给调用方。
 		m.agentID = id
+		m.consumePendingPermissionMode()
 		return err
 	}
 	m.agentID = id
+	m.consumePendingPermissionMode()
 	return nil
 }
 
@@ -118,6 +128,9 @@ func (m *cliModel) statusLine() string {
 	view := m.sessionView()
 	modelLabel := view.ModelLabel
 	mode := view.ApprovalMode
+	if mode == "" && m.pendingMode != "" {
+		mode = string(m.pendingMode)
+	}
 	parts := []string{shortPath(m.cwd), modelLabel}
 	if mode != "" {
 		parts = append(parts, mode)
@@ -132,7 +145,7 @@ func (m *cliModel) statusLine() string {
 	if m.vp.HasSelection() {
 		selTxt := m.vp.SelectedText()
 		parts = append([]string{fmt.Sprintf("已选中 %d 字（Ctrl+C / y 复制 · Esc 取消）", utf8.RuneCountInString(selTxt))}, parts...)
-	} else if m.copyNotice != "" && time.Now().Before(m.copyNoticeUntil) {
+	} else if m.copyNotice != "" && time.Now().Before(m.copyNoticeUntil) && m.prominentNotice() == "" {
 		parts = append([]string{m.copyNotice}, parts...)
 	}
 	left := strings.Join(parts, "  ·  ")
@@ -161,6 +174,9 @@ func (m *cliModel) currentBannerInfo() clitui.BannerInfo {
 		Mode:      view.ApprovalMode,
 		ExtraDirs: view.ExtraDirs,
 	}
+	if info.Mode == "" && m.pendingMode != "" {
+		info.Mode = string(m.pendingMode)
+	}
 	if info.Mode == "" {
 		info.Mode = "ask"
 	}
@@ -170,13 +186,6 @@ func (m *cliModel) currentBannerInfo() clitui.BannerInfo {
 	cfg := view.Model
 	if (cfg.Provider == "llamacpp" || cfg.Provider == "ollama") && !probeLocalEndpoint(cfg.BaseURL, 40*time.Millisecond) {
 		info.Warning = fmt.Sprintf("本地模型 %s 未启动，按 Ctrl+K 切换可用模型", cfg.BaseURL)
-	}
-	if cfg.Provider == llm.DoubaoCLIProvider {
-		if info.Mode != "" {
-			info.Mode += "（不受权限模式控制）"
-		} else {
-			info.Mode = "不受权限模式控制"
-		}
 	}
 	return info
 }

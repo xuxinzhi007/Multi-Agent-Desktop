@@ -75,6 +75,20 @@ func runtimeEventFromLoop(ev loop.Event) (rt.Event, bool) {
 			Status: rt.ToolRunning,
 			Input:  input,
 		}}, true
+	case "tool.output":
+		id, name := "", ev.Tool
+		if ev.Call != nil {
+			id, name = ev.Call.ID, ev.Call.Name
+		}
+		if id == "" {
+			id = fmt.Sprintf("%s#%d", name, ev.Iter)
+		}
+		return rt.Event{Kind: rt.KindToolUpdated, Tool: &rt.Tool{
+			ID:     id,
+			Name:   name,
+			Status: rt.ToolRunning,
+			Output: ev.Content,
+		}}, true
 	case "tool.end":
 		id, name := "", ev.Tool
 		if ev.Call != nil {

@@ -138,3 +138,52 @@ func TestMessagesExtendRequiresPrefix(t *testing.T) {
 		t.Fatal("longer prefix should extend")
 	}
 }
+
+func TestAskAgentEmitsSubtaskProgressEvents(t *testing.T) {
+	m, rec := newCollectingManager()
+	t.Cleanup(m.drainTest)
+	parent := m.Create("p", "主会话", "统筹")
+	child := m.create("c", "data-workflow 阅读", "阅读", parent.ID)
+	child.mu.Lock()
+	child.Backend = "mock"
+	child.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res := (&askAgentTool{m: m, fromID: parent.ID}).Execute(ctx, mustAsk("data-workflow 阅读", "阅读仓库结构"))
+	if res.Status != tool.StatusOK {
+		t.Fatalf("ask: status=%s content=%s", res.Status, res.Content)
+	}
+
+	evs := rec.named("agent.subtask")
+	var phases []string
+	var sawName, sawTask bool
+	for _, e := range evs {
+		ph, _ := e.payload["phase"].(string)
+		phases = append(phases, ph)
+		if ph == "batch_start" {
+			if pid, _ := e.payload["parentId"].(string); pid != parent.ID {
+				t.Fatalf("batch_start parentId=%q, want %q", pid, parent.ID)
+			}
+			items, _ := e.payload["items"].([]any)
+			if len(items) != 1 {
+				t.Fatalf("batch_start items=%v", items)
+			}
+			it, _ := items[0].(map[string]any)
+			if it["childId"] != child.ID || it["name"] != "data-workflow 阅读" {
+				t.Fatalf("batch_start item=%v", it)
+			}
+			if act, _ := it["activity"].(string); strings.Contains(act, "阅读仓库结构") {
+				sawTask = true
+			}
+			sawName = true
+		}
+	}
+	joined := strings.Join(phases, ",")
+	if !strings.Contains(joined, "batch_start") || !strings.Contains(joined, "child_done") || !strings.Contains(joined, "batch_done") {
+		t.Fatalf("ask_agent 应发出与 delegate 相同的子任务阶段，实际 %v", phases)
+	}
+	if !sawName || !sawTask {
+		t.Fatalf("batch_start 应带上子智能体名字和任务：%+v", evs)
+	}
+}

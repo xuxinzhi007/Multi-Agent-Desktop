@@ -67,6 +67,12 @@ func (t *askAgentTool) Execute(ctx context.Context, raw json.RawMessage) tool.Re
 	defer t.m.endAsk(t.fromID)
 	t.adoptCallerDir(target)
 
+	started := time.Now()
+	batchID := t.m.emitAskSubtaskStart(t.fromID, target, in.Task)
+	finish := func(status, summary string) {
+		t.m.emitAskSubtaskFinish(t.fromID, batchID, target.ID, status, summary, time.Since(started))
+	}
+
 	// 本轮边界：必须在入队前记下目标的历史长度。
 	//
 	// 只扫全量历史的最后一条 assistant 是错的：目标本轮如果失败
@@ -76,15 +82,18 @@ func (t *askAgentTool) Execute(ctx context.Context, raw json.RawMessage) tool.Re
 	// 状态还是 OK —— 调用方拿着旧答案继续干活，看不出任何异常。
 	out := &promptOutcome{done: make(chan struct{})}
 	if err := t.m.Prompt(ctx, PromptRequest{AgentID: target.ID, Text: in.Task, Done: out.done, outcome: out, Ctx: ctx}); err != nil {
+		finish("error", err.Error())
 		return tool.Fail("无法把任务交给 %s：%v", in.Name, err)
 	}
 	select {
 	case <-ctx.Done():
 		target.stop()
+		finish("error", "等待被取消或超时")
 		return tool.Fail("%s 异常结束：等待被取消或超时", in.Name)
 	case <-out.done:
 	}
 	if out.err != "" {
+		finish("error", out.err)
 		if llm.IsContextOverflow(out.err) {
 			return tool.Fail("%s 的上下文装不下这一轮，已经试过压缩。请缩短任务后再问，不要把原始报错转给别的会话。", in.Name)
 		}
@@ -93,6 +102,11 @@ func (t *askAgentTool) Execute(ctx context.Context, raw json.RawMessage) tool.Re
 		}
 		return tool.Fail("%s 异常结束：%s", in.Name, out.err)
 	}
+	sum := strings.TrimSpace(out.text)
+	if i := strings.Index(sum, "\n"); i >= 0 {
+		sum = strings.TrimSpace(sum[:i])
+	}
+	finish("ok", sum)
 	return tool.OK(in.Name + "：\n" + out.text)
 }
 
@@ -295,4 +309,59 @@ func (t *createAgentTool) Execute(ctx context.Context, raw json.RawMessage) tool
 func mustAsk(name, task string) json.RawMessage {
 	b, _ := json.Marshal(map[string]string{"name": name, "task": task})
 	return b
+}
+
+func (m *Manager) emitAskSubtaskStart(parentID string, child *Agent, task string) string {
+	if m == nil || child == nil || parentID == "" {
+		return ""
+	}
+	batchID := fmt.Sprintf("ask-%s-%d", child.ID, time.Now().UnixNano())
+	sn := child.Snapshot()
+	activity := strings.TrimSpace(task)
+	if i := strings.Index(activity, "\n"); i >= 0 {
+		activity = strings.TrimSpace(activity[:i])
+	}
+	if activity == "" {
+		activity = "正在执行任务…"
+	}
+	m.emit("agent.subtask", map[string]any{
+		"parentId": parentID,
+		"batchId":  batchID,
+		"phase":    "batch_start",
+		"items": []any{map[string]any{
+			"childId":  child.ID,
+			"name":     sn.Name,
+			"role":     sn.Role,
+			"status":   "running",
+			"activity": activity,
+		}},
+	})
+	return batchID
+}
+
+func (m *Manager) emitAskSubtaskFinish(parentID, batchID, childID, status, summary string, dur time.Duration) {
+	if m == nil || parentID == "" {
+		return
+	}
+	if status == "" {
+		status = "ok"
+	}
+	sum := strings.TrimSpace(summary)
+	if i := strings.Index(sum, "\n"); i >= 0 {
+		sum = strings.TrimSpace(sum[:i])
+	}
+	m.emit("agent.subtask", map[string]any{
+		"parentId":   parentID,
+		"batchId":    batchID,
+		"phase":      "child_done",
+		"childId":    childID,
+		"status":     status,
+		"durationMs": dur.Milliseconds(),
+		"summary":    sum,
+	})
+	m.emit("agent.subtask", map[string]any{
+		"parentId": parentID,
+		"batchId":  batchID,
+		"phase":    "batch_done",
+	})
 }

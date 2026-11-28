@@ -274,6 +274,54 @@ func TestModeAutoAllowsInRootFileEditButNotBash(t *testing.T) {
 	<-done
 }
 
+func TestModeFullAllowsWritesAndCommandsWithoutPrompt(t *testing.T) {
+	dir := t.TempDir()
+	rec := &recorder{}
+	c := New(rec.emit)
+	c.SetMode("a1", ModeFull)
+	c.SetRoots("a1", dir, nil)
+
+	ok, why := c.Approve(context.Background(), "a1", "A", fileCall("write_file", "a.txt"))
+	if !ok || why != "" {
+		t.Fatalf("full 下写文件应当直接放行：%v %q", ok, why)
+	}
+
+	ok, why = c.Approve(context.Background(), "a1", "A", tool.Call{Name: "bash", Input: []byte(`{"command":"mkdir tmp-out"}`)})
+	if !ok || why != "" {
+		t.Fatalf("full 下会改环境的命令应当直接放行：%v %q", ok, why)
+	}
+	if rec.count("tool.approval") != 0 {
+		t.Fatalf("full 不该发审批卡：%v", rec.events)
+	}
+
+	// shellguard 仍拦截高危命令，这不是审批询问。
+	ok, why = c.Approve(context.Background(), "a1", "A", tool.Call{Name: "bash", Input: []byte(`{"command":"rm -rf /"}`)})
+	if ok || !strings.Contains(why, "operation blocked by policy") {
+		t.Fatalf("full 仍应拦截高危命令：ok=%v why=%q", ok, why)
+	}
+	if rec.count("tool.approval") != 0 {
+		t.Fatalf("被 shellguard 拦截时也不该挂卡：%v", rec.events)
+	}
+}
+
+func TestModeCycleOrderIncludesFull(t *testing.T) {
+	want := []Mode{ModeAsk, ModeAuto, ModeFull, ModeReadOnly, ModePlan}
+	if got := CycleModes(); len(got) != len(want) {
+		t.Fatalf("CycleModes=%v want %v", got, want)
+	}
+	for i, m := range want {
+		if got := CycleModes()[i]; got != m {
+			t.Fatalf("CycleModes[%d]=%q want %q", i, got, m)
+		}
+	}
+	if NextMode(ModeAsk) != ModeAuto || NextMode(ModeAuto) != ModeFull || NextMode(ModeFull) != ModeReadOnly {
+		t.Fatalf("升档顺序不对：ask→%s auto→%s full→%s", NextMode(ModeAsk), NextMode(ModeAuto), NextMode(ModeFull))
+	}
+	if NextMode(ModeReadOnly) != ModePlan || NextMode(ModePlan) != ModeAsk {
+		t.Fatalf("降档回环不对：readonly→%s plan→%s", NextMode(ModeReadOnly), NextMode(ModePlan))
+	}
+}
+
 func TestModeReadOnlyRejectsImmediately(t *testing.T) {
 	c := New(nil)
 	c.SetMode("a1", ModeReadOnly)
@@ -399,6 +447,13 @@ func TestUnknownModeFallsBackToAuto(t *testing.T) {
 	c.SetMode("a3", ModeReadOnly)
 	if got := c.ModeOf("a3"); got != ModeReadOnly {
 		t.Fatalf("显式存的 readonly 必须保持 readonly，实际 %q", got)
+	}
+	c.SetMode("a4", ModeFull)
+	if got := c.ModeOf("a4"); got != ModeFull {
+		t.Fatalf("显式存的 full 必须保持 full，实际 %q", got)
+	}
+	if ParseMode("FULL") != ModeFull || ParseMode("full") != ModeFull {
+		t.Fatal("ParseMode 应认识 full")
 	}
 }
 

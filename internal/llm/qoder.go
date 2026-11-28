@@ -412,7 +412,14 @@ func qoderRequestBodyWithSession(model qoderModel, thinking bool, effort, sessio
 			}
 			imageURLs = append(imageURLs, dataURL(b))
 		}
-		item := map[string]any{"role": m.Role, "content": m.Content}
+		// 图片必须写进 messages[].content 的 image_url 段（和 OpenAI 一样）。
+		// 只放顶层 image_urls / chat_context.imageUrls 时，上游常常丢掉像素，
+		// 模型就只会看到正文里的 [Image #N] 占位符。
+		content := wireContent(m)
+		if (content == nil || content == "") && len(m.ToolCalls) > 0 {
+			content = " "
+		}
+		item := map[string]any{"role": m.Role, "content": content}
 		if m.Role == "user" && m.Content != "" {
 			lastUser = m.Content
 		}
@@ -435,9 +442,6 @@ func qoderRequestBodyWithSession(model qoderModel, thinking bool, effort, sessio
 				})
 			}
 			item["tool_calls"] = calls
-			if m.Content == "" {
-				item["content"] = " "
-			}
 		}
 		wire = append(wire, item)
 	}

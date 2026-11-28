@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -161,7 +162,14 @@ func (m *cliModel) visibleDraftImages() []draftImage {
 }
 
 func (m *cliModel) draftImagesHeight() int {
-	return len(m.visibleDraftImages())
+	n := len(m.visibleDraftImages())
+	if n == 0 {
+		return 0
+	}
+	if m.imageVisionWarning() != "" {
+		return n + 1
+	}
+	return n
 }
 
 func (m *cliModel) draftAttachmentStartY() int {
@@ -169,7 +177,7 @@ func (m *cliModel) draftAttachmentStartY() int {
 	if h == 0 || m.toolModal.Open() {
 		return -1
 	}
-	return m.height - 1 - m.input.Height() - h
+	return m.height - 1 - m.input.Height() - m.prominentNoticeHeight() - h
 }
 
 func (m *cliModel) draftImagesView() string {
@@ -177,23 +185,44 @@ func (m *cliModel) draftImagesView() string {
 	if len(vis) == 0 {
 		return ""
 	}
-	pathStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("75"))
+	chipStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("219")).Bold(true)
+	metaStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("250"))
+	warnStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 	delStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("203")).Bold(true)
-	rows := make([]string, 0, len(vis))
+	rows := make([]string, 0, len(vis)+1)
 	for _, img := range vis {
 		closeBtn := " [×] "
 		closeW := lipgloss.Width(closeBtn)
 		kb := max(1, len(img.data)/1024)
-		prefix := fmt.Sprintf(" 📎 图片 #%d · ", img.id)
-		suffix := fmt.Sprintf(" (%dKB)", kb)
-		availPathW := m.width - closeW - lipgloss.Width(prefix) - lipgloss.Width(suffix)
-		dispPath := elidePathMiddle(img.path, max(12, availPathW))
-		leftPlain := fitWidth(prefix+dispPath+suffix, max(12, m.width-closeW))
-		leftStyled := pathStyle.Render(leftPlain)
-		gap := max(0, m.width-lipgloss.Width(leftStyled)-closeW)
-		rows = append(rows, leftStyled+strings.Repeat(" ", gap)+delStyle.Render(closeBtn))
+		kind := mimeShortName(img.mime)
+		// 终端往往画不出缩略图像素（尤其是 Windows Terminal），用可辨认的附图条，
+		// 而不是把本地路径当作“已附图”。像素走发送路径，不靠这条文字。
+		prefix := chipStyle.Render(fmt.Sprintf(" 🖼  附图 #%d", img.id))
+		meta := metaStyle.Render(fmt.Sprintf("  ·  %s  ·  %dKB  ·  将发送图片字节", kind, kb))
+		left := prefix + meta
+		if lipgloss.Width(left) > max(12, m.width-closeW) {
+			left = chipStyle.Render(fitWidth(fmt.Sprintf("🖼 附图 #%d  %s  %dKB", img.id, kind, kb), max(12, m.width-closeW)))
+		}
+		gap := max(0, m.width-lipgloss.Width(left)-closeW)
+		rows = append(rows, left+strings.Repeat(" ", gap)+delStyle.Render(closeBtn))
+	}
+	if w := m.imageVisionWarning(); w != "" {
+		rows = append(rows, warnStyle.Render(fitWidth(" ⚠ "+w, max(12, m.width))))
 	}
 	return strings.Join(rows, "\n")
+}
+
+func mimeShortName(mime string) string {
+	switch strings.ToLower(strings.TrimSpace(mime)) {
+	case "image/jpeg":
+		return "JPEG"
+	case "image/gif":
+		return "GIF"
+	case "image/webp":
+		return "WEBP"
+	default:
+		return "PNG"
+	}
 }
 
 func elidePathMiddle(p string, maxW int) string {
@@ -241,20 +270,23 @@ func (m *cliModel) handleDraftAttachmentMouse(msg tea.MouseMsg) bool {
 	return true
 }
 
-func (m *cliModel) handleCtrlVPaste() {
-	if fp, ferr := readClipboardImageFile(); ferr == nil && fp != "" {
-		if raw, mime, absPath, rerr := readLocalImageFileResolved(fp, m.cwd); rerr == nil {
-			if _, aerr := m.attachDraftImage(absPath, mime, raw, true); aerr != nil {
-				m.pushError(aerr.Error())
-			}
-			return
-		}
+func isClipboardImageHotkey(msg tea.KeyMsg) bool {
+	switch msg.String() {
+	case "ctrl+v", "alt+v", "shift+insert", "shift+ins":
+		return true
+	default:
+		return false
 	}
-	raw, mime, err := readClipboardImage()
-	if err == nil && len(raw) > 0 {
-		if _, aerr := m.attachDraftImage("", mime, raw, true); aerr != nil {
-			m.pushError(aerr.Error())
-		}
+}
+
+func (m *cliModel) handleClipboardPaste(trigger string) {
+	if m.tryAttachClipboardImage() {
+		return
+	}
+	// Alt+V 是给 Windows Terminal 截走 Ctrl+V 时用的贴图键，不要把 'v' 写进输入框。
+	if trigger == "alt+v" {
+		m.copyNotice = "剪贴板里没有图片。Windows Terminal 常会截走 Ctrl+V，请先截图再按 Alt+V。若快捷键仍到不了本程序，再用 /paste 备用。"
+		m.copyNoticeUntil = time.Now().Add(5 * time.Second)
 		return
 	}
 	if txt, terr := clipboard.ReadAll(); terr == nil && txt != "" {
@@ -266,14 +298,108 @@ func (m *cliModel) handleCtrlVPaste() {
 	}
 }
 
-func (m *cliModel) interceptKeyPasteImagePaths(msg tea.KeyMsg) bool {
+func (m *cliModel) tryAttachClipboardImage() bool {
+	if fp, ferr := readClipboardImageFile(); ferr == nil && fp != "" {
+		if raw, mime, absPath, rerr := readLocalImageFileResolved(fp, m.cwd); rerr == nil {
+			img, aerr := m.attachDraftImage(absPath, mime, raw, true)
+			if aerr != nil {
+				m.pushError(aerr.Error())
+				return true
+			}
+			m.noticeDraftImageAttached(img)
+			return true
+		}
+	}
+	raw, mime, err := readClipboardImage()
+	if err == nil && len(raw) > 0 {
+		img, aerr := m.attachDraftImage("", mime, raw, true)
+		if aerr != nil {
+			m.pushError(aerr.Error())
+			return true
+		}
+		m.noticeDraftImageAttached(img)
+		return true
+	}
+	return false
+}
+
+func (m *cliModel) noticeDraftImageAttached(img draftImage) {
+	kb := max(1, len(img.data)/1024)
+	msg := fmt.Sprintf("已附加附图 #%d（%s · %dKB），将把图片字节发给模型", img.id, mimeShortName(img.mime), kb)
+	if w := m.imageVisionWarning(); w != "" {
+		msg += "。" + w
+	}
+	m.copyNotice = msg
+	m.copyNoticeUntil = time.Now().Add(4 * time.Second)
+}
+
+func (m *cliModel) interceptBracketedImagePaste(msg tea.KeyMsg) bool {
 	if msg.Type != tea.KeyRunes {
 		return false
 	}
 	if !msg.Paste && len(msg.Runes) < 5 {
 		return false
 	}
-	return m.tryAttachPastedPathChunk(string(msg.Runes))
+	chunk := string(msg.Runes)
+	if m.tryAttachPastedPathChunk(chunk) {
+		return true
+	}
+	if raw, mime, ok := pastedImageBytes(chunk); ok {
+		img, aerr := m.attachDraftImage("", mime, raw, true)
+		if aerr != nil {
+			m.pushError(aerr.Error())
+			return true
+		}
+		m.noticeDraftImageAttached(img)
+		return true
+	}
+	// Windows Terminal <1.25 在剪贴板只有图时，可能只送来一段空的 bracketed paste。
+	// 1.25+ 常常什么都不发，这时要靠 Alt+V。空粘贴出现时主动读一次系统剪贴板。
+	if msg.Paste && (strings.TrimSpace(chunk) == "" || looksLikeImagePastePayload(chunk)) {
+		if m.tryAttachClipboardImage() {
+			return true
+		}
+		if strings.TrimSpace(chunk) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func pastedImageBytes(chunk string) ([]byte, string, bool) {
+	trimmed := strings.TrimSpace(chunk)
+	if strings.HasPrefix(trimmed, "data:image/") {
+		if raw, err := decodeCLIImageDataURL(trimmed); err == nil {
+			if mime := sniffCLIImageMIME(raw); mime != "" {
+				return raw, mime, true
+			}
+		}
+	}
+	raw := []byte(chunk)
+	if mime := sniffCLIImageMIME(raw); mime != "" {
+		return raw, mime, true
+	}
+	return nil, "", false
+}
+
+func looksLikeImagePastePayload(s string) bool {
+	if strings.HasPrefix(strings.TrimSpace(s), "data:image/") {
+		return true
+	}
+	if sniffCLIImageMIME([]byte(s)) != "" {
+		return true
+	}
+	raw := []byte(s)
+	if len(raw) < 32 {
+		return false
+	}
+	nonprint := 0
+	for _, b := range raw {
+		if b < 0x09 || (b > 0x0d && b < 0x20) {
+			nonprint++
+		}
+	}
+	return nonprint*4 > len(raw)
 }
 
 func (m *cliModel) tryAttachPastedPathChunk(chunk string) bool {
@@ -405,7 +531,7 @@ func (m *cliModel) cmdPaste(arg string) string {
 		if err != nil {
 			return err.Error()
 		}
-		return fmt.Sprintf("已附加图片 #%d：%s（%d KB）", img.id, img.path, max(1, len(raw)/1024))
+		return m.pasteAttachedMessage(img)
 	}
 	if fp, ferr := readClipboardImageFile(); ferr == nil && fp != "" {
 		if raw, mime, absPath, rerr := readLocalImageFileResolved(fp, m.cwd); rerr == nil {
@@ -413,18 +539,28 @@ func (m *cliModel) cmdPaste(arg string) string {
 			if aerr != nil {
 				return aerr.Error()
 			}
-			return fmt.Sprintf("已从剪贴板附加图片 #%d：%s（%d KB）", img.id, img.path, max(1, len(raw)/1024))
+			return m.pasteAttachedMessage(img)
 		}
 	}
 	raw, mime, err := readClipboardImage()
 	if err != nil {
-		return "剪贴板中没有可用图片（支持截图后按 Ctrl+V、Cmd+V 粘贴图片路径，或 /paste <图片路径>）。"
+		return "剪贴板中没有可用图片。请先截图，再按 Alt+V 粘贴（Windows Terminal 常会截走 Ctrl+V）。若终端放行，Ctrl+V 或直接粘贴也可。/paste 只是快捷键到不了本程序时的备用，也可 /paste <图片路径>。"
 	}
 	img, aerr := m.attachDraftImage("", mime, raw, true)
 	if aerr != nil {
 		return aerr.Error()
 	}
-	return fmt.Sprintf("已保存并附加截图 #%d：%s（%d KB）", img.id, img.path, max(1, len(raw)/1024))
+	return m.pasteAttachedMessage(img)
+}
+
+func (m *cliModel) pasteAttachedMessage(img draftImage) string {
+	kb := max(1, len(img.data)/1024)
+	msg := fmt.Sprintf("已附加附图 #%d（%s · %dKB）。将把图片字节发给模型，不会只发占位符。", img.id, mimeShortName(img.mime), kb)
+	if w := m.imageVisionWarning(); w != "" {
+		msg += " " + w
+	}
+	m.noticeDraftImageAttached(img)
+	return msg
 }
 
 func (m *cliModel) consumeDraftImages() ([]llm.Block, []string, error) {
@@ -441,6 +577,9 @@ func (m *cliModel) consumeDraftImages() ([]llm.Block, []string, error) {
 	blocks := make([]llm.Block, 0, len(m.draftImages))
 	paths := make([]string, 0, len(m.draftImages))
 	for _, img := range m.draftImages {
+		if len(img.data) == 0 {
+			return nil, nil, fmt.Errorf("附图 #%d 没有像素数据，未发送（不会只用 [Image #%d] 占位符冒充）", img.id, img.id)
+		}
 		id, err := llm.SaveImage(imgDir, img.mime, img.data)
 		if err != nil {
 			return nil, nil, err
@@ -456,6 +595,84 @@ func (m *cliModel) consumeDraftImages() ([]llm.Block, []string, error) {
 	}
 	m.draftImages = nil
 	return blocks, paths, nil
+}
+
+func (m *cliModel) takePromptImages(line string) (promptText string, blocks []llm.Block, userLabel string, err error) {
+	m.extractInlineImagePaths(&line)
+	blocks, _, err = m.consumeDraftImages()
+	if err != nil {
+		return "", nil, "", err
+	}
+	promptText = strings.TrimSpace(stripOnlyImageTags(line))
+	if promptText == "" && len(blocks) > 0 {
+		promptText = "请结合附图分析"
+	}
+	userLabel = promptText
+	if len(blocks) > 0 {
+		userLabel = formatAttachedImageLabel(len(blocks), promptText, m.currentModelSeesImages())
+	}
+	return promptText, blocks, userLabel, nil
+}
+
+func formatAttachedImageLabel(n int, promptText string, sees bool) string {
+	head := fmt.Sprintf("🖼 附图 ×%d（将发送图片字节）", n)
+	if !sees {
+		head = fmt.Sprintf("🖼 附图 ×%d（将发送图片字节；当前模型未确认能看图，若上游拒收会在回复里说明）", n)
+	}
+	promptText = strings.TrimSpace(promptText)
+	if promptText == "" {
+		return head
+	}
+	return head + "\n" + promptText
+}
+
+func (m *cliModel) currentLLM() llm.Config {
+	if m == nil || m.mgr == nil || m.agentID == "" {
+		return llm.Config{}
+	}
+	a, ok := m.mgr.Get(m.agentID)
+	if !ok {
+		return llm.Config{}
+	}
+	return a.EffectiveLLM(m.mgr)
+}
+
+func (m *cliModel) currentModelSeesImages() bool {
+	cfg := m.currentLLM()
+	return llm.SeesImages(cfg.Provider, cfg.Model)
+}
+
+func (m *cliModel) imageVisionWarning() string {
+	if len(m.draftImages) == 0 {
+		return ""
+	}
+	cfg := m.currentLLM()
+	if cfg.Provider == "" && cfg.Model == "" {
+		return ""
+	}
+	if llm.SeesImages(cfg.Provider, cfg.Model) {
+		return ""
+	}
+	name := strings.TrimSpace(cfg.Model)
+	if name == "" {
+		name = cfg.Provider
+	}
+	return fmt.Sprintf("当前模型 %s 未确认能看图。仍会把图片字节发出去，不会只发占位符；若模型或接口拒收，会在回复里说明。", name)
+}
+
+func decodeCLIImageDataURL(s string) ([]byte, error) {
+	s = strings.TrimSpace(s)
+	if i := strings.Index(s, ","); i >= 0 && strings.Contains(s[:i], "base64") {
+		s = s[i+1:]
+	}
+	raw, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		raw, err = base64.RawStdEncoding.DecodeString(s)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 // extractInlineImagePaths 支持用户在文本中直接混输图片路径（如 `帮我看下 /tmp/err.png 为什么报错`）。
@@ -577,6 +794,11 @@ func sniffCLIImageMIME(raw []byte) string {
 }
 
 func defaultReadClipboardImageFile() (string, error) {
+	if runtime.GOOS == "windows" {
+		if fp, err := readWindowsClipboardImageFile(); err == nil && fp != "" {
+			return fp, nil
+		}
+	}
 	if runtime.GOOS == "darwin" {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer cancel()
@@ -610,6 +832,8 @@ func defaultReadClipboardImage() ([]byte, string, error) {
 	defer cancel()
 
 	switch runtime.GOOS {
+	case "windows":
+		return readWindowsClipboardImage()
 	case "darwin":
 		if p, err := exec.LookPath("pngpaste"); err == nil {
 			if out, rerr := exec.CommandContext(ctx, p, "-").Output(); rerr == nil {

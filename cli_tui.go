@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -37,6 +38,33 @@ type cliTurnDone struct {
 }
 
 type cliTickMsg time.Time
+
+// uiPump 把后台命令的增量输出送进 bubbletea，避免模型值拷贝丢掉发送函数。
+type uiPump struct {
+	mu sync.Mutex
+	fn func(tea.Msg)
+}
+
+func (p *uiPump) Set(fn func(tea.Msg)) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.fn = fn
+	p.mu.Unlock()
+}
+
+func (p *uiPump) Send(msg tea.Msg) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	fn := p.fn
+	p.mu.Unlock()
+	if fn != nil {
+		fn(msg)
+	}
+}
 
 type slashCmd struct {
 	Name  string
@@ -69,11 +97,10 @@ func cliSlashCommands() []slashCmd {
 		{Name: "/name", Args: "<名字>", Hint: "修改当前会话名称", Group: "会话"},
 		{Name: "/model", Args: "[provider/model]", Hint: "交互式切换提供商与模型（同 Ctrl+K）", Group: "模型与权限"},
 		{Name: "/add-dir", Args: "[目录|-|clear]", Hint: "把另一个目录挂进当前会话（额外工作区根）", Group: "工作区与代码"},
-		{Name: "/mode", Args: "[ask|auto|readonly]", Hint: "交互式切换写操作审批模式（同 Shift+Tab）", Group: "模型与权限"},
+		{Name: "/mode", Args: "[ask|auto|full|readonly|plan]", Hint: "切换审批模式：谨慎 / 自动 / 全部放开 / 只读 / 计划（同 Shift+Tab）", Group: "模型与权限"},
 		{Name: "/agents", Hint: "查看当前主对话协助的子智能体状态", Group: "扩展与协作"},
-		{Name: "/logs", Args: "[status|auth <token>|查询条件]", Hint: "查询 ACK 服务日志或管理 devops.x2robot.com 凭证", Group: "工作区与代码"},
 		{Name: "/plugins", Args: "[reload|init <名>]", Hint: "查看、热重载或新建可执行插件", Group: "扩展与协作"},
-		{Name: "/paste", Args: "[图片路径|clear]", Hint: "粘贴剪贴板截图或本地图片为视觉附件（同 Ctrl+V）", Group: "工作区与代码"},
+		{Name: "/paste", Args: "[图片路径|clear]", Hint: "备用贴图：快捷键到不了时再读剪贴板或指定路径（首选 Ctrl+V / Alt+V）", Group: "工作区与代码"},
 		{Name: "/think", Hint: "展开或折叠思考过程全文（同 Ctrl+T）", Group: "上下文"},
 		{Name: "/tools", Hint: "打开工具与改动详情（同 Ctrl+O）", Group: "扩展与协作"},
 		{Name: "/copy", Args: "[序号]", Hint: "复制最近回复或第 N 段代码", Group: "上下文"},
@@ -93,7 +120,7 @@ func slashHelp(cmds []slashCmd) string {
 		groups[g] = append(groups[g], c)
 	}
 	var b strings.Builder
-	b.WriteString("指令（输入 `/` 后用 ↑↓ 选择 · 直接敲字符过滤 · Tab 补全 · `!<命令>` 直跑本地 Shell · `/<技能名>` 激活技能）\n")
+	b.WriteString("控制面  /mode  /diff  /undo  /resume  /compact  /status  /new  /model  /stop  /quit\n指令（输入 `/` 后用 ↑↓ 选择 · 直接敲字符过滤 · Tab 补全 · `!<命令>` 直跑本地 Shell · `/<技能名>` 激活技能）\n")
 	for _, g := range slashGroupOrder {
 		items, ok := groups[g]
 		if !ok {
@@ -101,7 +128,7 @@ func slashHelp(cmds []slashCmd) string {
 		}
 		writeSlashGroup(&b, g, items)
 	}
-	b.WriteString("\n快捷键  Enter 发送 · Shift+Tab 切权限 · Ctrl+K 切模型 · Ctrl+T 展开思考 · Ctrl+O 工具详情 · Ctrl+C/y 复制选中 · Esc 停止")
+	b.WriteString("\n快捷键  Enter 发送 · Shift+Tab 切权限 · Ctrl+K 切模型 · Ctrl+V / Alt+V 贴图 · Ctrl+T 展开思考 · Ctrl+O 工具详情 · Ctrl+C/y 复制选中 · Esc 停止")
 	return b.String()
 }
 
@@ -183,6 +210,7 @@ var spinFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"
 
 type cliModel struct {
 	mgr             *agent.Manager
+	uiPump          *uiPump
 	plugins         *plugin.Manager
 	agentID         string
 	ctx             context.Context
@@ -225,6 +253,7 @@ type cliModel struct {
 	pathCache       []clitui.SuggestItem
 	starter         string
 	wantModel       string
+	pendingMode     approval.Mode
 	quitArmed       bool
 	quitArmedAt     time.Time
 }
@@ -240,6 +269,7 @@ func newCLIModel(ctx context.Context, mgr *agent.Manager, agentID, cwd string, r
 	items := slashSuggestItems(cmds)
 	m := &cliModel{
 		mgr:       mgr,
+		uiPump:    &uiPump{},
 		plugins:   plugMgr,
 		agentID:   agentID,
 		ctx:       ctx,
@@ -548,7 +578,7 @@ func (m *cliModel) plainTranscript() string {
 			info := m.currentBannerInfo()
 			fmt.Fprintf(&b, "[欢迎] %s  %s\n", info.WorkDir, info.Model)
 		case cellUser:
-			fmt.Fprintf(&b, "你\n%s\n", c.raw)
+			fmt.Fprintf(&b, "你\n%s\n", visibleUserTranscript(c.raw))
 		case cellAssistant, cellSystem:
 			fmt.Fprintf(&b, "%s\n", c.raw)
 		case cellThink:
@@ -597,7 +627,7 @@ func (m *cliModel) renderCell(c transcriptCell) string {
 		bar := m.theme.UserBar.Render("▎ ")
 		var lines []string
 		lines = append(lines, head)
-		for _, ln := range strings.Split(c.raw, "\n") {
+		for _, ln := range strings.Split(visibleUserTranscript(c.raw), "\n") {
 			for _, seg := range clitui.WrapPlain(ln, w) {
 				lines = append(lines, bar+m.theme.Text.Render(seg))
 			}
@@ -757,20 +787,11 @@ func (m *cliModel) renderThinkCell(c transcriptCell, w int) string {
 	}
 
 	if !m.expandThink {
-		var head string
-		if len(wrapped) > 4 {
-			head = fmt.Sprintf("  💭 已思考%s（省略前 %d 行 · Ctrl+T 展开）", durTag, len(wrapped)-4)
-		} else {
-			head = fmt.Sprintf("  💭 已思考%s（%d 行 · Ctrl+T 展开）", durTag, max(1, len(wrapped)))
-		}
+		head := fmt.Sprintf("  💭 已思考%s（%d 行 · Ctrl+T 展开）", durTag, max(1, len(wrapped)))
 		lines := []string{m.theme.ThinkBar.Render(head)}
-		tail := wrapped
-		if len(tail) > 4 {
-			tail = tail[len(tail)-4:]
-		}
-		bar := m.theme.ThinkBar.Render("    │ ")
-		for _, ln := range tail {
-			lines = append(lines, bar+m.theme.ThinkText.Render(ln))
+		if len(wrapped) > 0 {
+			bar := m.theme.ThinkBar.Render("    │ ")
+			lines = append(lines, bar+m.theme.ThinkText.Render(wrapped[len(wrapped)-1]))
 		}
 		return strings.Join(lines, "\n")
 	}
@@ -900,6 +921,26 @@ func semanticToolCall(toolName, path, title, rawInput string) (verb, target stri
 			cmd = strings.TrimPrefix(firstLine(title), "bash ")
 		}
 		return "Bash", firstLine(cmd)
+	case "create_agent":
+		name := getStr("name")
+		task := getStr("task", "role")
+		if name != "" && task != "" {
+			return "创建子智能体", name + " · " + firstLine(task)
+		}
+		if name != "" {
+			return "创建子智能体", name
+		}
+		return "创建子智能体", firstLine(title)
+	case "ask_agent":
+		name := getStr("name")
+		task := getStr("task")
+		if name != "" && task != "" {
+			return "询问子智能体", name + " · " + firstLine(task)
+		}
+		if name != "" {
+			return "询问子智能体", name
+		}
+		return "询问子智能体", firstLine(title)
 	case "verify":
 		cmd := getStr("cmd", "scope")
 		if cmd == "" {
@@ -1012,6 +1053,9 @@ func (m *cliModel) renderCellCached(idx int) string {
 	return out
 }
 
+// rebuildViewport 重绘输出区。scrollBottom 为 true 时强制跳到最新（用户发送、
+// 切换会话、斜杠结果等明确的“看最新”动作）。流式/工具/子任务更新必须传 false：
+// VScroll 只在用户本来就贴底跟随时报底，上翻后不会被拽回去。
 func (m *cliModel) rebuildViewport(scrollBottom bool) {
 	rendered := make([]string, 0, len(m.cells))
 	for i := range m.cells {
@@ -1060,6 +1104,7 @@ func (m *cliModel) layout() {
 		activityH = 1
 	}
 	draftImgH := m.draftImagesHeight()
+	noticeH := m.prominentNoticeHeight()
 
 	inputH := m.input.Height()
 	overlayH := m.suggest.Height()
@@ -1068,11 +1113,11 @@ func (m *cliModel) layout() {
 	} else if m.picker.Active() {
 		overlayH = m.picker.Height()
 	}
-	maxBottom := m.height - statusH - activityH - draftImgH - 2
+	maxBottom := m.height - statusH - activityH - draftImgH - noticeH - 2
 	if inputH+overlayH > maxBottom {
 		overlayH = max(0, maxBottom-inputH)
 	}
-	vpH := max(1, m.height-statusH-activityH-draftImgH-inputH-overlayH)
+	vpH := max(1, m.height-statusH-activityH-draftImgH-noticeH-inputH-overlayH)
 	if m.lastRenderW != m.width || m.vp.ItemCount() != len(m.cells) {
 		m.rebuildViewport(false)
 	}
@@ -1116,6 +1161,10 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.copyNoticeUntil = time.Now().Add(3 * time.Second)
 		}
+		return m, nil
+	case cliBangOutputMsg:
+		m.onBangOutput(msg)
+		m.layout()
 		return m, nil
 	case cliBangResultMsg:
 		m.onBangResult(msg)
@@ -1272,20 +1321,22 @@ func (m *cliModel) cmdAddDir(arg string) string {
 }
 
 func (m *cliModel) cmdMode(arg string) string {
-	if m.mgr == nil || m.mgr.Approvals() == nil || m.agentID == "" {
+	if m.mgr == nil || m.mgr.Approvals() == nil {
 		return "当前未启用审批中心"
 	}
-	c := m.mgr.Approvals()
 	arg = strings.ToLower(strings.TrimSpace(arg))
 	if arg == "" {
-		return fmt.Sprintf("当前审批模式：%s（可选 ask / auto / readonly）", c.ModeOf(m.agentID))
+		cur := m.currentPermissionMode()
+		return fmt.Sprintf("当前审批模式：%s。%s（可选 ask / auto / full / readonly / plan）", cur, permissionModeNotice(cur))
 	}
 	switch approval.Mode(arg) {
-	case approval.ModeAsk, approval.ModeAuto, approval.ModeReadOnly:
-		c.SetMode(m.agentID, approval.Mode(arg))
-		return "审批模式已切为 " + arg
+	case approval.ModeAsk, approval.ModeAuto, approval.ModeFull, approval.ModeReadOnly, approval.ModePlan:
+		next := approval.Mode(arg)
+		m.applyPermissionMode(next)
+		m.showPermissionModeNotice(next)
+		return permissionModeNotice(next)
 	default:
-		return "未知审批模式：" + arg + "（可选 ask / auto / readonly）"
+		return "未知审批模式：" + arg + "（可选 ask / auto / full / readonly / plan）"
 	}
 }
 
@@ -1379,7 +1430,13 @@ func (m *cliModel) onEvent(msg cliMsg) {
 
 	case "agent.reasoning":
 		v, ok := toAgentReasoning(msg.data)
-		if !ok || v.ID != m.agentID || v.Reasoning == "" {
+		if !ok || v.Reasoning == "" {
+			return
+		}
+		if v.ID != m.agentID {
+			if m.isChildAgent(v.ID) || m.hasSubAgentItem(v.ID) {
+				m.touchSubAgentActivity(v.ID, "正在思考…")
+			}
 			return
 		}
 		trimmed := strings.TrimSpace(v.Reasoning)
@@ -1397,15 +1454,21 @@ func (m *cliModel) onEvent(msg cliMsg) {
 				raw:     v.Reasoning,
 				started: time.Now(),
 			})
-			m.vp = m.vp.AppendItem(m.renderCellCached(m.thinkIdx)).GotoBottom()
+			m.vp = m.vp.AppendItem(m.renderCellCached(m.thinkIdx))
 			return
 		}
 		m.cells[m.thinkIdx].raw += v.Reasoning
-		m.vp = m.vp.ReplaceItem(m.thinkIdx, m.renderCellCached(m.thinkIdx)).GotoBottom()
+		m.vp = m.vp.ReplaceItem(m.thinkIdx, m.renderCellCached(m.thinkIdx))
 
 	case "agent.delta":
 		v, ok := toAgentDelta(msg.data)
-		if !ok || v.ID != m.agentID || v.Delta == "" {
+		if !ok || v.Delta == "" {
+			return
+		}
+		if v.ID != m.agentID {
+			if m.isChildAgent(v.ID) || m.hasSubAgentItem(v.ID) {
+				m.touchSubAgentActivity(v.ID, "正在输出回复…")
+			}
 			return
 		}
 		m.phase = "streaming"
@@ -1427,10 +1490,10 @@ func (m *cliModel) onEvent(msg cliMsg) {
 				kind: cellAssistant,
 				role: m.currentAgentName(),
 			})
-			m.vp = m.vp.AppendItem(m.renderCellCached(m.liveIdx)).GotoBottom()
+			m.vp = m.vp.AppendItem(m.renderCellCached(m.liveIdx))
 		}
 		m.cells[m.liveIdx].raw += v.Delta
-		m.vp = m.vp.ReplaceItem(m.liveIdx, m.renderCellCached(m.liveIdx)).GotoBottom()
+		m.vp = m.vp.ReplaceItem(m.liveIdx, m.renderCellCached(m.liveIdx))
 
 	case "agent.message":
 		v, ok := toAgentMessage(msg.data)
@@ -1459,7 +1522,7 @@ func (m *cliModel) onEvent(msg cliMsg) {
 			m.cells[m.liveIdx].cacheWidth = 0
 			m.cells[m.liveIdx].cachedView = ""
 			m.liveIdx = -1
-			m.rebuildViewport(true)
+			m.rebuildViewport(false)
 			return
 		}
 		if v.Message.Reasoning != "" || inlineThink != "" {
@@ -1479,7 +1542,7 @@ func (m *cliModel) onEvent(msg cliMsg) {
 				raw:  msgContent,
 				done: true,
 			})
-			m.rebuildViewport(true)
+			m.rebuildViewport(false)
 		}
 
 	case "agent.error":
@@ -1504,6 +1567,8 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		m.approvals = m.approvals.Enqueue(clitui.ApprovalReq{
 			ID: v.ID, Tool: v.Tool, Title: v.Title,
 			Detail: v.Detail, Diff: v.Diff, Root: v.Root,
+			AgentID: v.AgentID, AgentName: v.AgentName,
+			AgentFrom: m.approvalAgentLabel(v.AgentID, v.AgentName),
 		})
 
 	case "tool.approval.done":
@@ -1519,16 +1584,16 @@ func (m *cliModel) onToolEvent(data any) {
 		return
 	}
 	if v.ID != m.agentID {
-		if v.Phase == "start" && m.isChildAgent(v.ID) {
-			rawMap, _ := data.(map[string]any)
-			inStr, _ := rawMap["input"].(string)
-			m.updateSubAgentActivity(v.ID, v.Tool, v.Path, v.Content, inStr)
+		if m.isChildAgent(v.ID) || m.hasSubAgentItem(v.ID) {
+			m.observeChildTool(v, data)
 		}
 		return
 	}
-	// delegate 主工具本身如果已经有实时子智能体树在展示，不再重复塞一条冗余工具行
-	if v.Tool == "delegate" && v.Phase == "end" && m.hasActiveSubAgentCell() {
-		return
+	// 主工具本身如果已经有实时子智能体树在展示，不再重复塞一条冗余工具行
+	if (v.Tool == "delegate" || v.Tool == "create_agent" || v.Tool == "ask_agent") && m.hasActiveSubAgentCell() {
+		if v.Phase == "end" || v.Phase == "start" {
+			return
+		}
 	}
 	rawMap, _ := data.(map[string]any)
 	inputStr, _ := rawMap["input"].(string)
@@ -1556,6 +1621,27 @@ func (m *cliModel) onToolEvent(data any) {
 		callKey = v.Tool
 	}
 	switch v.Phase {
+	case "output":
+		chunk := outputStr
+		if chunk == "" {
+			chunk = v.Content
+		}
+		if chunk == "" {
+			return
+		}
+		for i := len(m.cells) - 1; i >= 0; i-- {
+			c := &m.cells[i]
+			if c.kind != cellTool || c.done {
+				continue
+			}
+			if (v.CallID != "" && c.callID == v.CallID) || (v.CallID == "" && c.tool == v.Tool) {
+				c.output += chunk
+				c.cacheWidth = 0
+				c.cachedView = ""
+				m.rebuildViewport(false)
+				return
+			}
+		}
 	case "start":
 		m.phase = "tool"
 		m.prepHint = ""
@@ -1572,7 +1658,7 @@ func (m *cliModel) onToolEvent(data any) {
 					c.input = inputStr
 				}
 				m.upsertToolRecord(callKey, v, inputStr, "", nil, 0, false)
-				m.rebuildViewport(true)
+				m.rebuildViewport(false)
 				return
 			}
 		}
@@ -1586,7 +1672,7 @@ func (m *cliModel) onToolEvent(data any) {
 			started: time.Now(),
 		})
 		m.upsertToolRecord(callKey, v, inputStr, "", nil, 0, false)
-		m.rebuildViewport(true)
+		m.rebuildViewport(false)
 
 	case "end":
 		dur := time.Duration(v.DurationMS) * time.Millisecond
@@ -1651,7 +1737,7 @@ func (m *cliModel) onToolEvent(data any) {
 		if via == "" && m.runningToolCount() == 0 {
 			m.phase = "analyzing"
 		}
-		m.rebuildViewport(true)
+		m.rebuildViewport(false)
 	}
 }
 
@@ -1747,6 +1833,9 @@ func (m *cliModel) View() string {
 	if len(m.draftImages) > 0 {
 		parts = append(parts, m.draftImagesView())
 	}
+	if nv := m.prominentNoticeView(); nv != "" {
+		parts = append(parts, nv)
+	}
 	parts = append(parts, m.input.View(), status)
 	out := strings.Join(parts, "\n")
 	lines := strings.Split(out, "\n")
@@ -1772,7 +1861,7 @@ func friendlyCLIError(raw string) string {
 }
 
 // slashPickerKinds 登记“空参数时需要交互选择”的指令，新增一款只要在这里加一行。
-// /mode 走的是二级参数补全（三个固定值），不进这里；/model、/resume 的选择器带状态徽标，保留。
+// /mode 走的是二级参数补全（ask/auto/full/readonly/plan），不进这里；/model、/resume 的选择器带状态徽标，保留。
 func (m *cliModel) isChildAgent(childID string) bool {
 	if childID == "" || m.agentID == "" {
 		return false
@@ -1820,6 +1909,157 @@ func (m *cliModel) activeSubAgentCount() int {
 	return n
 }
 
+func (m *cliModel) approvalAgentLabel(agentID, agentName string) string {
+	name := strings.TrimSpace(agentName)
+	if name == "" && m.mgr != nil && agentID != "" {
+		if a, ok := m.mgr.Get(agentID); ok {
+			name = strings.TrimSpace(a.Snapshot().Name)
+		}
+	}
+	if agentID != "" && agentID == m.agentID {
+		if name == "" {
+			return "当前会话"
+		}
+		return "当前会话「" + name + "」"
+	}
+	if agentID != "" && (m.isChildAgent(agentID) || m.hasSubAgentItem(agentID)) {
+		if name == "" {
+			name = "未命名"
+		}
+		return "子智能体「" + name + "」"
+	}
+	if name != "" {
+		return "会话「" + name + "」"
+	}
+	return ""
+}
+
+func (m *cliModel) hasSubAgentItem(childID string) bool {
+	if childID == "" {
+		return false
+	}
+	for i := len(m.cells) - 1; i >= 0; i-- {
+		if m.cells[i].kind != cellSubAgent {
+			continue
+		}
+		for _, it := range m.cells[i].subAgents {
+			if it.ChildID == childID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (m *cliModel) childAgentDisplayName(childID string) string {
+	if m.mgr != nil && childID != "" {
+		if a, ok := m.mgr.Get(childID); ok {
+			if name := strings.TrimSpace(a.Snapshot().Name); name != "" {
+				return name
+			}
+		}
+	}
+	for i := len(m.cells) - 1; i >= 0; i-- {
+		if m.cells[i].kind != cellSubAgent {
+			continue
+		}
+		for _, it := range m.cells[i].subAgents {
+			if it.ChildID == childID && it.Name != "" {
+				return it.Name
+			}
+		}
+	}
+	return childID
+}
+
+func (m *cliModel) ensureSubAgentItem(childID, activity string) {
+	if childID == "" {
+		return
+	}
+	if m.hasSubAgentItem(childID) {
+		if activity != "" {
+			m.touchSubAgentActivity(childID, activity)
+		}
+		return
+	}
+	item := subAgentItem{
+		ChildID:  childID,
+		Name:     m.childAgentDisplayName(childID),
+		Status:   "running",
+		Activity: activity,
+	}
+	if item.Activity == "" {
+		item.Activity = "正在工作…"
+	}
+	for i := len(m.cells) - 1; i >= 0; i-- {
+		c := &m.cells[i]
+		if c.kind == cellUser {
+			break
+		}
+		if c.kind == cellSubAgent && !c.done {
+			c.subAgents = append(c.subAgents, item)
+			c.cacheWidth = 0
+			c.cachedView = ""
+			m.phase = "subagent"
+			m.rebuildViewport(false)
+			return
+		}
+	}
+	m.phase = "subagent"
+	m.cells = append(m.cells, transcriptCell{
+		kind:      cellSubAgent,
+		callID:    "ask-" + childID,
+		subAgents: []subAgentItem{item},
+		started:   time.Now(),
+	})
+	m.rebuildViewport(false)
+}
+
+func (m *cliModel) touchSubAgentActivity(childID, activity string) {
+	if childID == "" || strings.TrimSpace(activity) == "" {
+		return
+	}
+	for i := len(m.cells) - 1; i >= 0; i-- {
+		c := &m.cells[i]
+		if c.kind != cellSubAgent {
+			continue
+		}
+		for j := range c.subAgents {
+			if c.subAgents[j].ChildID == childID {
+				c.subAgents[j].Activity = activity
+				if c.subAgents[j].Status == "" {
+					c.subAgents[j].Status = "running"
+				}
+				c.cacheWidth = 0
+				c.cachedView = ""
+				m.rebuildViewport(false)
+				return
+			}
+		}
+	}
+	m.ensureSubAgentItem(childID, activity)
+}
+
+func (m *cliModel) observeChildTool(v AgentToolEvent, data any) {
+	rawMap, _ := data.(map[string]any)
+	inStr, _ := rawMap["input"].(string)
+	outStr, _ := rawMap["output"].(string)
+	if outStr == "" && v.Phase == "end" {
+		outStr = v.Content
+	}
+	verb, target := semanticToolCall(v.Tool, v.Path, v.Content, inStr)
+	act := verb
+	if target != "" {
+		act += " " + target
+	}
+	if v.Phase != "start" {
+		if sum := firstLine(outStr); sum != "" {
+			act += " · " + sum
+		}
+	}
+	m.ensureSubAgentItem(v.ID, act)
+}
+
 func (m *cliModel) updateSubAgentActivity(childID, toolName, path, title, input string) {
 	verb, target := semanticToolCall(toolName, path, title, input)
 	act := verb
@@ -1836,11 +2076,12 @@ func (m *cliModel) updateSubAgentActivity(childID, toolName, path, title, input 
 				c.subAgents[j].Activity = act
 				c.cacheWidth = 0
 				c.cachedView = ""
-				m.rebuildViewport(true)
+				m.rebuildViewport(false)
 				return
 			}
 		}
 	}
+	m.ensureSubAgentItem(childID, act)
 }
 
 func (m *cliModel) onSubtaskEvent(data any) {
@@ -1889,7 +2130,7 @@ func (m *cliModel) onSubtaskEvent(data any) {
 			subAgents: items,
 			started:   time.Now(),
 		})
-		m.rebuildViewport(true)
+		m.rebuildViewport(false)
 
 	case "step":
 		childID, _ := mp["childId"].(string)
@@ -1926,7 +2167,7 @@ func (m *cliModel) onSubtaskEvent(data any) {
 					}
 					c.cacheWidth = 0
 					c.cachedView = ""
-					m.rebuildViewport(true)
+					m.rebuildViewport(false)
 					return
 				}
 			}
@@ -1947,7 +2188,7 @@ func (m *cliModel) onSubtaskEvent(data any) {
 			break
 		}
 		m.phase = "analyzing"
-		m.rebuildViewport(true)
+		m.rebuildViewport(false)
 	}
 }
 
@@ -2108,6 +2349,7 @@ func runTermUI(ctx context.Context, h *headlessIO, mgr *agent.Manager, agentID, 
 	m := newCLIModel(ctx, mgr, agentID, cwd, resume, wantModel...)
 	m.starter = starter
 	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(ctx))
+	m.uiPump.Set(func(msg tea.Msg) { p.Send(msg) })
 	send, stopForwarder := newOrderedEventForwarder(func(ev cliMsg) {
 		p.Send(ev)
 	})

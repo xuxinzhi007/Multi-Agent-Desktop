@@ -503,6 +503,30 @@ export function useBackend() {
         exitCode?: number
         durationMs?: number
       }
+      if (e.phase === 'output') {
+        const chunk = (e.output || e.content || '') as string
+        if (!chunk) return
+        setState((s) => {
+          const tools = s.tools.slice()
+          let idx = -1
+          for (let i = tools.length - 1; i >= 0; i--) {
+            const t = tools[i]
+            if (
+              t.id === e.id &&
+              (t.status === 'running' || t.status === 'waiting') &&
+              (e.callId ? t.callId === e.callId : t.tool === e.tool)
+            ) {
+              idx = i
+              break
+            }
+          }
+          if (idx < 0) return s
+          const prev = tools[idx]
+          tools[idx] = { ...prev, output: (prev.output || '') + chunk }
+          return { ...s, tools }
+        })
+        return
+      }
       // cancelled 是「被用户插话打断」，不是错误，单独走中性态，不进失败统计。
       const status: ToolCall['status'] =
         e.status === 'waiting'

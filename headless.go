@@ -271,7 +271,7 @@ func (h *headlessIO) decide(data any) {
 	if body, _, _, _ := plainDiffBody(v.Diff, plainDiffMaxLines); body != "" {
 		b.WriteString(body)
 	}
-	b.WriteString("[y 允许本次 / a 本会话记住 / n 拒绝] ")
+	b.WriteString("[y 允许本次 / a 本会话记住 / p 本项目总是允许 / n 拒绝] ")
 	prompt := b.String()
 	out := h.errOut
 	if out == nil {
@@ -295,16 +295,20 @@ func (h *headlessIO) decide(data any) {
 		}
 		ans := parseApprovalLine(line)
 		if ans == approvalNone {
-			fmt.Fprint(out, "请按 y 允许本次、a 本会话记住，或 n 拒绝。\n")
+			fmt.Fprint(out, "请按 y 允许本次、a 本会话记住、p 本项目总是允许，或 n 拒绝。\n")
 			continue
 		}
 		h.mu.Unlock()
-		allow := ans == approvalYes || ans == approvalRemember
+		allow := ans == approvalYes || ans == approvalRemember || ans == approvalProject
 		reason := ""
 		if !allow {
 			reason = "终端拒绝"
 		}
-		_ = h.center.Decide(v.ID, allow, ans == approvalRemember, reason)
+		if ans == approvalProject {
+			_ = h.center.ApplyProject(v.ID, reason)
+		} else {
+			_ = h.center.Decide(v.ID, allow, ans == approvalRemember, reason)
+		}
 		return
 	}
 }
@@ -378,6 +382,7 @@ const (
 	approvalNone approvalAnswer = iota
 	approvalYes
 	approvalRemember
+	approvalProject
 	approvalNo
 )
 
@@ -387,6 +392,8 @@ func parseApprovalLine(line string) approvalAnswer {
 		return approvalYes
 	case "always", "a":
 		return approvalRemember
+	case "p", "project":
+		return approvalProject
 	case "n", "no":
 		return approvalNo
 	default:

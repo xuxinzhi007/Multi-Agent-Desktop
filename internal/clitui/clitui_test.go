@@ -115,6 +115,72 @@ func TestVScrollFollowAndResize(t *testing.T) {
 	}
 }
 
+func TestVScrollAppendFollowsOnlyWhenPinned(t *testing.T) {
+	vs := NewVScroll(40, 6)
+	items := make([]string, 12)
+	for i := range items {
+		items[i] = "历史行 " + strings.Repeat("x", 8)
+	}
+	vs = vs.SetItems(items)
+	if !vs.AtBottom() {
+		t.Fatal("new content should start following the bottom")
+	}
+
+	vs, _ = vs.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp})
+	vs, _ = vs.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp})
+	off, _, _ := vs.ScrollInfo()
+	if vs.AtBottom() {
+		t.Fatal("wheel up should unpin from the bottom")
+	}
+
+	vs = vs.AppendItem("流式追加第一段\n第二段")
+	vs = vs.ReplaceItem(vs.ItemCount()-1, "流式追加第一段\n第二段\n第三段更长")
+	off2, _, total := vs.ScrollInfo()
+	if vs.AtBottom() {
+		t.Fatal("appending while unpinned must not yank back to the bottom")
+	}
+	if off2 != off {
+		t.Fatalf("unpinned offset moved: before=%d after=%d total=%d", off, off2, total)
+	}
+
+	// Page down / wheel down all the way should re-pin and then follow.
+	for i := 0; i < 20 && !vs.AtBottom(); i++ {
+		vs, _ = vs.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+	}
+	if !vs.AtBottom() {
+		t.Fatal("scrolling back to the bottom should re-pin")
+	}
+	vs = vs.AppendItem("贴底后的新输出")
+	if !vs.AtBottom() {
+		t.Fatal("pinned viewport should follow newly appended content")
+	}
+	if !strings.Contains(vs.View(), "贴底后的新输出") {
+		t.Fatalf("followed view missing new output:\n%s", vs.View())
+	}
+}
+
+func TestVScrollPgUpUnpinsAndEndJumpsToLatest(t *testing.T) {
+	vs := NewVScroll(40, 5).SetItems([]string{"A", "B", "C", "D", "E", "F", "G", "H"})
+	vs, _ = vs.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	off, _, _ := vs.ScrollInfo()
+	if vs.AtBottom() {
+		t.Fatal("pgup should unpin")
+	}
+	vs = vs.AppendItem("I").AppendItem("J").AppendItem("K")
+	off2, _, _ := vs.ScrollInfo()
+	if off2 != off {
+		t.Fatalf("SetItems while unpinned moved offset %d -> %d", off, off2)
+	}
+	vs = vs.GotoBottom()
+	if !vs.AtBottom() {
+		t.Fatal("GotoBottom should jump to latest and re-pin")
+	}
+	vs = vs.AppendItem("最新")
+	if !strings.Contains(vs.View(), "最新") {
+		t.Fatalf("re-pinned view should include 最新:\n%s", vs.View())
+	}
+}
+
 func TestOverlaysExactDimensions(t *testing.T) {
 	th := DefaultTheme()
 	ab := NewApprovalBar(70, th).Enqueue(ApprovalReq{

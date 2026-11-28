@@ -73,7 +73,7 @@ func (s *API) AuditPath() string {
 	return ""
 }
 
-// AgentPermission 返回这个会话的权限模式：ask / auto / readonly。
+// AgentPermission 返回这个会话的权限模式：ask / auto / full / readonly / plan。
 func (s *API) AgentPermission(agentID string) string {
 	c := s.mgr.Approvals()
 	if c == nil {
@@ -86,7 +86,9 @@ func (s *API) AgentPermission(agentID string) string {
 //
 //	ask      谨慎模式：每次写操作都问
 //	auto     默认档：工作区根内的文件编辑自动放行；bash 与其他写操作仍走审批
+//	full     全部放开：写文件和命令都不再询问（危险）；不是 auto
 //	readonly 只读，写操作直接拒绝
+//	plan     计划模式：可阅读并给出计划，写文件与会改环境的命令直接拒绝
 //
 // 工作目录是工具层的硬边界，任何一档都放不开它；
 // shellguard 对危险命令的拦截也不受模式影响。
@@ -103,8 +105,9 @@ func (s *API) SetAgentPermission(agentID, mode string) (string, error) {
 	m := approval.ParseMode(mode)
 	c.SetMode(agentID, m)
 	s.mgr.SetPermissionMode(agentID, string(m))
-	// 改成自动或只读后，还挂着的卡按新档位收口：只读一律拒绝；自动只放行
-	// 文件编辑类卡，bash 卡仍保留等人决定——auto 不放行命令执行。
+	// 改档后还挂着的卡按新档位收口：只读/计划一律拒绝；自动只放行
+	// 文件编辑类卡，bash 卡仍保留等人决定——auto 不放行命令执行；
+	// full 则把还在等的卡（含 bash）全部放行，不再询问。
 	for _, v := range c.Pending() {
 		if v.AgentID != agentID {
 			continue
@@ -115,8 +118,12 @@ func (s *API) SetAgentPermission(agentID, mode string) (string, error) {
 				continue
 			}
 			_ = c.Decide(v.ID, true, false, "已切到自动")
+		case approval.ModeFull:
+			_ = c.Decide(v.ID, true, false, "已切到全部放开")
 		case approval.ModeReadOnly:
 			_ = c.Decide(v.ID, false, false, "已切到只读")
+		case approval.ModePlan:
+			_ = c.Decide(v.ID, false, false, "已切到计划模式")
 		}
 	}
 	return string(m), nil

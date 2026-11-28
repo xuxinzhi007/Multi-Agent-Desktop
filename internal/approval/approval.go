@@ -40,23 +40,29 @@ type View struct {
 
 // Mode 是这个会话的权限模式。
 //
-// 三档语义不重叠，各自对应真实场景：
+// 五档语义不重叠，各自对应真实场景：
 //   - ask：谨慎模式，每次写操作都问；
 //   - auto：默认档，语义对标 Claude Code 的 acceptEdits——只自动放行
 //     工作区根内的文件编辑类工具（write_file / edit_file / apply_patch）；
 //     bash 与其他写操作不享受自动放行，仍走审批队列；
-//   - readonly：只读，写操作直接拒，不问也不等人
+//   - full：全部放开，写文件和命令都不再询问。对标 bypassPermissions，
+//     不是 auto：auto 仍会为 bash / 风险操作挂卡；
+//   - readonly：只读，写操作直接拒，不问也不等人；
+//   - plan：计划模式，可以读和提出计划，但不能写文件、也不能跑会改环境的命令。
+//     只读命令（ls / git status / git diff 等）直接放行；动手要先切回 ask 或 auto。
 //
-// 注意：auto 不等于「完整权限」。工作目录是工具层的硬边界（文件工具不出目录，
+// 注意：full 放开的是审批，不是沙箱。工作目录仍是工具层的硬边界（文件工具不出目录，
 // bash 的 cwd 就是它），审批模式不应该能把这条边界放开。
 // 无论哪一档，shellguard 对危险命令的拦截都照旧生效（在工具层 Preview /
-// Execute 里各查一次，审批中心不碰、也不削弱它）。
+// Execute 里各查一次；审批中心在放行前也会再查一次，不削弱它）。
 type Mode string
 
 const (
 	ModeAsk      Mode = "ask"
 	ModeAuto     Mode = "auto"
+	ModeFull     Mode = "full"
 	ModeReadOnly Mode = "readonly"
+	ModePlan     Mode = "plan"
 )
 
 // ParseMode 把界面传来的字符串收成合法模式。
@@ -67,11 +73,33 @@ func ParseMode(s string) Mode {
 	switch Mode(strings.ToLower(strings.TrimSpace(s))) {
 	case ModeAsk:
 		return ModeAsk
+	case ModeFull:
+		return ModeFull
 	case ModeReadOnly:
 		return ModeReadOnly
+	case ModePlan:
+		return ModePlan
 	default:
 		return ModeAuto
 	}
+}
+
+// CycleModes 是 Shift+Tab 与「下一档」的顺序：信任先升后降。
+// ask → auto → full → readonly → plan，再回到 ask。
+func CycleModes() []Mode {
+	return []Mode{ModeAsk, ModeAuto, ModeFull, ModeReadOnly, ModePlan}
+}
+
+// NextMode 返回循环里的下一档。不认识的值按 ParseMode 落到 auto 再往下切。
+func NextMode(cur Mode) Mode {
+	cur = ParseMode(string(cur))
+	modes := CycleModes()
+	for i, m := range modes {
+		if m == cur {
+			return modes[(i+1)%len(modes)]
+		}
+	}
+	return ModeAuto
 }
 
 // defaultTimeout 是没人处理审批时的兜底上限。
@@ -93,9 +121,10 @@ type Center struct {
 	modes map[string]Mode
 	// roots 是每个会话能碰的目录集合（主目录 + 附加目录，绝对路径）。
 	// 由 Manager 在选目录 / 恢复存档时同步过来；auto 档靠它判断文件是否在工作区内。
-	roots   map[string]workdir.Roots
-	timeout time.Duration
-	seq     atomic.Uint64
+	roots    map[string]workdir.Roots
+	projects *ProjectStore
+	timeout  time.Duration
+	seq      atomic.Uint64
 }
 
 type waiter struct {
@@ -105,7 +134,8 @@ type waiter struct {
 
 type decision struct {
 	allow    bool
-	remember bool
+	remember bool // 本会话记住
+	project  bool // 本项目总是允许（落盘，按工作区根隔离）
 	reason   string
 }
 
@@ -217,22 +247,34 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 	if c == nil {
 		return true, ""
 	}
-	// 权限模式先于逐次审批。readonly 直接拒，不要挂一张没人能批的卡；
-	// auto 只放工作区内的文件编辑，放不出去的继续走下面的审批队列。
-	switch c.ModeOf(agentID) {
+	// 权限模式先于逐次审批。readonly / plan 直接拒写，不要挂一张没人能批的卡；
+	// auto 只放工作区内的文件编辑，放不出去的继续走下面的审批队列；
+	// full 在过完 shellguard 之后直接放行，不再挂卡。
+	mode := c.ModeOf(agentID)
+	switch mode {
 	case ModeReadOnly:
 		return false, "这个会话是只读模式，不执行写操作。要改东西先把权限模式改成谨慎模式或自动。"
+	case ModePlan:
+		if planBlocked(call.Name, callCommand(call)) {
+			return false, "这个会话是计划模式，只阅读和给出计划，不修改文件、也不执行会改动环境的命令。要把权限改成谨慎模式或自动后再动手。"
+		}
+		// 只读命令在计划模式直接放行，不必再问一次。
+		return true, ""
 	case ModeAuto:
 		if c.autoAllow(agentID, call) {
 			return true, ""
 		}
 	}
-	// shellguard 前置且优先：哪怕这条命令以前勾过「以后都允许」，高危命令
-	// 照样拒。判定顺序固定为 shellguard → 记忆 → 询问，任何一步拒绝即终止。
+	// shellguard 前置且优先：哪怕这条命令以前勾过「以后都允许」，或当前是
+	// full，高危命令照样拒。判定顺序固定为 shellguard →（full 直接放行）→
+	// 记忆 → 询问，任何一步拒绝即终止。
 	if call.Name == "bash" {
 		if blocked, reason := shellguard.Check(callCommand(call)); blocked {
 			return false, "operation blocked by policy: " + reason
 		}
+	}
+	if mode == ModeFull {
+		return true, ""
 	}
 	rootKey := c.rootKeyFor(agentID, call.Name, call)
 	// bash 按段收敛命令族签名：带 && / ; / | 的命令必须每一段都记过才放行。
@@ -250,7 +292,12 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 		if bashSigsOK && !containsNeverRemember(bashSigs) && c.rememberedAll(agentID, call.Name, rootKey, bashSigs) {
 			return true, ""
 		}
+		if bashSigsOK && !containsNeverRemember(bashSigs) && c.projectAllowedAll(rootKey, call.Name, bashSigs) {
+			return true, ""
+		}
 	} else if c.remembered(agentID, call.Name, rootKey, sig) {
+		return true, ""
+	} else if c.projectAllowed(rootKey, call.Name, sig) {
 		return true, ""
 	}
 	id := fmt.Sprintf("ap-%d-%d", time.Now().UnixNano(), c.seq.Add(1))
@@ -292,17 +339,27 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 
 	select {
 	case d := <-w.ch:
-		if d.remember && d.allow {
+		if d.allow && (d.remember || d.project) {
 			// 签名解析不出的 bash 不入记忆；git push 等永不进清单。
 			// 复合命令按段记，记住 ls 不会连带放行 ls && git push。
 			if call.Name == "bash" {
 				if bashSigsOK {
-					for _, s := range rememberableSignatures(bashSigs) {
-						c.remember(agentID, call.Name, rootKey, s)
+					for _, sigs := range rememberableSignatures(bashSigs) {
+						if d.remember {
+							c.remember(agentID, call.Name, rootKey, sigs)
+						}
+						if d.project {
+							_ = c.rememberProject(rootKey, call.Name, sigs)
+						}
 					}
 				}
 			} else {
-				c.remember(agentID, call.Name, rootKey, sig)
+				if d.remember {
+					c.remember(agentID, call.Name, rootKey, sig)
+				}
+				if d.project {
+					_ = c.rememberProject(rootKey, call.Name, sig)
+				}
 			}
 		}
 		return d.allow, d.reason
@@ -444,6 +501,16 @@ func callPaths(call tool.Call) []string {
 
 // Decide 是界面按下的那一下。remember 表示本会话以后不再问这个工具。
 func (c *Center) Decide(id string, allow, remember bool, reason string) error {
+	return c.Apply(id, decision{allow: allow, remember: remember, reason: reason})
+}
+
+// ApplyProject 允许本次，并写入「本项目总是允许」。
+func (c *Center) ApplyProject(id, reason string) error {
+	return c.Apply(id, decision{allow: true, project: true, reason: reason})
+}
+
+// Apply 送出一条完整决定（本次 / 本会话 / 本项目）。
+func (c *Center) Apply(id string, d decision) error {
 	c.mu.Lock()
 	w, ok := c.pending[id]
 	if !ok {
@@ -460,7 +527,7 @@ func (c *Center) Decide(id string, allow, remember bool, reason string) error {
 	c.mu.Unlock()
 
 	select {
-	case w.ch <- decision{allow: allow, remember: remember, reason: reason}:
+	case w.ch <- d:
 	default:
 	}
 	c.emitEvent("tool.approval.done", map[string]any{"id": id})
@@ -552,6 +619,30 @@ func (c *Center) drop(id string) {
 	if still {
 		c.emitEvent("tool.approval.done", map[string]any{"id": id})
 	}
+}
+
+func (c *Center) projectAllowed(rootKey, toolName, sig string) bool {
+	s := c.projectStore()
+	if s == nil || rootKey == "" {
+		return false
+	}
+	return s.Has(rootKey, toolName, sig)
+}
+
+func (c *Center) projectAllowedAll(rootKey, toolName string, sigs []string) bool {
+	s := c.projectStore()
+	if s == nil || rootKey == "" {
+		return false
+	}
+	return s.HasAll(rootKey, toolName, sigs)
+}
+
+func (c *Center) rememberProject(rootKey, toolName, sig string) error {
+	s := c.projectStore()
+	if s == nil || rootKey == "" {
+		return nil
+	}
+	return s.Allow(rootKey, toolName, sig)
 }
 
 func (c *Center) emitEvent(name string, data any) {

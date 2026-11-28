@@ -62,7 +62,7 @@ func TestParseApprovalLineIgnoresTypedText(t *testing.T) {
 	if allow || rem {
 		t.Fatal("未识别的输入不该当成允许")
 	}
-	if parseApprovalLine("n") != approvalNo || parseApprovalLine("y") != approvalYes || parseApprovalLine("a") != approvalRemember {
+	if parseApprovalLine("n") != approvalNo || parseApprovalLine("y") != approvalYes || parseApprovalLine("a") != approvalRemember || parseApprovalLine("p") != approvalProject {
 		t.Fatal("y/a/n 必须被识别")
 	}
 }
@@ -966,6 +966,120 @@ func TestMouseWheelScrollsOutputViewportNotInputHistory(t *testing.T) {
 	}
 }
 
+func fillTallTranscript(m *cliModel, n int) {
+	for i := 0; i < n; i++ {
+		m.cells = append(m.cells,
+			transcriptCell{kind: cellUser, role: "你", raw: fmt.Sprintf("问题 %d", i), done: true},
+			transcriptCell{kind: cellAssistant, role: "助手", raw: "回复第一行\n回复第二行\n回复第三行", done: true},
+		)
+	}
+}
+
+func scrollViewportUp(m *cliModel, steps int) {
+	for i := 0; i < steps; i++ {
+		_, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp})
+	}
+}
+
+func TestStreamingDoesNotYankScrolledViewport(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
+	m.cells = nil
+	fillTallTranscript(m, 30)
+	m.width, m.height = 80, 16
+	m.rebuildViewport(true)
+	m.layout()
+	if !m.vp.AtBottom() {
+		t.Fatal("初始应贴底跟随")
+	}
+
+	scrollViewportUp(m, 8)
+	off, _, _ := m.vp.ScrollInfo()
+	if m.vp.AtBottom() {
+		t.Fatal("上滚后应离开底部")
+	}
+
+	// 思考、正文流式、工具输出、最终成稿都不应把视口拽回底部。
+	_, _ = m.Update(cliMsg{event: "agent.reasoning", data: map[string]any{"id": m.agentID, "reasoning": "先分析一下问题的根因\n"}})
+	_, _ = m.Update(cliMsg{event: "agent.reasoning", data: map[string]any{"id": m.agentID, "reasoning": "继续思考更长的一段文字以便撑高输出\n"}})
+	off2, _, _ := m.vp.ScrollInfo()
+	if m.vp.AtBottom() || off2 != off {
+		t.Fatalf("思考流式追加后不应拽回底部: atBottom=%v offset %d -> %d", m.vp.AtBottom(), off, off2)
+	}
+
+	_, _ = m.Update(cliMsg{event: "agent.delta", data: map[string]any{"id": m.agentID, "delta": "结论如下：第一段。"}})
+	_, _ = m.Update(cliMsg{event: "agent.delta", data: map[string]any{"id": m.agentID, "delta": "\n第二段更长的输出，继续追加。\n第三段。\n第四段。"}})
+	off3, _, _ := m.vp.ScrollInfo()
+	if m.vp.AtBottom() || off3 != off {
+		t.Fatalf("正文流式追加后不应拽回底部: atBottom=%v offset %d -> %d", m.vp.AtBottom(), off, off3)
+	}
+
+	_, _ = m.Update(cliMsg{event: "agent.tool", data: map[string]any{
+		"id": m.agentID, "tool": "bash", "phase": "start", "callId": "c-scroll", "content": "go test ./...",
+	}})
+	_, _ = m.Update(cliMsg{event: "agent.tool", data: map[string]any{
+		"id": m.agentID, "tool": "bash", "phase": "output", "callId": "c-scroll",
+		"output": "ok package one\nok package two\n",
+	}})
+	_, _ = m.Update(cliMsg{event: "agent.tool", data: map[string]any{
+		"id": m.agentID, "tool": "bash", "phase": "end", "callId": "c-scroll", "status": "ok",
+		"output": "ok package one\nok package two\nPASS", "durationMs": 12,
+	}})
+	off4, _, _ := m.vp.ScrollInfo()
+	if m.vp.AtBottom() || off4 != off {
+		t.Fatalf("工具输出追加后不应拽回底部: atBottom=%v offset %d -> %d", m.vp.AtBottom(), off, off4)
+	}
+
+	_, _ = m.Update(cliMsg{event: "agent.message", data: map[string]any{
+		"id":      m.agentID,
+		"message": llm.Message{Role: "assistant", Content: "结论如下：第一段。\n第二段更长的输出，继续追加。\n第三段。\n第四段。完。"},
+	}})
+	off5, _, _ := m.vp.ScrollInfo()
+	if m.vp.AtBottom() || off5 != off {
+		t.Fatalf("成稿落盘后不应拽回底部: atBottom=%v offset %d -> %d", m.vp.AtBottom(), off, off5)
+	}
+
+	// PgUp 同样解锁；滚回底部后应重新跟随。
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyPgUp})
+	if m.vp.AtBottom() {
+		t.Fatal("PgUp 应继续保持离开底部")
+	}
+	m.vp = m.vp.GotoBottom()
+	if !m.vp.AtBottom() {
+		t.Fatal("主动跳到最新后应贴底")
+	}
+	prevTotal := 0
+	_, _, prevTotal = m.vp.ScrollInfo()
+	_, _ = m.Update(cliMsg{event: "agent.delta", data: map[string]any{"id": m.agentID, "delta": "贴底后的新段落\n又一行"}})
+	if !m.vp.AtBottom() {
+		t.Fatal("贴底跟随时新输出应继续跟随")
+	}
+	_, _, nextTotal := m.vp.ScrollInfo()
+	if nextTotal <= prevTotal {
+		t.Fatalf("贴底跟随时应追加内容: total %d -> %d", prevTotal, nextTotal)
+	}
+}
+
+func TestStreamingFollowsWhenAlreadyAtBottom(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
+	m.cells = nil
+	fillTallTranscript(m, 20)
+	m.width, m.height = 80, 16
+	m.rebuildViewport(true)
+	m.layout()
+
+	_, _ = m.Update(cliMsg{event: "agent.delta", data: map[string]any{"id": m.agentID, "delta": "正在输出的最新一句 MARKER_FOLLOW"}})
+	if !m.vp.AtBottom() {
+		t.Fatal("本来就在底部时流式输出应继续跟随")
+	}
+	if !strings.Contains(m.View(), "MARKER_FOLLOW") {
+		t.Fatalf("贴底视口应能看到新输出：\n%s", m.View())
+	}
+}
+
 func TestSyncFeishuMCPStoreSharesUserCreds(t *testing.T) {
 	tmp := t.TempDir()
 	storeFile := filepath.Join(tmp, "credentials.json")
@@ -1035,8 +1149,8 @@ func TestCLIPasteAttachesImageAndSubmitsBlocks(t *testing.T) {
 	if len(m.draftImages) != 1 {
 		t.Fatalf("Ctrl+V 应粘贴剪贴板图片进草稿，got %d 张", len(m.draftImages))
 	}
-	if !strings.Contains(m.View(), "图片 #1") {
-		t.Fatalf("贴图后界面应显示草稿图片胶囊：\n%s", m.View())
+	if !strings.Contains(m.View(), "附图 #1") || !strings.Contains(m.View(), "将发送图片字节") {
+		t.Fatalf("贴图后界面应显示可辨认的附图条：\n%s", m.View())
 	}
 
 	_, cmd := m.submit("帮我看下这张截图")
@@ -1324,7 +1438,7 @@ func TestCLIPasteImageTagAtomicBackspaceAndPathClick(t *testing.T) {
 	m.width, m.height = 180, 28
 	m.layout()
 
-	// 1. Ctrl+V 纯内存截图：应自动落盘生成真实文件路径，输入框插入 `[Image #1] `，附件栏显示完整路径
+	// 1. Ctrl+V 纯内存截图：应自动落盘，输入框插入 `[Image #1] `，附件栏显示可辨认的附图条（不是只甩路径）
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlV})
 	if len(m.draftImages) != 1 {
 		t.Fatalf("Ctrl+V 应附加 1 张图片，got %d", len(m.draftImages))
@@ -1339,8 +1453,8 @@ func TestCLIPasteImageTagAtomicBackspaceAndPathClick(t *testing.T) {
 	if m.input.Value() != "[Image #1] " {
 		t.Fatalf("输入框应插入短标签 `[Image #1] `，got %q", m.input.Value())
 	}
-	if !strings.Contains(m.View(), savedPath) {
-		t.Fatalf("附件栏应展示真实图片完整路径 %q：\n%s", savedPath, m.View())
+	if !strings.Contains(m.View(), "附图 #1") || !strings.Contains(m.View(), "将发送图片字节") {
+		t.Fatalf("附件栏应展示可辨认的附图条，而不是只显示路径：\n%s", m.View())
 	}
 
 	// 2. 按一次 Backspace：整块删掉 `[Image #1] ` 并自动同步移除草稿图片
@@ -1404,7 +1518,14 @@ func TestCLIPasteImageTagAtomicBackspaceAndPathClick(t *testing.T) {
 	if submitCmd == nil {
 		t.Fatal("混输图片路径提交应返回异步执行 Cmd")
 	}
-	if !strings.Contains(m.plainTranscript(), inlineShot) {
-		t.Fatalf("发送后的用户消息应保留图片真实路径提示：\n%s", m.plainTranscript())
+	tr := m.plainTranscript()
+	if !strings.Contains(tr, "附图 ×1") || !strings.Contains(tr, "将发送图片字节") {
+		t.Fatalf("发送后的用户消息应显示附图条，而不是只用路径或占位符：\n%s", tr)
+	}
+	if !strings.Contains(tr, "帮我看下报错") || !strings.Contains(tr, "怎么修") {
+		t.Fatalf("发送后的用户说明应保留：\n%s", tr)
+	}
+	if strings.Contains(tr, "[Image #") {
+		t.Fatalf("转录不应把内部占位符展示给用户：\n%s", tr)
 	}
 }

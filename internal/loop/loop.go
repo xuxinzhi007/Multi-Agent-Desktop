@@ -149,7 +149,7 @@ type Emitter interface {
 // 为什么单独定义而不复用 main.go 的事件类型：
 // 依赖方向必须是 loop <- main，不能让底层包认识 UI 层。
 type Event struct {
-	Kind    string        `json:"kind"` // iter.start | compact.start | compact | tool.start | tool.end | done | stopped | failed
+	Kind    string        `json:"kind"` // iter.start | compact.start | compact | tool.start | tool.output | tool.end | done | stopped | failed
 	Phase   Phase         `json:"phase"`
 	Iter    int           `json:"iter"`
 	Text    string        `json:"text,omitempty"`
@@ -923,6 +923,14 @@ func (r *Runner) runSafeBatch(ctx context.Context, st *State, calls []tool.Call,
 // invokeOne 走注册表治理入口；注册表为空时退回既有失败文案。
 func (r *Runner) invokeOne(ctx context.Context, c tool.Call) tool.Result {
 	if r.Tools != nil {
+		call := c
+		ctx = tool.WithOutputStream(ctx, func(chunk string) {
+			if chunk == "" {
+				return
+			}
+			evCall := call
+			r.emit(Event{Kind: "tool.output", Tool: evCall.Name, Content: chunk, Call: &evCall})
+		})
 		return r.Tools.Invoke(ctx, c)
 	}
 	return tool.Fail("no tools registered")

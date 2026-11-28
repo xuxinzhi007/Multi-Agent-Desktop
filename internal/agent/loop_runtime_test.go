@@ -136,3 +136,17 @@ func TestRuntimeEventFromLoopKeepsFileChangeMetadata(t *testing.T) {
 		t.Fatalf("文件元数据丢失：%+v", ev.Meta)
 	}
 }
+
+func TestRuntimeEventFromLoopToolOutput(t *testing.T) {
+	call := &tool.Call{ID: "c-stream", Name: "bash"}
+	ev, ok := runtimeEventFromLoop(loop.Event{Kind: "tool.output", Tool: "bash", Content: "hello\n", Call: call})
+	if !ok {
+		t.Fatal("tool.output 应翻成协议事件")
+	}
+	if ev.Kind != rt.KindToolUpdated {
+		t.Fatalf("kind=%q want tool.updated", ev.Kind)
+	}
+	if ev.Tool == nil || ev.Tool.ID != "c-stream" || ev.Tool.Output != "hello\n" {
+		t.Fatalf("tool = %+v", ev.Tool)
+	}
+}

@@ -117,8 +117,8 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.layout()
 		return m, nil
 	}
-	if msg.String() == "ctrl+v" {
-		m.handleCtrlVPaste()
+	if isClipboardImageHotkey(msg) {
+		m.handleClipboardPaste(msg.String())
 		m.layout()
 		return m, nil
 	}
@@ -245,7 +245,7 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.vp, cmd = m.vp.Update(msg)
 		return m, cmd
 	}
-	if m.interceptKeyPasteImagePaths(msg) {
+	if m.interceptBracketedImagePaste(msg) {
 		m.layout()
 		return m, nil
 	}
@@ -274,13 +274,21 @@ func (m *cliModel) applyApproval(req clitui.ApprovalReq, c clitui.ApprovalChoice
 	if !c.Allow {
 		reason = "终端拒绝"
 	}
-	if err := m.mgr.Approvals().Decide(req.ID, c.Allow, c.Remember, reason); err != nil {
+	var err error
+	if c.Project {
+		err = m.mgr.Approvals().ApplyProject(req.ID, reason)
+	} else {
+		err = m.mgr.Approvals().Decide(req.ID, c.Allow, c.Remember, reason)
+	}
+	if err != nil {
 		m.pushError(err.Error())
 		return
 	}
 	act := "已拒绝"
-	if c.Allow && c.Remember {
-		act = "已允许并记住"
+	if c.Allow && c.Project {
+		act = "已允许，本项目总是允许"
+	} else if c.Allow && c.Remember {
+		act = "已允许并记住（本会话）"
 	} else if c.Allow {
 		act = "已允许"
 	}

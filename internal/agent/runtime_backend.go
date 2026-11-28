@@ -58,6 +58,14 @@ func consumeRuntimeEvents(m *Manager, a *Agent, sess rt.Session, channelID strin
 				"id": a.ID, "callId": ev.Tool.ID, "tool": ev.Tool.Name, "phase": "start",
 				"content": label, "input": eventText(string(ev.Tool.Input), 12000),
 			})
+		case rt.KindToolUpdated:
+			if ev.Tool == nil || ev.Tool.Output == "" {
+				continue
+			}
+			m.emit("agent.tool", map[string]any{
+				"id": a.ID, "callId": ev.Tool.ID, "tool": ev.Tool.Name,
+				"phase": "output", "content": ev.Tool.Output, "output": ev.Tool.Output,
+			})
 		case rt.KindToolFinished:
 			if ev.Tool == nil {
 				continue

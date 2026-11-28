@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -33,10 +34,69 @@ type cliCompactDoneMsg struct {
 
 type cliBangResultMsg struct {
 	cmd      string
+	callID   string
 	output   string
 	exitCode int
 	duration time.Duration
 	err      error
+}
+
+type cliBangOutputMsg struct {
+	callID string
+	chunk  string
+}
+
+type bangStreamWriter struct {
+	mu      sync.Mutex
+	buf     *bytes.Buffer
+	pending []byte
+	pump    *uiPump
+	callID  string
+	cmd     string
+}
+
+func (w *bangStreamWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.buf.Write(p)
+	w.pending = append(w.pending, p...)
+	w.flushLocked(false)
+	return n, err
+}
+
+func (w *bangStreamWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.flushLocked(true)
+}
+
+func (w *bangStreamWriter) flushLocked(all bool) {
+	if len(w.pending) == 0 || w.pump == nil {
+		if all {
+			w.pending = nil
+		}
+		return
+	}
+	chunk := ""
+	if !all {
+		i := bytes.LastIndexByte(w.pending, '\n')
+		if i < 0 && len(w.pending) < 1024 {
+			return
+		}
+		if i >= 0 {
+			chunk = string(w.pending[:i+1])
+			w.pending = append([]byte(nil), w.pending[i+1:]...)
+		} else {
+			chunk = string(w.pending)
+			w.pending = nil
+		}
+	} else {
+		chunk = string(w.pending)
+		w.pending = nil
+	}
+	if chunk != "" {
+		w.pump.Send(cliBangOutputMsg{callID: w.callID, chunk: chunk})
+	}
 }
 
 func formatCompactTokens(n int) string {
@@ -54,6 +114,33 @@ func (m *cliModel) refreshContextStats() {
 		return
 	}
 	m.ctxStats = m.mgr.EstimateContextUsage(m.agentID, m.cwd)
+	m.applyResolvedContextWindow()
+}
+
+// applyResolvedContextWindow 用状态栏同一份已解析模型来定窗口。
+// 发第一条消息前还没有会话，EstimateContextUsage 会落到空配置的 8192，
+// 但开场已经能显示 qoder/DeepSeek-V4-Pro 这类模型，窗口不该写成 8.2k。
+func (m *cliModel) applyResolvedContextWindow() {
+	view := m.sessionView()
+	if !view.HasModel {
+		return
+	}
+	limit := llm.ContextLimit(llm.ApplyDefaults(view.Model))
+	if limit <= 0 {
+		return
+	}
+	st := m.ctxStats
+	if st.WindowLimitTok == limit {
+		return
+	}
+	st.WindowLimitTok = limit
+	if st.WindowLimitTok > 0 {
+		st.Percent = (st.EstimatedTok * 100) / st.WindowLimitTok
+		if st.Percent > 100 {
+			st.Percent = 100
+		}
+	}
+	m.ctxStats = st
 }
 
 func (m *cliModel) formatContextStatusBadge() string {
@@ -77,23 +164,99 @@ func (m *cliModel) formatContextStatusBadge() string {
 	)
 }
 
-func (m *cliModel) cyclePermissionMode() {
-	if m.mgr == nil || m.mgr.Approvals() == nil || m.agentID == "" {
+func permissionModeNotice(mode approval.Mode) string {
+	switch mode {
+	case approval.ModePlan:
+		return "权限模式 → plan：只读并做计划，写文件和会改环境的命令会被拒绝。切回 ask 或 auto 再动手。"
+	case approval.ModeReadOnly:
+		return "权限模式 → readonly：只读，写操作会直接拒绝，不会再询问。"
+	case approval.ModeFull:
+		return "权限模式 → full：全部放开，所有工具和命令都会直接执行、不再询问。此档危险，用完请切回 ask 或 auto。"
+	case approval.ModeAuto:
+		return "权限模式 → auto：工作区内的文件编辑可自动放行，命令和其他写操作仍可能要问。"
+	case approval.ModeAsk:
+		return "权限模式 → ask：谨慎模式，写操作和命令执行前都会先确认。"
+	default:
+		return "权限模式 → " + string(mode)
+	}
+}
+
+func (m *cliModel) currentPermissionMode() approval.Mode {
+	if m.pendingMode != "" {
+		return m.pendingMode
+	}
+	if m.mgr != nil && m.mgr.Approvals() != nil && m.agentID != "" {
+		return m.mgr.Approvals().ModeOf(m.agentID)
+	}
+	return approval.ModeAuto
+}
+
+func (m *cliModel) applyPermissionMode(next approval.Mode) {
+	if m.agentID != "" {
+		m.setPermissionMode(next)
 		return
 	}
-	cur := m.mgr.Approvals().ModeOf(m.agentID)
-	var next approval.Mode
-	switch cur {
-	case approval.ModeAsk:
-		next = approval.ModeAuto
-	case approval.ModeAuto:
-		next = approval.ModeReadOnly
-	default:
-		next = approval.ModeAsk
+	m.pendingMode = next
+	m.invalidateBannerCache()
+}
+
+func (m *cliModel) consumePendingPermissionMode() {
+	if m.pendingMode == "" || m.agentID == "" {
+		return
 	}
-	m.mgr.Approvals().SetMode(m.agentID, next)
-	m.copyNotice = "权限模式 → " + string(next)
-	m.copyNoticeUntil = time.Now().Add(2500 * time.Millisecond)
+	m.setPermissionMode(m.pendingMode)
+	m.pendingMode = ""
+}
+
+func (m *cliModel) showPermissionModeNotice(mode approval.Mode) {
+	m.copyNotice = permissionModeNotice(mode)
+	m.copyNoticeUntil = time.Now().Add(5 * time.Second)
+}
+
+func (m *cliModel) prominentNotice() string {
+	if m.copyNotice == "" || time.Now().After(m.copyNoticeUntil) {
+		return ""
+	}
+	if strings.HasPrefix(m.copyNotice, "权限模式") {
+		return m.copyNotice
+	}
+	return ""
+}
+
+func (m *cliModel) prominentNoticeHeight() int {
+	if m.prominentNotice() == "" {
+		return 0
+	}
+	return 1
+}
+
+func (m *cliModel) prominentNoticeView() string {
+	text := m.prominentNotice()
+	if text == "" {
+		return ""
+	}
+	return m.theme.Warn.Render(clitui.FitWidth("  "+text, m.width))
+}
+
+func (m *cliModel) cyclePermissionMode() {
+	if m.mgr == nil || m.mgr.Approvals() == nil {
+		return
+	}
+	cur := m.currentPermissionMode()
+	next := approval.NextMode(cur)
+	m.applyPermissionMode(next)
+	m.showPermissionModeNotice(next)
+}
+
+func (m *cliModel) setPermissionMode(next approval.Mode) {
+	if m.mgr == nil || m.agentID == "" {
+		return
+	}
+	if c := m.mgr.Approvals(); c != nil {
+		c.SetMode(m.agentID, next)
+	}
+	m.mgr.SetPermissionMode(m.agentID, string(next))
+	m.invalidateBannerCache()
 }
 
 func (m *cliModel) execBangCommand(rawCmd string) (tea.Model, tea.Cmd) {
@@ -112,14 +275,27 @@ func (m *cliModel) execBangCommand(rawCmd string) (tea.Model, tea.Cmd) {
 	m.rebuildViewport(true)
 	m.layout()
 
+	callID := fmt.Sprintf("bang-%d", time.Now().UnixNano())
+	m.cells = append(m.cells, transcriptCell{
+		kind:    cellTool,
+		callID:  callID,
+		tool:    "bash",
+		title:   cmdText,
+		input:   fmt.Sprintf(`{"command":%q}`, cmdText),
+		started: time.Now(),
+	})
+	m.rebuildViewport(true)
+	m.layout()
+
 	cwd := m.cwd
 	parentCtx := m.ctx
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	pump := m.uiPump
 	return m, func() tea.Msg {
 		start := time.Now()
-		cctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
+		cctx, cancel := context.WithCancel(parentCtx)
 		defer cancel()
 		c := proc.CommandContext(cctx, cmdText)
 		if cwd != "" {
@@ -127,9 +303,11 @@ func (m *cliModel) execBangCommand(rawCmd string) (tea.Model, tea.Cmd) {
 		}
 		proc.Setup(c)
 		var out bytes.Buffer
-		c.Stdout = &out
-		c.Stderr = &out
+		lw := &bangStreamWriter{buf: &out, pump: pump, callID: callID, cmd: cmdText}
+		c.Stdout = lw
+		c.Stderr = lw
 		err := c.Run()
+		lw.Flush()
 		code := 0
 		if err != nil {
 			if ee, ok := err.(*exec.ExitError); ok {
@@ -140,10 +318,27 @@ func (m *cliModel) execBangCommand(rawCmd string) (tea.Model, tea.Cmd) {
 		}
 		return cliBangResultMsg{
 			cmd:      cmdText,
+			callID:   callID,
 			output:   strings.TrimRight(out.String(), "\n"),
 			exitCode: code,
 			duration: time.Since(start),
 			err:      err,
+		}
+	}
+}
+
+func (m *cliModel) onBangOutput(msg cliBangOutputMsg) {
+	if msg.callID == "" || msg.chunk == "" {
+		return
+	}
+	for i := len(m.cells) - 1; i >= 0; i-- {
+		c := &m.cells[i]
+		if c.kind == cellTool && c.callID == msg.callID && !c.done {
+			c.output += msg.chunk
+			c.cacheWidth = 0
+			c.cachedView = ""
+			m.rebuildViewport(false)
+			return
 		}
 	}
 }
@@ -158,19 +353,39 @@ func (m *cliModel) onBangResult(msg cliBangResultMsg) {
 	if len(out) > 16000 {
 		out = out[:16000] + "\n... [输出过长已截断]"
 	}
-	callID := fmt.Sprintf("bang-%d", time.Now().UnixNano())
-	m.cells = append(m.cells, transcriptCell{
-		kind:     cellTool,
-		callID:   callID,
-		tool:     "bash",
-		title:    msg.cmd,
-		input:    fmt.Sprintf(`{"command":%q}`, msg.cmd),
-		output:   out,
-		status:   st,
-		exitCode: &ec,
-		duration: msg.duration,
-		done:     true,
-	})
+	callID := msg.callID
+	if callID == "" {
+		callID = fmt.Sprintf("bang-%d", time.Now().UnixNano())
+	}
+	matched := false
+	for i := len(m.cells) - 1; i >= 0; i-- {
+		c := &m.cells[i]
+		if c.kind == cellTool && c.callID == callID {
+			c.output = out
+			c.status = st
+			c.exitCode = &ec
+			c.duration = msg.duration
+			c.done = true
+			c.cacheWidth = 0
+			c.cachedView = ""
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		m.cells = append(m.cells, transcriptCell{
+			kind:     cellTool,
+			callID:   callID,
+			tool:     "bash",
+			title:    msg.cmd,
+			input:    fmt.Sprintf(`{"command":%q}`, msg.cmd),
+			output:   out,
+			status:   st,
+			exitCode: &ec,
+			duration: msg.duration,
+			done:     true,
+		})
+	}
 	m.tools = append(m.tools, clitui.ToolRecord{
 		CallID:   callID,
 		Tool:     "bash",
@@ -180,7 +395,7 @@ func (m *cliModel) onBangResult(msg cliBangResultMsg) {
 		ExitCode: &ec,
 		Duration: msg.duration,
 	})
-	m.rebuildViewport(true)
+	m.rebuildViewport(false)
 	m.layout()
 }
 
@@ -481,10 +696,7 @@ func (m *cliModel) cmdSkills(arg string) (string, string) {
 		return fmt.Sprintf("✓ 已重新扫描技能目录，当前共发现 %d 项可用技能。", len(list)), ""
 	}
 	if trimmed != "" {
-		skName, extra := splitSlash(trimmed)
-		if sk, ok := m.mgr.ReadSkillFor(m.cwd, skName); ok {
-			return "", buildSkillActivationPrompt(sk, extra)
-		}
+		skName, _ := splitSlash(trimmed)
 		return fmt.Sprintf("未找到技能 %q（输入 /skills 查看全部已发现技能）", skName), ""
 	}
 
@@ -535,19 +747,81 @@ func buildSkillActivationPrompt(sk skill.Skill, userExtra string) string {
 	return b.String()
 }
 
-func (m *cliModel) tryInvokeSkillSlash(slashName, arg string) (string, bool) {
-	if m.mgr == nil {
+func skillActivationPayload(sk skill.Skill, userExtra string) (display, prompt string) {
+	prompt = buildSkillActivationPrompt(sk, userExtra)
+	return compactSkillDisplay(sk.Name, userExtra, sk.Description), prompt
+}
+
+func compactSkillDisplay(name, userExtra, desc string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "使用技能 %s", strings.TrimSpace(name))
+	if d := strings.TrimSpace(firstLine(desc)); d != "" {
+		fmt.Fprintf(&b, " · %s", d)
+	}
+	extra := strings.TrimSpace(userExtra)
+	if extra != "" {
+		fmt.Fprintf(&b, "\n%s", extra)
+	} else {
+		b.WriteString("\n（技能正文已在后台交给模型，界面不展开全文）")
+	}
+	return b.String()
+}
+
+func compactSkillUserText(raw string) (string, bool) {
+	if !strings.Contains(raw, "请严格遵循以下技能规范") && !strings.Contains(raw, "<skill name=") {
 		return "", false
+	}
+	name := ""
+	if i := strings.Index(raw, "《"); i >= 0 {
+		if j := strings.Index(raw[i+len("《"):], "》"); j >= 0 {
+			name = raw[i+len("《") : i+len("《")+j]
+		}
+	}
+	if name == "" {
+		const prefix = `<skill name="`
+		if i := strings.Index(raw, prefix); i >= 0 {
+			rest := raw[i+len(prefix):]
+			if j := strings.Index(rest, `"`); j >= 0 {
+				name = rest[:j]
+			}
+		}
+	}
+	if strings.TrimSpace(name) == "" {
+		name = "技能"
+	}
+	extra := ""
+	if i := strings.Index(raw, "当前任务与补充上下文："); i >= 0 {
+		extra = strings.TrimSpace(raw[i+len("当前任务与补充上下文："):])
+	}
+	return compactSkillDisplay(name, extra, ""), true
+}
+
+func visibleUserTranscript(raw string) string {
+	if label, ok := compactSkillUserText(raw); ok {
+		return label
+	}
+	return raw
+}
+
+func (m *cliModel) tryInvokeSkillSlash(slashName, arg string) (skill.Skill, string, bool) {
+	if m.mgr == nil {
+		return skill.Skill{}, "", false
 	}
 	name := strings.TrimPrefix(strings.TrimSpace(slashName), "/")
 	if name == "" {
-		return "", false
+		return skill.Skill{}, "", false
 	}
 	sk, ok := m.mgr.ReadSkillFor(m.cwd, name)
 	if !ok {
-		return "", false
+		return skill.Skill{}, "", false
 	}
-	return buildSkillActivationPrompt(sk, arg), true
+	return sk, arg, true
+}
+
+func (m *cliModel) submitSkill(sk skill.Skill, extra string) (tea.Model, tea.Cmd) {
+	display, prompt := skillActivationPayload(sk, extra)
+	m.layout()
+	return m.submitPrompt(display, prompt)
 }
 
 func (m *cliModel) cmdMCP() string {

@@ -75,7 +75,7 @@ type Agent struct {
 	WorktreeFrom string `json:"worktreeFrom,omitempty"`
 	// BioPinned 为真时，简介是用户写的，一轮结束不再覆盖。
 	BioPinned bool `json:"bioPinned,omitempty"`
-	// PermissionMode 是这个会话的权限档（ask / auto / readonly）。
+	// PermissionMode 是这个会话的权限档（ask / auto / full / readonly / plan）。
 	// 空等于 ask。必须落盘：之前只存在审批中心的内存 map 里，
 	// 用户选了自动，重启后又变回每次问。
 	PermissionMode string `json:"permissionMode,omitempty"`

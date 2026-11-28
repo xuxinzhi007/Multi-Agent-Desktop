@@ -268,6 +268,13 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, text, chann
 		dynamicParts = append(dynamicParts, fmt.Sprintf("项目规范（来自工作区 %s）：\n%s", guideFile, guideBody))
 	}
 	dynamicParts = append(dynamicParts, loopSystemPromptDynamic(workDir, a.EffectiveExtraDirs(), m.FeishuOn()))
+	mode := ""
+	if c := m.Approvals(); c != nil {
+		mode = string(c.ModeOf(a.ID))
+	}
+	if hint := permissionModePrompt(mode); hint != "" {
+		dynamicParts = append(dynamicParts, hint)
+	}
 
 	// 静态段在前、动态段在尾部，一次拼成 Runner.System；循环每轮原样重申。
 	system := assembleSystemPrompt(static, dynamicParts)
@@ -647,6 +654,19 @@ func loopSystemPromptDynamic(workDir string, extra []string, feishuOn bool) stri
 // assembleSystemPrompt 按缓存边界把静态段与动态块拼成 Runner.System。
 // 纯函数：同一输入逐字节相同；抽出来是为了在不启 Manager 的情况下
 // 直接测「构造时冻结、多次装配结果一致」。顺序恒定：静态段在前，动态块在尾部。
+func permissionModePrompt(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "plan":
+		return "当前是计划模式：只阅读与分析，给出分步计划。不要调用会修改文件的工具，也不要执行会改动环境的命令。只读查看（读文件、搜索、git status / git log / git diff 等）可以做。等用户把权限改成 ask 或 auto 后再动手。"
+	case "readonly":
+		return "当前是只读模式：不要修改文件，不要执行会改动环境的命令。只阅读与分析。"
+	case "full":
+		return "当前是全部放开模式：写文件和执行命令都不必等用户批准。仍不要触及工作区以外的路径，也不要执行危险命令。"
+	default:
+		return ""
+	}
+}
+
 func assembleSystemPrompt(static string, dynamicParts []string) string {
 	return strings.Join(append([]string{static}, dynamicParts...), "\n\n")
 }

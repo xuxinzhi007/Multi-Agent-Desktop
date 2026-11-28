@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/workdir"
 )
@@ -65,6 +66,10 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, text, channelI
 	// 会话之前在别的模型上自动压缩过的话，摘要和分界点照样认。
 	summary, history = contextView(history, summary, covered)
 	prompt, _ := buildDoubaoPrompt(role, workDir, summary, history)
+	mode := doubaoSessionMode(m, a)
+	if extra := doubaoModePrompt(mode); extra != "" {
+		prompt = extra + "\n\n" + prompt
+	}
 	if len(images) > 0 {
 		var b strings.Builder
 		b.WriteString(prompt)
@@ -74,7 +79,7 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, text, channelI
 		}
 		prompt = b.String()
 	}
-	run := llm.DoubaoCLIRun{WorkDir: workDir, Prompt: prompt, Model: cfg.Model, Effort: cfg.Thinking}
+	run := llm.DoubaoCLIRun{WorkDir: workDir, Prompt: prompt, Model: cfg.Model, Effort: cfg.Thinking, PermissionMode: mode}
 
 	stream, err := llm.StreamDoubaoCLI(runCtx, run)
 	if err != nil {
@@ -364,4 +369,28 @@ func gitFileDiff(workDir, path string) string {
 		return ""
 	}
 	return clipResult(s, 3000)
+}
+
+func doubaoSessionMode(m *Manager, a *Agent) string {
+	if m != nil {
+		if c := m.Approvals(); c != nil {
+			return string(c.ModeOf(a.ID))
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.PermissionMode
+}
+
+// doubaoModePrompt 补充只读 / 计划约束。豆包 CLI 没有这两种协议档位，
+// 只能靠提示词约束，并配合 ask_always，不能当成强制拦截。
+func doubaoModePrompt(mode string) string {
+	switch approval.ParseMode(mode) {
+	case approval.ModePlan:
+		return "当前是计划模式：只阅读与分析，给出分步计划。不要修改文件，不要执行会改动环境的命令。只读查看可以做。等用户把权限改成 ask 或 auto 后再动手。"
+	case approval.ModeReadOnly:
+		return "当前是只读模式：不要修改文件，不要执行会改动环境的命令。只阅读与分析。"
+	default:
+		return ""
+	}
 }
