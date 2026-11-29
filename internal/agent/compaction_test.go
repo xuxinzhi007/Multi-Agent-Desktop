@@ -778,3 +778,37 @@ func TestEstimateContextUsageForDoubaoMatchesPrompt(t *testing.T) {
 		t.Fatalf("窗口 = %d", st.WindowLimitTok)
 	}
 }
+
+func TestEstimateContextUsageIncludesAttachedNotes(t *testing.T) {
+	m := newTestManager(t)
+	a := m.Create("a1", "主对话", "")
+	if err := m.SetAgentLLM(a.ID, llm.Config{Provider: "openai", BaseURL: "http://x", APIKey: "k", Model: "qwen3-max"}); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	kb := &memNotes{items: []map[string]any{
+		{"id": "keep", "title": "已挂约定", "body": "只应计入这一条", "source": "manual"},
+		{"id": "noise", "title": "全库噪音", "body": "不应计入", "source": "auto"},
+	}}
+	m.SetKnowledge(kb)
+
+	before := m.EstimateContextUsage(a.ID, dir)
+	if before.InjectedNoteCount != 0 || len(before.InjectedNotes) != 0 {
+		t.Fatalf("no attachments: %+v", before)
+	}
+
+	if err := m.AttachNote(a.ID, "keep"); err != nil {
+		t.Fatal(err)
+	}
+	after := m.EstimateContextUsage(a.ID, dir)
+	if after.InjectedNoteCount != 1 || len(after.InjectedNotes) != 1 || after.InjectedNotes[0] != "已挂约定" {
+		t.Fatalf("injected=%d titles=%v", after.InjectedNoteCount, after.InjectedNotes)
+	}
+	if after.EstimatedTok <= before.EstimatedTok {
+		t.Fatalf("token estimate should include the injected catalog: before=%d after=%d", before.EstimatedTok, after.EstimatedTok)
+	}
+	block, _ := kb.View(a.ID, a.Role, []string{"keep"}, "", 1600)
+	if after.EstimatedTok != before.EstimatedTok+llm.EstTokens(block) {
+		t.Fatalf("added %d tokens, want %d for %q", after.EstimatedTok-before.EstimatedTok, llm.EstTokens(block), block)
+	}
+}

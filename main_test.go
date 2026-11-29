@@ -17,6 +17,7 @@ import (
 	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/channel"
 	"multi-agent-desktop/internal/config"
+	"multi-agent-desktop/internal/knowledge"
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/tool"
 )
@@ -666,6 +667,37 @@ func TestKnowledgeProviderNotesForSystemPrompt(t *testing.T) {
 	}
 }
 
+func TestKnowledgeProviderViewAttachedOnly(t *testing.T) {
+	kb := newTestKB(t)
+	attached, err := kb.Upsert(knowledge.Note{ID: "keep", Title: "已挂约定", Body: "只应出现在目录里", Source: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kb.Upsert(knowledge.Note{ID: "noise", Title: "全库噪音", Body: "不应出现在目录里", Source: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	prov := &knowledgeProvider{store: kb}
+
+	block, ids := prov.View("a1", "后端", nil, "随便问问", 1600)
+	if block != "" || len(ids) != 0 {
+		t.Fatalf("no attachments should not dump the library: block=%q ids=%v", block, ids)
+	}
+
+	block, ids = prov.View("a1", "后端", []string{attached.ID, "missing"}, "", 1600)
+	if len(ids) != 1 || ids[0] != "keep" {
+		t.Fatalf("ids=%v, want only attached keep", ids)
+	}
+	if !strings.Contains(block, "已挂约定") || !strings.Contains(block, "手动") {
+		t.Fatalf("catalog should list attached title and source: %q", block)
+	}
+	if strings.Contains(block, "全库噪音") {
+		t.Fatalf("catalog must not include unattached notes: %q", block)
+	}
+	if strings.Contains(block, "可查的知识") {
+		t.Fatalf("catalog wording should no longer describe a whole-library index: %q", block)
+	}
+}
+
 // TC-029 —— SendToChannel 只推频道消息，不重复创建频道；
 // 成员回复走 agent.message（频道 Messages 只有用户那一条）。
 func TestSendToChannelDoesNotDuplicateChannel(t *testing.T) {
@@ -843,7 +875,7 @@ func TestMockPromptDoesNotLeaveAgentBlocked(t *testing.T) {
 		if sn.Status == agent.StatusBlocked {
 			t.Fatalf("agent 卡在 blocked（reason=%q）：mock 路径不应产生假审批状态", sn.BlockedReason)
 		}
-		if sn.Status == agent.StatusIdle && len(sn.Messages) >= 3 {
+		if sn.Status == agent.StatusIdle && len(sn.Messages) >= 2 {
 			return // 正常收尾
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -929,7 +961,7 @@ func TestPrivateSendDoesNotTouchChannels(t *testing.T) {
 	for time.Now().Before(deadline) {
 		raw, _ := s.mgr.Get(a.ID)
 		sn := raw.Snapshot()
-		if sn.Status == agent.StatusIdle && len(sn.Messages) >= 3 {
+		if sn.Status == agent.StatusIdle && len(sn.Messages) >= 2 {
 			break
 		}
 		time.Sleep(30 * time.Millisecond)
@@ -1028,13 +1060,19 @@ func TestListAgentsKeepsHistoryOffTheWire(t *testing.T) {
 	if err := s.mgr.Save(); err != nil {
 		t.Fatal(err)
 	}
-	buf, err := os.ReadFile(path)
+	saved, err := agent.ReadPersistedAgents(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(buf)
-	if !strings.Contains(text, "note-0") || !strings.Contains(text, "note-4") {
-		t.Fatal("agents.json dropped history")
+	if len(saved) != 1 {
+		t.Fatalf("persisted agents = %d, want 1", len(saved))
+	}
+	joined := ""
+	for _, msg := range saved[0].Messages {
+		joined += msg.Content
+	}
+	if !strings.Contains(joined, "note-0") || !strings.Contains(joined, "note-4") {
+		t.Fatal("session store dropped history")
 	}
 }
 
@@ -1152,14 +1190,18 @@ func TestSetAgentPermissionResolvesPendingCards(t *testing.T) {
 	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	s.mgr.SetApprovals(approval.New(nil))
 	c := s.mgr.Approvals()
+	root := t.TempDir()
+	c.SetRoots(a.ID, root, nil)
+	c.SetMode(a.ID, approval.ModeAsk)
+	inRoot := filepath.Join(root, "a.txt")
 
-	// (a) 文件编辑卡：切 auto 立刻放行。
+	// (a) 先在 ask 下挂卡，再切 auto：根内编辑立刻放行（越界的不会静默放掉）。
 	{
 		done := make(chan bool, 1)
 		go func() {
 			ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
 				Name:  "edit_file",
-				Input: []byte(`{"path":"a.txt"}`),
+				Input: []byte(`{"path":"` + inRoot + `"}`),
 			})
 			done <- ok
 		}()
@@ -1248,4 +1290,48 @@ func TestSetAgentPermissionRejectsUnknownMode(t *testing.T) {
 		})
 	}()
 	waitPendingCard(t, c)
+}
+
+func TestSetAgentPermissionAutoKeepsOutOfRootWrite(t *testing.T) {
+	s := newTestAPI(t)
+	defer stopAll(t, s)
+	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	s.mgr.SetApprovals(approval.New(nil))
+	c := s.mgr.Approvals()
+	c.SetRoots(a.ID, t.TempDir(), nil)
+	outside := filepath.Join(t.TempDir(), "out.txt")
+	done := make(chan bool, 1)
+	go func() {
+		ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
+			Name:  "edit_file",
+			Input: []byte(`{"path":"` + outside + `"}`),
+		})
+		done <- ok
+	}()
+	waitPendingCard(t, c)
+	if _, err := s.SetAgentPermission(a.ID, "auto"); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Pending()) != 1 {
+		t.Fatalf("越界写在 auto 下应当仍 pending，pending=%d", len(c.Pending()))
+	}
+	select {
+	case <-done:
+		t.Fatal("越界写不应因切到 auto 被放行")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestToApprovalDoneParsesStructAndMap(t *testing.T) {
+	d, ok := toApprovalDone(approval.Done{ID: "ap-1", Allow: true, Remember: true, Reason: "本会话"})
+	if !ok || !d.Allow || !d.Remember || d.ID != "ap-1" {
+		t.Fatalf("struct 解析失败：%+v ok=%v", d, ok)
+	}
+	d, ok = toApprovalDone(map[string]any{"id": "ap-2", "allow": true, "project": true})
+	if !ok || !d.Allow || !d.Project || d.ID != "ap-2" {
+		t.Fatalf("map 解析失败：%+v ok=%v", d, ok)
+	}
+	if id, ok := approvalDoneID("ap-3"); !ok || id != "ap-3" {
+		t.Fatalf("字符串 id 应兼容：%q ok=%v", id, ok)
+	}
 }

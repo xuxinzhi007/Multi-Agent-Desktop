@@ -13,8 +13,8 @@ const AGENT = {
   workDir: '/tmp/e2e-project',
 }
 
-async function openChat(page: Page) {
-  await mockRuntime(page, { agents: [AGENT], channels: [], notes: [], feishu: [] })
+async function openChat(page: Page, sessionChanges?: import('./mock-runtime').SessionChangesMock) {
+  await mockRuntime(page, { agents: [AGENT], channels: [], notes: [], feishu: [], sessionChanges })
   await page.goto('/')
   await page.waitForSelector('.c-shell')
   await page.getByRole('button', { name: '会话 后端', exact: true }).click()
@@ -55,21 +55,44 @@ test('同名并行工具按 callId 回填，输入和完整结果可以展开', 
   await expect(cardA.getByText('{"path":"a.go"}')).toBeVisible()
 })
 
-test('改动页显示实际文件路径和 diff，只有 end 的事件也不丢', async ({ page }) => {
-  await openChat(page)
-  await emit(page, 'agent.tool', {
-    id: 'a1', callId: 'write-1', tool: 'edit_file', phase: 'end', status: 'ok',
-    content: 'edited a.go', output: 'edited a.go', path: 'internal/a.go',
-    diff: '@@ -1 +1 @@\n-old\n+new', durationMs: 12,
+test('改动页显示工作区真实路径和 diff，而不是工具事件占位', async ({ page }) => {
+  await openChat(page, {
+    workDir: '/tmp/e2e-project',
+    branch: 'main',
+    isGit: true,
+    files: [{
+      path: 'internal/a.go',
+      source: 'git',
+      status: 'modified',
+      add: 1,
+      del: 1,
+      diff: '@@ -1 +1 @@\n-old\n+new',
+    }],
   })
 
   const inspector = page.locator('aside').last()
   await inspector.getByRole('button', { name: /改动/ }).click()
+  await expect(inspector.getByText('未提交改动', { exact: true })).toBeVisible()
+  await expect(inspector.getByText('/tmp/e2e-project')).toBeVisible()
   const change = inspector.locator('[data-file-change="internal/a.go"]')
   await expect(change).toBeVisible()
-  await expect(change).toContainText('已落盘')
+  await expect(change).toContainText('已修改')
   await expect(change).toContainText('@@ -1 +1 @@')
   await expect(change).toContainText('+new')
+})
+
+test('没有改动时检查器改动页如实说明，不编一份假清单', async ({ page }) => {
+  await openChat(page, {
+    workDir: '/tmp/e2e-project',
+    branch: 'main',
+    isGit: true,
+    files: [],
+    emptyReason: '当前检出没有未提交改动。',
+  })
+  const inspector = page.locator('aside').last()
+  await inspector.getByRole('button', { name: /改动/ }).click()
+  await expect(inspector.getByText('当前检出没有未提交改动。')).toBeVisible()
+  await expect(inspector.locator('[data-file-change]')).toHaveCount(0)
 })
 
 test('正文开始流式输出后，思考文本仍然展开可见', async ({ page }) => {

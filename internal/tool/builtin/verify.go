@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -55,9 +56,12 @@ func (*Verify) Description() string {
 		"reporting success — do NOT substitute a single bash run for it. Read-only, no approval prompt. " +
 		"scope: \"go\" | \"ts\" | \"both\"; omit to infer from the working directory: " +
 		"go.mod and package.json both present → both; only go.mod → go; only package.json → ts; neither → go. " +
-		"Default commands: Go runs `go build ./...`; TypeScript runs the `verify:` command from config.yaml " +
-		"at the repo root (fallback `npx tsc --noEmit`); both runs Go then TypeScript and merges results. " +
-		"cmd: optional single build/test command overriding the default (go/npm/npx/pnpm/yarn/cargo/mvn/gradle/pytest/make prefixes only), restricted to the working directory. " +
+		"Default commands: Go runs `go build ./...`, `go vet ./...`, and `go test` on packages changed in git (not a full -race or e2e suite). " +
+		"TypeScript uses the `verify:` command from config.yaml if present, otherwise a lightweight package.json `scripts.verify` or `npx tsc --noEmit`; " +
+		"a lightweight `scripts.test` is added when present. Scripts that look like full e2e or `go test -race` are skipped as too heavy. " +
+		"Independent Go and TypeScript steps run concurrently. " +
+		"cmd: optional single build/test command overriding the default (go/npm/npx/pnpm/yarn/cargo/mvn/gradle/pytest/make prefixes only), restricted to the working directory; " +
+		"when set, only that command runs and the result states that the default suite was skipped. " +
 		"timeoutSec: default 180, upper bound 600."
 }
 
@@ -115,6 +119,8 @@ type verifyReport struct {
 	// ChangedTests 是本次改动涉及的测试文件。非空时"红变绿"要被人看见，
 	// 它也是模型可以自证的线索（不是我改的断言，那就是别人改的）。
 	ChangedTests []string `json:"changedTests,omitempty"`
+	// Override 为 true 表示模型用 cmd 覆盖了默认套件，只跑了这一条。
+	Override bool `json:"override,omitempty"`
 }
 
 // plan 解析入参，定出 scope 与要跑的步骤。默认命令不是硬编码一条：
@@ -147,19 +153,13 @@ func (v *Verify) plan(in verifyInput) (scope string, steps []verifyStep, overrid
 			steps = append(steps, st)
 		}
 	case "ts":
-		steps = append(steps, verifyStep{Kind: "ts", Command: tsVerifyCommand(v.WorkDir)})
-		if st, ok := tsLintStep(v.WorkDir); ok {
-			steps = append(steps, st)
-		}
+		steps = append(steps, tsNativeSteps(v.WorkDir)...)
 	case "both":
 		steps = append(steps, goVerifySteps()...)
 		if st, ok := goTestStep(v.WorkDir); ok {
 			steps = append(steps, st)
 		}
-		steps = append(steps, verifyStep{Kind: "ts", Command: tsVerifyCommand(v.WorkDir)})
-		if st, ok := tsLintStep(v.WorkDir); ok {
-			steps = append(steps, st)
-		}
+		steps = append(steps, tsNativeSteps(v.WorkDir)...)
 	}
 	return scope, steps, "", nil
 }
@@ -195,24 +195,8 @@ func inferScope(workDir string) string {
 // 文件缺失、键缺失或为空时回落 npx tsc --noEmit。
 // 注意：这个值只服务 TS 侧，绝不拿去验 Go 改动。
 func tsVerifyCommand(workDir string) string {
-	data, err := os.ReadFile(filepath.Join(workDir, "config.yaml"))
-	if err != nil {
-		return "npx tsc --noEmit"
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "verify") {
-			continue
-		}
-		idx := strings.Index(trimmed, ":")
-		if idx < 0 {
-			continue
-		}
-		val := strings.TrimSpace(trimmed[idx+1:])
-		val = strings.Trim(val, `"'`)
-		if val != "" {
-			return val
-		}
+	if cmd, ok := tsConfigVerify(workDir); ok {
+		return cmd
 	}
 	return "npx tsc --noEmit"
 }
@@ -378,14 +362,17 @@ func (v *Verify) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 	}
 
 	timeout := time.Duration(timeoutSec) * time.Second
-	rep := verifyReport{Scope: scope, ChangedTests: changedTestFiles(gitChangedFiles(v.WorkDir))}
+	rep := verifyReport{
+		Scope:        scope,
+		ChangedTests: changedTestFiles(gitChangedFiles(v.WorkDir)),
+		Override:     override != "",
+	}
+	start := time.Now()
+	rep.Commands = v.runSteps(ctx, steps, timeout)
+	rep.DurationMS = int(time.Since(start).Milliseconds())
 	overall := "ok"
 	overallCode := 0
-
-	for _, step := range steps {
-		vc := v.runStep(ctx, step, timeout)
-		rep.Commands = append(rep.Commands, vc)
-		rep.DurationMS += vc.DurationMS
+	for _, vc := range rep.Commands {
 		switch vc.Status {
 		case "timeout":
 			overall = "timeout"
@@ -394,6 +381,10 @@ func (v *Verify) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 				overall = "fail"
 			}
 			overallCode = vc.ExitCode
+		case "canceled":
+			if overall == "ok" {
+				overall = "fail"
+			}
 		}
 	}
 	rep.Status = overall
@@ -416,6 +407,39 @@ func (v *Verify) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 		res.Meta.Diff = string(b)
 	}
 	return res
+}
+
+// runSteps 跑一组检查：Go 与 TS 两组彼此独立，并发执行以缩短墙钟；
+// 组内保持原有顺序（先 build 再 vet 再测）。一组失败不会取消另一组，
+// 好让模型一次看到两侧的红。取消或超时仍走 ctx。
+func (v *Verify) runSteps(ctx context.Context, steps []verifyStep, timeout time.Duration) []verifyCommand {
+	out := make([]verifyCommand, len(steps))
+	if len(steps) == 0 {
+		return out
+	}
+	var goIdx, otherIdx []int
+	for i, step := range steps {
+		if step.Kind == "go" {
+			goIdx = append(goIdx, i)
+		} else {
+			otherIdx = append(otherIdx, i)
+		}
+	}
+	runGroup := func(idxs []int) {
+		for _, i := range idxs {
+			out[i] = v.runStep(ctx, steps[i], timeout)
+		}
+	}
+	if len(goIdx) == 0 || len(otherIdx) == 0 {
+		runGroup(append(goIdx, otherIdx...))
+		return out
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); runGroup(goIdx) }()
+	go func() { defer wg.Done(); runGroup(otherIdx) }()
+	wg.Wait()
+	return out
 }
 
 // runStep 跑单条检查，采集输出并解析失败摘要。
@@ -524,6 +548,9 @@ func renderVerifyReport(rep verifyReport) string {
 	var b strings.Builder
 	verb := map[string]string{"ok": "通过", "fail": "失败", "timeout": "超时", "canceled": "已停止"}[rep.Status]
 	fmt.Fprintf(&b, "verify: %s（scope: %s，%d 条命令，共 %dms）", verb, rep.Scope, len(rep.Commands), rep.DurationMS)
+	if rep.Override {
+		b.WriteString("\n注意：本次只跑了覆盖命令（cmd），默认检查套件被跳过。")
+	}
 
 	if len(rep.ChangedTests) > 0 {
 		fmt.Fprintf(&b, "\n注意：本次改动包含测试文件（%s）。测试从红变绿时，先确认是通过实现修好的，还是断言被放宽了。",

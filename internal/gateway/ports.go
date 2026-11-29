@@ -108,14 +108,19 @@ type SessionPort interface {
 
 // ApprovalView 是一张待审批卡片的只读视图，形状对齐 approval.View。
 type ApprovalView struct {
-	ID        string `json:"id"`
-	AgentID   string `json:"agentId"`
-	AgentName string `json:"agentName"`
-	Tool      string `json:"tool"`
-	Title     string `json:"title"`
-	Detail    string `json:"detail"`
-	Diff      string `json:"diff,omitempty"`
-	CreatedAt int64  `json:"createdAt"`
+	ID            string `json:"id"`
+	AgentID       string `json:"agentId"`
+	AgentName     string `json:"agentName"`
+	Tool          string `json:"tool"`
+	Title         string `json:"title"`
+	Detail        string `json:"detail"`
+	Diff          string `json:"diff,omitempty"`
+	CreatedAt     int64  `json:"createdAt"`
+	Why           string `json:"why,omitempty"`
+	RootAgentID   string `json:"rootAgentId,omitempty"`
+	RootAgentName string `json:"rootAgentName,omitempty"`
+	ParentID      string `json:"parentId,omitempty"`
+	Root          string `json:"root,omitempty"`
 }
 
 // ApprovalPort 是网关对审批中心的最小依赖面：查待办、转发决定。

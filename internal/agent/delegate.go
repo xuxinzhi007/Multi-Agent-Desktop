@@ -14,7 +14,6 @@ import (
 	"multi-agent-desktop/internal/tool"
 	"multi-agent-desktop/internal/tool/builtin"
 	"multi-agent-desktop/internal/workdir"
-	"multi-agent-desktop/internal/worktree"
 )
 
 // 派活：把一个任务切成几块，各建一个子会话并行做，再把结果收成一条汇总。
@@ -222,18 +221,12 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 
 		k := spawnResult{agent: created, task: t}
 		if opts.useWorktree {
-			info, werr := worktree.Add(ctx, opts.baseDir, created.Name)
-			if werr == nil {
-				created.mu.Lock()
-				created.Worktree = info.Path
-				created.WorktreeBranch = info.Branch
-				created.WorktreeRepo = info.Repo
-				created.WorktreeFrom = opts.baseDir
-				created.WorkDir = info.Path
-				created.mu.Unlock()
-				k.branch = info.Branch
-			} else {
+			// EnableWorktree 是幂等的：mode=all 时 SetAgentWorkDir 可能已经建过一份，
+			// 不要再 worktree.Add 一次，否则会留下 -2 目录和孤儿分支。
+			if werr := m.EnableWorktree(ctx, created.ID); werr != nil {
 				k.iso = "未隔离：" + errText(werr)
+			} else if info, ok := m.WorktreeInfo(created.ID); ok {
+				k.branch = info.Branch
 			}
 		} else {
 			k.iso = "共用目录"
@@ -556,6 +549,7 @@ func readOnlyRegistry(workDir string, extra []string) *tool.Registry {
 	reg.Register(&builtin.Glob{WorkDir: workDir, ExtraDirs: extra})
 	reg.Register(&builtin.RepoMap{WorkDir: workDir, ExtraDirs: extra})
 	reg.Register(&builtin.WebFetch{})
+	reg.Register(&builtin.WebSearch{})
 	return reg
 }
 
@@ -584,6 +578,8 @@ func (m *Manager) workRegistry(parent, child *Agent, workDir string, extra []str
 	reg.Register(&builtin.Glob{WorkDir: workDir, ExtraDirs: extra})
 	reg.Register(&builtin.RepoMap{WorkDir: workDir, ExtraDirs: extra, Scope: scope, Request: request})
 	reg.Register(&builtin.WebFetch{})
+	reg.Register(&builtin.WebSearch{})
+	// 临时写任务没有自己的隔离工作树，不注册合回 / 丢弃工具。
 
 	label := parent.Name + " › " + child.Name
 	if appr := m.Approvals(); appr != nil {
@@ -619,7 +615,7 @@ func (m *Manager) runTransientRead(ctx context.Context, parent *Agent, t spawnTa
 // runTransient 在同进程里跑一个临时子任务（read 或 write，看 t.Mode）。
 //
 // 与 isolated 子会话的区别：
-//   - 不进 m.agents / m.order，不发 agent.created，不写 agents.json；
+//   - 不进 m.agents / m.order，不发 agent.created，不写会话存档；
 //   - 不开 git 工作树，在父会话的根集合上直接跑；
 //   - 独立上下文（只收 brief，不灌父历史）、独立 loop，跑完对象即可丢弃；
 //   - 只把最终文本回给父级；write 任务改过的文件记进 log。
@@ -678,7 +674,7 @@ func runTransientMock(ctx context.Context, m *Manager, a *Agent, brief string) (
 	stream, err := client.Stream(ctx, []llm.Message{
 		{Role: "system", Content: loopSystemPrompt(
 			identity{Name: a.Name, ID: a.ID, Role: a.Role},
-			a.EffectiveWorkDir(m), a.EffectiveExtraDirs(), m.FeishuOn())},
+			a.EffectiveWorkDir(m), a.EffectiveExtraDirs(), false)},
 		{Role: "user", Content: brief, Timestamp: time.Now().Unix()},
 	})
 	if err != nil {

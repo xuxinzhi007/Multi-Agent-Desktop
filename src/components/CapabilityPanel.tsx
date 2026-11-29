@@ -10,6 +10,12 @@ import { API, type Capability, type SkillView } from '../mygo'
  *
  * 之前这些只存在于系统提示里，用户只能靠猜。
  */
+function sourceLabel(scope?: string) {
+  if (scope === 'workspace') return '工作区'
+  if (scope === 'foreign') return '外部'
+  return '本应用'
+}
+
 export default function CapabilityPanel({ agentId }: { agentId: string | null }) {
   const [caps, setCaps] = useState<Capability[]>([])
   const [skills, setSkills] = useState<SkillView[]>([])
@@ -21,7 +27,7 @@ export default function CapabilityPanel({ agentId }: { agentId: string | null })
   const [err, setErr] = useState('')
 
   const reload = useCallback(() => {
-    API.listSkills().then((s) => setSkills(s ?? [])).catch(() => {})
+    API.listSkills(agentId ?? '').then((s) => setSkills(s ?? [])).catch(() => {})
     API.skillDir().then(setDir).catch(() => {})
     if (agentId) API.agentCapabilities(agentId).then((c) => setCaps(c ?? [])).catch(() => {})
   }, [agentId])
@@ -34,7 +40,7 @@ export default function CapabilityPanel({ agentId }: { agentId: string | null })
       return
     }
     try {
-      const sk = await API.readSkill(id)
+      const sk = await API.readSkill(id, agentId ?? '')
       setBody(sk.body ?? '')
       setOpen(id)
     } catch (e) {
@@ -135,6 +141,7 @@ export default function CapabilityPanel({ agentId }: { agentId: string | null })
                 {open === sk.id ? '▾' : '▸'}
               </span>
               <span className="c-caps__skillname">{sk.name}</span>
+              <span className="c-caps__source">{sk.source || sourceLabel(sk.scope)}</span>
               <span className="c-caps__skilldesc">{sk.description}</span>
             </button>
             {open === sk.id && <pre className="c-caps__body">{body}</pre>}

@@ -1803,6 +1803,18 @@
   flex: 0 0 auto;
 }
 
+.c-msg--steer {
+  margin-top: var(--space-2);
+  margin-bottom: var(--space-3);
+  padding: 6px 10px;
+  border-left: 2px solid var(--info);
+  background: var(--info-dim);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+}
+
 .c-msg--user {
   display: flex;
   justify-content: flex-end;
@@ -2032,6 +2044,22 @@
   color: var(--text-secondary);
 }
 
+.c-think__output {
+  margin: 0 0 6px;
+  padding: 7px 8px;
+  max-height: 140px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .c-think__pulse {
   width: 7px;
   height: 7px;
@@ -2134,6 +2162,140 @@
   flex-wrap: wrap;
   gap: 6px;
   margin-top: 8px;
+}
+
+/* 写操作审批：全屏模态，保证切走会话时也能看见正在等的卡。 */
+.c-approval-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--bg-base) 45%, transparent);
+  backdrop-filter: blur(6px);
+}
+.c-approval-dialog__panel {
+  width: 640px;
+  max-width: 94vw;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+.c-approval-dialog__head {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.c-approval-dialog__head-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.c-approval-dialog__title {
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.c-approval-dialog__queue {
+  margin-left: auto;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+.c-approval-dialog__who {
+  margin-top: 4px;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+.c-approval-dialog__who .c-badge {
+  margin-right: 6px;
+  font-size: var(--text-xs);
+}
+.c-approval-dialog__why {
+  margin-top: 8px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+.c-approval-dialog__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px;
+}
+.c-approval-dialog__op {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.c-approval-dialog__pre {
+  margin: 8px 0 0;
+  padding: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 160px;
+  overflow-y: auto;
+  color: var(--text-secondary);
+}
+.c-approval-dialog__hint {
+  margin-top: 12px;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+}
+.c-approval-dialog__diff-label {
+  margin-top: 12px;
+  margin-bottom: 6px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.c-approval-dialog__diff {
+  margin: 0;
+  padding: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre;
+  color: var(--text-secondary);
+}
+.c-approval-dialog__diff-add {
+  color: var(--diff-add-text, var(--success));
+  background: var(--diff-add-bg);
+}
+.c-approval-dialog__diff-del {
+  color: var(--diff-del-text, var(--danger));
+  background: var(--diff-del-bg);
+}
+.c-approval-dialog__error {
+  margin-top: 12px;
+  font-size: var(--text-xs);
+  color: var(--danger);
+}
+.c-approval-dialog__foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--border-subtle);
+  align-items: center;
+}
+.c-approval-dialog__note {
+  flex: 1;
+  min-width: 12rem;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  line-height: 1.5;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2639,6 +2801,16 @@
   font-size: var(--text-sm);
   color: var(--text-primary);
 }
+.c-caps__source {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 0 6px;
+  line-height: 1.6;
+}
 .c-caps__skilldesc {
   font-size: var(--text-xs);
   color: var(--text-tertiary);
@@ -2697,17 +2869,32 @@
   background: var(--success-dim);
   color: var(--success);
 }
+.c-perm__chip--ask {
+  border-color: var(--warning-border);
+  background: var(--warning-dim);
+  color: var(--warning);
+}
 .c-perm__chip--readonly {
   border-color: var(--info-dim);
   background: var(--info-dim);
   color: var(--info);
+}
+.c-perm__chip--full {
+  border-color: var(--danger-border);
+  background: var(--danger-dim);
+  color: var(--danger);
+}
+.c-perm__chip--plan {
+  border-color: var(--warning-border);
+  background: var(--warning-dim);
+  color: var(--warning);
 }
 .c-perm__menu {
   position: absolute;
   bottom: calc(100% + 6px);
   left: 0;
   z-index: 30;
-  width: 232px;
+  width: 280px;
   padding: 5px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-default);
@@ -2734,6 +2921,9 @@
 }
 .c-perm__item.is-on {
   background: var(--accent-dim);
+}
+.c-perm__item--danger .c-perm__itemlabel {
+  color: var(--danger);
 }
 .c-perm__itemlabel {
   display: flex;
@@ -3244,6 +3434,118 @@
     animation: none;
   }
   .c-context-meter__fill {
+    transition: none;
+  }
+}
+
+/* ===== 检查器改动页：真实工作区 diff ===== */
+.c-change-list {
+  padding: var(--space-2);
+  display: grid;
+  gap: var(--space-2);
+}
+.c-change-list__meta {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: 4px 4px 2px;
+}
+.c-change-list__where {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+}
+.c-change-list__where .mono {
+  color: var(--accent-bright);
+  overflow-wrap: anywhere;
+}
+.c-change-list__flags {
+  margin-top: 3px;
+  color: var(--text-tertiary);
+}
+.c-change-list__note {
+  padding: 0 4px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+.c-change-group {
+  display: grid;
+  gap: 6px;
+}
+.c-change-group__head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 4px 0;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.c-change-group__hint {
+  padding: 0 4px 4px;
+  color: var(--text-disabled);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+}
+.c-change-file {
+  padding: 9px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+.c-change-file__head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  width: 100%;
+  text-align: left;
+}
+.c-change-file__path {
+  color: var(--accent-bright);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+.c-change-file__meta {
+  color: var(--text-disabled);
+  font-size: var(--text-xs);
+}
+.c-change-file__empty {
+  margin-top: 7px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+.c-change-diff {
+  margin: 7px 0 0;
+  padding: 8px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+}
+.c-change-diff .is-add {
+  color: var(--diff-add-text, var(--success));
+  background: var(--diff-add-bg);
+}
+.c-change-diff .is-del {
+  color: var(--diff-del-text, var(--danger));
+  background: var(--diff-del-bg);
+}
+.c-change-diff .is-more {
+  margin-top: 4px;
+  color: var(--text-disabled);
+}
+@media (prefers-reduced-motion: reduce) {
+  .c-change-file__head {
     transition: none;
   }
 }

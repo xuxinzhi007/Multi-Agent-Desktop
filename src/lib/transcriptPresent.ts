@@ -2,7 +2,8 @@ export type ShellRow = {
   id: string
   command: string
   at: number
-  result?: { stdout: string; stderr: string; exitCode: number; timedOut?: boolean }
+  result?: { stdout: string; stderr: string; exitCode: number; timedOut?: boolean; canceled?: boolean }
+  output?: string
 }
 
 export type ShellGroup =
@@ -15,6 +16,7 @@ export type ShellGroup =
       pending: boolean
       exitCode?: number
       timedOut?: boolean
+      canceled?: boolean
       output: string
       masked: boolean
     }
@@ -46,7 +48,8 @@ export function foldAssistantTranscript<T extends RoundMsg>(messages: T[]): Fold
 
   for (const m of messages) {
     if (m.role === 'system') {
-      if ((m.content || '').startsWith('运行错误：')) {
+      const text = m.content || ''
+      if (text.startsWith('运行错误：') || text.startsWith('插话：')) {
         emitFold()
         out.push({ item: m, sources: [m] })
       }
@@ -105,7 +108,7 @@ export function groupShellLogs(logs: ShellRow[]): ShellGroup[] {
     }
     const output = log.result
       ? redactCommand([log.result.stdout, log.result.stderr].filter(Boolean).join('\n').trimEnd())
-      : ''
+      : redactCommand((log.output || '').trimEnd())
     out.push({
       kind: 'cmd',
       id: log.id,
@@ -114,6 +117,7 @@ export function groupShellLogs(logs: ShellRow[]): ShellGroup[] {
       pending: !log.result,
       exitCode: log.result?.exitCode,
       timedOut: !!log.result?.timedOut,
+      canceled: !!log.result?.canceled,
       output,
       masked: redactCommand(log.command) !== log.command,
     })

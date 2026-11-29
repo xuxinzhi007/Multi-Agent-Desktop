@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { API, type SessionChangeFile, type SessionChangesView } from '../mygo'
 import { isWriteTool, toolLabel as cnLabel } from '../lib/tool-names'
 
 export type ToolCall = {
@@ -57,8 +58,8 @@ type ToolGroup = 'all' | 'read' | 'edit' | 'command' | 'collab' | 'other'
 type StatusFilter = 'all' | ToolCall['status']
 
 function groupOf(tool: string): Exclude<ToolGroup, 'all'> {
-  if (['read_file', 'grep', 'glob', 'repo_map', 'list_dir', 'list_notes', 'search_memory', 'web'].includes(tool)) return 'read'
-  if (['write_file', 'edit_file', 'apply_patch', 'worktree_merge', 'save_note'].includes(tool)) return 'edit'
+  if (['read_file', 'grep', 'glob', 'repo_map', 'changeset', 'list_dir', 'list_notes', 'memory_search', 'web_search', 'web_fetch'].includes(tool)) return 'read'
+  if (['write_file', 'edit_file', 'apply_patch', 'worktree_merge', 'worktree_discard', 'save_note'].includes(tool)) return 'edit'
   if (['bash', 'verify'].includes(tool)) return 'command'
   if (['ask_agent', 'create_agent', 'delegate', 'invite_to_channel', 'list_agents'].includes(tool)) return 'collab'
   return 'other'
@@ -80,6 +81,7 @@ export default function Inspector({
   onClose,
   knowledge,
   caps,
+  agentId,
 }: {
   tab: Tab
   onTab: (t: Tab) => void
@@ -87,12 +89,55 @@ export default function Inspector({
   onClose: () => void
   knowledge?: { count: number; node: React.ReactNode }
   caps?: { node: React.ReactNode }
+  agentId?: string | null
 }) {
   const visible = tools.filter((t) => t.tool !== 'tool' || !!t.path || !!t.input || t.status === 'error')
-  const changes = visible.filter((t) => isWriteTool(t.tool) && (t.path || t.diff))
-  const changeCount = new Set(
-    changes.flatMap((t) => (t.path || '未标注路径').split(',').map((p) => p.trim()).filter(Boolean)),
-  ).size
+  const [snapshot, setSnapshot] = useState<SessionChangesView | null>(null)
+  const [loadErr, setLoadErr] = useState('')
+  const [loading, setLoading] = useState(false)
+
+  const changeEpoch = useMemo(
+    () =>
+      tools
+        .filter((t) => t.id === (agentId || '') && (isWriteTool(t.tool) || t.tool === 'bash') && t.status !== 'running')
+        .map((t) => `${t.key}:${t.status}`)
+        .join('|'),
+    [tools, agentId],
+  )
+
+  const reload = useCallback(() => {
+    if (!agentId) {
+      setSnapshot(null)
+      setLoadErr('')
+      setLoading(false)
+      return
+    }
+    let cancelled = false
+    setLoading(true)
+    API.sessionChanges(agentId)
+      .then((view) => {
+        if (cancelled) return
+        setSnapshot(view)
+        setLoadErr('')
+      })
+      .catch((e) => {
+        if (cancelled) return
+        setLoadErr(e instanceof Error ? e.message : String(e))
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [agentId])
+
+  useEffect(() => {
+    const cancel = reload()
+    return cancel
+  }, [reload, changeEpoch, tab])
+
+  const changeCount = snapshot?.files?.length ?? 0
 
   return (
     <aside
@@ -133,7 +178,9 @@ export default function Inspector({
 
       <div style={{ flex: 1, overflowY: 'auto', minHeight: 0 }}>
         {tab === 'tools' && <ToolList tools={visible} />}
-        {tab === 'changes' && <ChangeList tools={changes} />}
+        {tab === 'changes' && (
+          <ChangeList snapshot={snapshot} loading={loading} error={loadErr} onRefresh={reload} agentId={agentId} />
+        )}
         {tab === 'knowledge' && knowledge && knowledge.node}
         {tab === 'caps' && caps && caps.node}
       </div>
@@ -370,51 +417,232 @@ function DetailBlock({ title, text }: { title: string; text: string }) {
   )
 }
 
-function ChangeList({ tools }: { tools: ToolCall[] }) {
-  if (tools.length === 0) {
+function changeStatusLabel(file: SessionChangeFile) {
+  if (file.binary) return '二进制'
+  if (file.source === 'session') return '本会话检查点'
+  switch (file.status) {
+    case 'untracked':
+      return '未跟踪'
+    case 'added':
+      return '新文件'
+    case 'deleted':
+      return '已删除'
+    case 'renamed':
+      return '已重命名'
+    case 'copied':
+      return '已复制'
+    case 'conflict':
+      return '冲突'
+    case 'modified':
+      return file.staged ? '已修改（含暂存）' : '已修改'
+    default:
+      return file.status || '已修改'
+  }
+}
+
+function ChangeList({
+  snapshot,
+  loading,
+  error,
+  onRefresh,
+  agentId,
+}: {
+  snapshot: SessionChangesView | null
+  loading: boolean
+  error: string
+  onRefresh: () => void
+  agentId?: string | null
+}) {
+  const files = snapshot?.files ?? []
+  const fileKey = files.map((f) => f.path).join('|')
+  const [open, setOpen] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    if (!fileKey) {
+      setOpen({})
+      return
+    }
+    const paths = fileKey.split('|').filter(Boolean)
+    if (paths.length <= 6) {
+      const next: Record<string, boolean> = {}
+      for (const path of paths) next[path] = true
+      setOpen(next)
+    } else {
+      setOpen({})
+    }
+  }, [fileKey])
+
+  if (!agentId) {
     return (
       <div className="c-empty">
-        还没有可见的文件改动
-        <br />
-        <span style={{ fontSize: 'var(--text-xs)', marginTop: 6, display: 'inline-block' }}>
-          文件工具成功落盘后，路径和 diff 会出现在这里
-        </span>
+        先选一个会话，才能查看它的工作区改动
       </div>
     )
   }
-  return (
-    <div style={{ padding: 'var(--space-2)' }}>
-      <div style={{ padding: '4px 4px 10px', color: 'var(--text-tertiary)', fontSize: 'var(--text-xs)', lineHeight: 1.6 }}>
-        按工具完成顺序记录。终端命令造成的改动不在此列表中，可在项目里用 git diff 复核。
+  if (error && files.length === 0) {
+    return (
+      <div className="c-empty">
+        读不了当前检出的改动
+        <br />
+        <span style={{ fontSize: 'var(--text-xs)', marginTop: 6, display: 'inline-block' }}>{error}</span>
+        <button type="button" className="c-hint-chip" style={{ marginTop: 10 }} onClick={onRefresh}>
+          再试一次
+        </button>
       </div>
-      {tools.map((t) => (
-        <section
-          key={t.key}
-          data-file-change={t.path || 'unknown'}
-          style={{
-            marginBottom: 'var(--space-2)',
-            padding: '9px 10px',
-            border: '1px solid var(--border-subtle)',
-            borderRadius: 'var(--radius-md)',
-            background: 'var(--bg-surface)',
-          }}
-        >
-          <div className="mono" style={{ color: 'var(--accent-bright)', fontSize: 'var(--text-xs)', overflowWrap: 'anywhere' }}>
-            {t.path || '未标注路径'}
+    )
+  }
+  if (loading && !snapshot) {
+    return (
+      <div className="c-empty">
+        正在读取当前检出的改动…
+      </div>
+    )
+  }
+  if (files.length === 0) {
+    return (
+      <div className="c-empty">
+        {snapshot?.emptyReason || '当前检出没有未提交改动'}
+        <br />
+        <span style={{ fontSize: 'var(--text-xs)', marginTop: 6, display: 'inline-block', color: 'var(--text-tertiary)' }}>
+          {snapshot?.isGit
+            ? '这里显示的是这个会话工作目录里相对 HEAD 的真实改动，不是占位列表。'
+            : '不是 git 仓库时，会改用与 /diff 相同的本会话文件工具检查点。'}
+        </span>
+        {snapshot?.shellWarn && !snapshot.isGit && (
+          <span style={{ fontSize: 'var(--text-xs)', marginTop: 6, display: 'inline-block', color: 'var(--text-tertiary)' }}>
+            命令造成的改动不在检查点里，可用 Git 查看。
+          </span>
+        )}
+        <button type="button" className="c-hint-chip" style={{ marginTop: 10 }} onClick={onRefresh}>
+          刷新
+        </button>
+      </div>
+    )
+  }
+
+  const gitFiles = files.filter((f) => f.source !== 'session')
+  const sessionFiles = files.filter((f) => f.source === 'session')
+
+  return (
+    <div className="c-change-list">
+      <div className="c-change-list__meta">
+        <div className="c-change-list__where">
+          {snapshot?.workDir ? <div className="mono">{snapshot.workDir}</div> : <div>还没有工作目录</div>}
+          <div className="c-change-list__flags">
+            {snapshot?.isolated
+              ? `隔离工作树${snapshot.worktreeBranch || snapshot.branch ? ` · ${snapshot.worktreeBranch || snapshot.branch}` : ''}`
+              : snapshot?.isGit
+                ? `${snapshot.branch ? `分支 ${snapshot.branch}` : 'git 仓库'}${snapshot.sharedCheckout ? ' · 共用这份检出' : ''}`
+                : '不是 git 仓库'}
           </div>
-          <div style={{ marginTop: 3, color: 'var(--text-disabled)', fontSize: 'var(--text-xs)' }}>
-            {toolTitle(t.tool)} · {t.status === 'ok' ? '已落盘' : t.status === 'error' ? '失败' : t.status}
-          </div>
-          {t.diff ? (
-            <DetailBlock title="统一 diff" text={t.diff} />
-          ) : (
-            <div style={{ marginTop: 7, color: 'var(--text-tertiary)', fontSize: 'var(--text-xs)' }}>
-              这个运行时只报告了文件路径，没有提供 diff。
-            </div>
-          )}
-        </section>
-      ))}
+        </div>
+        <button type="button" className="c-hint-chip" onClick={onRefresh} disabled={loading}>
+          {loading ? '刷新中' : '刷新'}
+        </button>
+      </div>
+      {snapshot?.sharedCheckout && snapshot.isGit && (
+        <div className="c-change-list__note">
+          与其他会话共用这份检出，下面是这个目录里所有未提交改动，不限本会话。
+        </div>
+      )}
+      {error && <div className="c-change-list__note">{error}</div>}
+      {gitFiles.length > 0 && (
+        <ChangeGroup
+          title="未提交改动"
+          hint="相对当前检出的 HEAD，与 /diff 使用同一份工作区数据"
+          files={gitFiles}
+          open={open}
+          onToggle={(path) => setOpen((prev) => ({ ...prev, [path]: !prev[path] }))}
+        />
+      )}
+      {sessionFiles.length > 0 && (
+        <ChangeGroup
+          title="本会话文件工具改动"
+          hint={snapshot?.isGit ? '已提交或不在上面未提交列表里的检查点对比，与 /diff 相同' : '与 /diff 相同，相对第一次改之前的内容'}
+          files={sessionFiles}
+          open={open}
+          onToggle={(path) => setOpen((prev) => ({ ...prev, [path]: !prev[path] }))}
+        />
+      )}
+      {snapshot?.shellWarn && !snapshot.isGit && (
+        <div className="c-change-list__note">命令改的文件不在检查点里，请用 Git 找回。</div>
+      )}
     </div>
+  )
+}
+
+function ChangeGroup({
+  title,
+  hint,
+  files,
+  open,
+  onToggle,
+}: {
+  title: string
+  hint: string
+  files: SessionChangeFile[]
+  open: Record<string, boolean>
+  onToggle: (path: string) => void
+}) {
+  return (
+    <div className="c-change-group">
+      <div className="c-change-group__head">
+        <span>{title}</span>
+        <span className="c-inspector__count">{files.length}</span>
+      </div>
+      <div className="c-change-group__hint">{hint}</div>
+      {files.map((f) => {
+        const expanded = !!open[f.path]
+        const stat =
+          f.binary ? '二进制' : f.add || f.del ? `+${f.add ?? 0}/-${f.del ?? 0}` : ''
+        return (
+          <section key={`${f.source}:${f.path}`} className="c-change-file" data-file-change={f.path}>
+            <button
+              type="button"
+              className="c-change-file__head"
+              aria-expanded={expanded}
+              onClick={() => onToggle(f.path)}
+            >
+              <span className="mono c-change-file__path">{f.path}</span>
+              <span className="c-change-file__meta">
+                {changeStatusLabel(f)}
+                {stat ? ` · ${stat}` : ''}
+                {f.truncated ? ' · 已截断' : ''}
+              </span>
+            </button>
+            {expanded && (
+              f.binary && !f.diff ? (
+                <div className="c-change-file__empty">二进制文件，未展开文本 diff。</div>
+              ) : f.diff ? (
+                <DiffBlock text={f.diff} />
+              ) : (
+                <div className="c-change-file__empty">这个文件目前没有可展示的 diff。</div>
+              )
+            )}
+          </section>
+        )
+      })}
+    </div>
+  )
+}
+
+function DiffBlock({ text }: { text: string }) {
+  const lines = text.split('\n').slice(0, 400)
+  const hidden = text.split('\n').length - lines.length
+  return (
+    <pre className="mono c-change-diff">
+      {lines.map((line, i) => {
+        const add = line.startsWith('+') && !line.startsWith('+++')
+        const del = line.startsWith('-') && !line.startsWith('---')
+        const cls = add ? 'is-add' : del ? 'is-del' : undefined
+        return (
+          <div key={`${i}:${line.slice(0, 24)}`} className={cls}>
+            {line || ' '}
+          </div>
+        )
+      })}
+      {hidden > 0 && <div className="is-more">…还有 {hidden} 行未展开</div>}
+    </pre>
   )
 }
 

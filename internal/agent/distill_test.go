@@ -56,16 +56,17 @@ func TestDistillSkipsShortAnswer(t *testing.T) {
 	}
 }
 
-func TestDistillPinsHabitOnAgent(t *testing.T) {
+func TestDistillKnowledgeIsDisabled(t *testing.T) {
+	m := NewManager(llm.Config{}, func(string, any) {})
 	kb := &memNotes{}
-	var pinned string
-	answer := "之后在这个会话里我用短句回答。"
-	distillKnowledgeWith(kb, nil, scriptedModel{
-		text: `{"save":true,"title":"用户要简短","body":"这个会话的回复保持简短。","tags":"习惯"}`,
-	}, []llm.Message{{Role: "user", Content: "以后回复简短一点，不要长篇大论"}}, answer, func(id string) {
-		pinned = id
-	})
-	if pinned != "note-1" {
-		t.Fatalf("pinned=%q", pinned)
+	m.SetKnowledge(kb)
+	a := m.Create("a", "甲", "r")
+	answer := "之后在这个会话里我用短句回答。这是值得长期记住的约定。"
+	distillKnowledge(m, a.ID, llm.Config{}, []llm.Message{{Role: "user", Content: "以后回复简短一点，不要长篇大论"}}, answer)
+	if len(kb.items) != 0 {
+		t.Fatalf("auto-distill should not write notes: %v", kb.items)
+	}
+	if got := a.Snapshot().Knowledge; len(got) != 0 {
+		t.Fatalf("auto-distill should not attach notes: %v", got)
 	}
 }

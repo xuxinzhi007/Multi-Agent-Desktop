@@ -358,9 +358,18 @@ function ApprovalCard({
         </span>
         <span style={META_STYLE}>
           {approval.agentName || approval.agentId}
+          {approval.rootAgentName && approval.rootAgentId && approval.rootAgentId !== approval.agentId
+            ? ` · 属于主会话 ${approval.rootAgentName}`
+            : ''}
           {time ? ` · ${time}` : ''}
         </span>
       </div>
+
+      {approval.why && (
+        <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
+          {approval.why}
+        </div>
+      )}
 
       {approval.detail && (
         <pre

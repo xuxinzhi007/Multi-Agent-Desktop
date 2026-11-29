@@ -3,7 +3,9 @@ package loop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -321,4 +323,202 @@ func TestSteerSkipsUnexecutedCallsWithoutFabrication(t *testing.T) {
 			t.Fatal("未派发的调用被伪造出结果")
 		}
 	}
+}
+
+// blockingStreamModel 第一次调用先流出一段文字，再等到 ctx 取消或超时；
+// 取消时仍可能带上尚未派发的工具调用，用来确认循环不会把这批调用跑出去。
+type blockingStreamModel struct {
+	mu      sync.Mutex
+	started chan struct{}
+	calls   int
+	seen    []llm.Message
+	final   string
+}
+
+func (m *blockingStreamModel) Turn(context.Context, []llm.Message, []tool.Spec) (llm.Turn, error) {
+	return llm.Turn{}, errStreamOnly
+}
+
+func (m *blockingStreamModel) TurnStream(ctx context.Context, msgs []llm.Message, _ []tool.Spec, onDelta func(llm.Delta)) (llm.Turn, error) {
+	m.mu.Lock()
+	m.seen = append([]llm.Message(nil), msgs...)
+	n := m.calls
+	m.calls++
+	m.mu.Unlock()
+	if n == 0 {
+		onDelta(llm.Delta{Text: "一半"})
+		if m.started != nil {
+			close(m.started)
+		}
+		select {
+		case <-ctx.Done():
+			return llm.Turn{
+				Text:  "一半",
+				Calls: []tool.Call{{ID: "c1", Name: "slow", Input: json.RawMessage(`{"a":"x"}`)}},
+			}, ctx.Err()
+		case <-time.After(3 * time.Second):
+			return llm.Turn{
+				Text:  "一半完整",
+				Calls: []tool.Call{{ID: "c1", Name: "slow", Input: json.RawMessage(`{"a":"x"}`)}},
+			}, nil
+		}
+	}
+	text := m.final
+	if text == "" {
+		text = "done"
+	}
+	onDelta(llm.Delta{Text: text})
+	return llm.Turn{Text: text}, nil
+}
+
+var errStreamOnly = errors.New("stream model must not use Turn")
+
+// ── 生成过程中插话：取消这一次 Turn，不派发它带回的工具调用，
+// 已流出的文本如实保留，下一轮带上新消息。
+func TestSteerCancelsGenerationAndSkipsToolBatch(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Register(&safeSleepTool{name: "slow", d: 2 * time.Second, content: "slow-out"})
+	started := make(chan struct{})
+	m := &blockingStreamModel{started: started, final: "改好了"}
+	r, em, ch, steerMsgs := newSteeredRunner(m, reg)
+
+	done := make(chan *State, 1)
+	go func() { done <- r.Run(context.Background(), &State{ID: "gen1", Budget: DefaultBudget()}) }()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("模型生成没有开始")
+	}
+	*steerMsgs = []llm.Message{{Role: "user", Content: "先改方向"}}
+	ch <- struct{}{}
+
+	var st *State
+	select {
+	case st = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("插话后没有进入下一轮并收尾")
+	}
+	if st.Phase != PhaseDone {
+		t.Fatalf("phase = %q reason %q", st.Phase, st.StopReason)
+	}
+	if st.FinalText != "改好了" {
+		t.Fatalf("final = %q", st.FinalText)
+	}
+
+	for _, e := range em.events {
+		if e.Kind == "tool.start" || e.Kind == "tool.end" {
+			t.Fatalf("生成期间插话后仍派发了工具: %+v", e)
+		}
+	}
+	var sawPartial bool
+	for _, msg := range st.Messages {
+		if msg.Role == "assistant" && strings.Contains(msg.Content, "一半") {
+			sawPartial = true
+			if len(msg.ToolCalls) != 0 {
+				t.Fatalf("未派发的工具调用不应留在历史里: %+v", msg.ToolCalls)
+			}
+		}
+		if strings.Contains(msg.Content, "slow-out") {
+			t.Fatal("未派发的工具被伪造出成功内容")
+		}
+	}
+	if !sawPartial {
+		t.Fatal("已流出的文本没有保留在历史里")
+	}
+
+	m.mu.Lock()
+	got := lastUserMessage(m.seen)
+	m.mu.Unlock()
+	if got != "先改方向" {
+		t.Fatalf("下一轮没看到插话: %q", got)
+	}
+}
+
+// ── 生成完成后、工具尚未派发时通道里已有信号：不能当成上一轮残留排空后开跑。
+func TestSteerBetweenGenerationAndToolsSkipsBatch(t *testing.T) {
+	reg := tool.NewRegistry()
+	reg.Register(&safeSleepTool{name: "slow", d: 2 * time.Second, content: "slow-out"})
+	released := make(chan struct{})
+	m := &gateStreamModel{
+		release: released,
+		first: llm.Turn{
+			Text:  "准备调用",
+			Calls: []tool.Call{{ID: "c1", Name: "slow", Input: json.RawMessage(`{"a":"x"}`)}},
+		},
+		second: llm.Turn{Text: "改好了"},
+	}
+	r, em, ch, steerMsgs := newSteeredRunner(m, reg)
+
+	done := make(chan *State, 1)
+	go func() { done <- r.Run(context.Background(), &State{ID: "gen2", Budget: DefaultBudget()}) }()
+
+	waitEvent(t, em, func(e Event) bool { return e.Kind == "delta" && e.Text == "准备调用" })
+	*steerMsgs = []llm.Message{{Role: "user", Content: "先别跑那个"}}
+	ch <- struct{}{}
+	close(released)
+
+	var st *State
+	select {
+	case st = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("插话后没有收尾")
+	}
+	if st.Phase != PhaseDone {
+		t.Fatalf("phase = %q reason %q", st.Phase, st.StopReason)
+	}
+	for _, e := range em.events {
+		if e.Kind == "tool.start" {
+			t.Fatal("生成刚结束时的插话被排空，工具还是派发出去了")
+		}
+	}
+	if lastUserMessage(st.Messages) != "先别跑那个" && !strings.Contains(strings.Join(userContents(st.Messages), "\n"), "先别跑那个") {
+		t.Fatalf("插话没有进历史: %+v", st.Messages)
+	}
+}
+
+// gateStreamModel 第一次生成先把文本发出去，再等到 release，然后才返回工具调用。
+// 用来模拟「生成已有结果、工具还没派发」的窗口。
+type gateStreamModel struct {
+	mu      sync.Mutex
+	release <-chan struct{}
+	first   llm.Turn
+	second  llm.Turn
+	calls   int
+}
+
+func (m *gateStreamModel) Turn(context.Context, []llm.Message, []tool.Spec) (llm.Turn, error) {
+	return llm.Turn{}, errStreamOnly
+}
+
+func (m *gateStreamModel) TurnStream(ctx context.Context, _ []llm.Message, _ []tool.Spec, onDelta func(llm.Delta)) (llm.Turn, error) {
+	m.mu.Lock()
+	n := m.calls
+	m.calls++
+	m.mu.Unlock()
+	if n == 0 {
+		if m.first.Text != "" {
+			onDelta(llm.Delta{Text: m.first.Text})
+		}
+		select {
+		case <-m.release:
+		case <-ctx.Done():
+			return m.first, ctx.Err()
+		}
+		return m.first, nil
+	}
+	if m.second.Text != "" {
+		onDelta(llm.Delta{Text: m.second.Text})
+	}
+	return m.second, nil
+}
+
+func userContents(msgs []llm.Message) []string {
+	var out []string
+	for _, msg := range msgs {
+		if msg.Role == "user" {
+			out = append(out, msg.Content)
+		}
+	}
+	return out
 }

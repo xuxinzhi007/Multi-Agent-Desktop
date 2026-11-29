@@ -24,11 +24,47 @@ func (m *Manager) SetSkills(s SkillStore) {
 	m.mu.Unlock()
 }
 
-// SetExternalSkills 控制是否自动扫描用户全局标准技能目录（~/.agents/skills、~/.cursor/skills、~/.claude/skills 等）。
+// SetExternalSkills 控制是否扫描其他工具的全局技能目录（~/.agents/skills、~/.cursor/skills、~/.claude/skills）。
+// 默认关闭。本应用自己的目录（应用存储与 ~/.multi-agent-desktop/skills）始终会扫。
 func (m *Manager) SetExternalSkills(on bool) {
 	m.mu.Lock()
 	m.externalSkills = on
 	m.mu.Unlock()
+}
+
+// ExternalSkills 返回是否已选入其他工具的全局技能目录。
+func (m *Manager) ExternalSkills() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.externalSkills
+}
+
+// SetExternalMCP 记录是否已选入其他工具的全局 MCP 配置，供界面说明来源。
+func (m *Manager) SetExternalMCP(on bool) {
+	m.mu.Lock()
+	m.externalMCP = on
+	m.mu.Unlock()
+}
+
+// ExternalMCP 返回是否已选入其他工具的全局 MCP 配置。
+func (m *Manager) ExternalMCP() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.externalMCP
+}
+
+func (m *Manager) skillGlobalDirs(includeForeign bool) []string {
+	out := append([]string{}, skill.OwnedGlobalSkillDirs()...)
+	if includeForeign {
+		out = append(out, skill.ForeignGlobalSkillDirs()...)
+	}
+	return out
 }
 
 // Skills 返回当前技能库，界面和工具都从这里拿。
@@ -45,11 +81,8 @@ func (m *Manager) ListSkillsFor(workDir string) []skill.Skill {
 	ext := m.externalSkills
 	m.mu.RUnlock()
 
-	var globals []string
-	if !ext {
-		globals = []string{} // 单测未开启全局目录时保持隔离，仅扫描工作区与 primary
-	}
-	if primary == nil && !ext && strings.TrimSpace(workDir) == "" {
+	globals := m.skillGlobalDirs(ext)
+	if primary == nil && !ext && strings.TrimSpace(workDir) == "" && len(globals) == 0 {
 		return nil
 	}
 	return skill.DiscoverSkills(workDir, primary, globals)
@@ -62,11 +95,7 @@ func (m *Manager) ReadSkillFor(workDir, idOrName string) (skill.Skill, bool) {
 	ext := m.externalSkills
 	m.mu.RUnlock()
 
-	var globals []string
-	if !ext {
-		globals = []string{}
-	}
-	return skill.ReadDiscoveredSkill(idOrName, workDir, primary, globals)
+	return skill.ReadDiscoveredSkill(idOrName, workDir, primary, m.skillGlobalDirs(ext))
 }
 
 // skillCatalogFor 是给这一轮系统提示用的清单。只有名字和描述，零正文膨胀。

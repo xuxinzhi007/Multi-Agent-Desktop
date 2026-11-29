@@ -532,6 +532,53 @@ func emptyRoom(name string, lines int) bool {
 const promptLineLimit = 40
 
 func (l *Log) Prompt(chatID, name string, join bool) string {
+	body := l.Transcript(chatID, name)
+	if body == "" {
+		return ""
+	}
+	// 旧入口仍带指令套话，供既有测试核对房间标题和措辞。
+	// 真正送给模型的是 Transcript：只有数据，没有「你该怎么答」。
+	lead := "来自飞书「" + roomLabel(l, chatID, name) + "」。这是你和他之前的对话记录。接着上文回答最后一句，不要讨论本应用怎么实现。\n"
+	if join {
+		lead = "来自飞书「" + roomLabel(l, chatID, name) + "」。你在这个群里。不用别人 @ 你，看到新的一句就接话。只根据这些内容回答最后一句，不要讨论本应用怎么实现。\n"
+	}
+	// Transcript 已含「来自飞书「名」」标签和台词，去掉标签后再拼旧套话，避免重复标题。
+	return strings.TrimSpace(lead + transcriptLines(l, chatID))
+}
+
+// Transcript 返回这个会话最近的对话，只含来源标签和台词，不含指令套话。
+// 给模型的飞书上文走这里，再由调用方标成不信任数据。
+func (l *Log) Transcript(chatID, name string) string {
+	if l == nil {
+		return ""
+	}
+	label := roomLabel(l, chatID, name)
+	lines := transcriptLines(l, chatID)
+	if strings.TrimSpace(lines) == "" && label == "飞书" && chatID == "" {
+		return ""
+	}
+	if strings.TrimSpace(lines) == "" {
+		return ""
+	}
+	return strings.TrimSpace("来自飞书「" + label + "」\n" + lines)
+}
+
+func roomLabel(l *Log, chatID, name string) string {
+	if strings.TrimSpace(name) != "" {
+		return strings.TrimSpace(name)
+	}
+	if l == nil {
+		return "飞书"
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r := l.rooms[chatID]; r != nil && strings.TrimSpace(r.Name) != "" {
+		return strings.TrimSpace(r.Name)
+	}
+	return "飞书"
+}
+
+func transcriptLines(l *Log, chatID string) string {
 	if l == nil {
 		return ""
 	}
@@ -540,27 +587,12 @@ func (l *Log) Prompt(chatID, name string, join bool) string {
 	var lines []Line
 	if r != nil {
 		lines = append([]Line(nil), r.Lines...)
-		if name == "" {
-			name = r.Name
-		}
 	}
 	l.mu.Unlock()
-	if name == "" {
-		name = "飞书"
-	}
-	var b strings.Builder
-	b.WriteString("来自飞书「")
-	b.WriteString(name)
-	if join {
-		b.WriteString("」。你在这个群里。不用别人 @ 你，看到新的一句就接话。只根据这些内容回答最后一句，不要讨论本应用怎么实现。\n")
-	} else {
-		b.WriteString("」。这是你和他之前的对话记录。接着上文回答最后一句，不要讨论本应用怎么实现。\n")
-	}
-	// 只带最近一段。房间历史无上限，全塞进去会撑爆上下文窗口，
-	// 把真正有用的指令挤掉。
 	if len(lines) > promptLineLimit {
 		lines = lines[len(lines)-promptLineLimit:]
 	}
+	var b strings.Builder
 	for _, line := range lines {
 		who := line.From
 		if who == "" {
@@ -574,7 +606,7 @@ func (l *Log) Prompt(chatID, name string, join bool) string {
 		b.WriteString(line.Text)
 		b.WriteString("\n")
 	}
-	return strings.TrimSpace(b.String())
+	return b.String()
 }
 
 func roomTitle(r *room) string {

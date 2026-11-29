@@ -152,7 +152,7 @@ func TestNativeRuntimeRoundThroughProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a.executeNativeRuntime(m, context.Background(), "你好", "", "", nil)
+	a.executeNativeRuntime(m, context.Background(), turnInput{Text: "你好"})
 
 	deltas := collector.named("agent.delta")
 	if len(deltas) == 0 {
@@ -282,7 +282,7 @@ func TestACPUnconfiguredCommand(t *testing.T) {
 	a.Runtime = RuntimeACP
 	a.ACP = nil
 
-	a.executeACP(m, context.Background(), "你好", "", "", nil)
+	a.executeACP(m, context.Background(), turnInput{Text: "你好"})
 
 	a.mu.Lock()
 	lastErr := a.LastError
@@ -396,7 +396,7 @@ func TestACPSessionStateTransitions(t *testing.T) {
 			rt.Event{Kind: rt.KindTextDelta, Text: "回复"},
 			rt.Event{Kind: rt.KindTurnFinished, Stop: &rt.Stop{Reason: rt.StopEndTurn, FinalText: "完整回复"}},
 		)
-		a.runACPSession(m, context.Background(), sess, "")
+		a.runACPSession(m, context.Background(), sess, turnInput{})
 
 		msgs := collector.named("agent.message")
 		var final string
@@ -423,7 +423,7 @@ func TestACPSessionStateTransitions(t *testing.T) {
 			rt.Event{Kind: rt.KindError, Error: &rt.Failure{Message: "进程炸了"}},
 			rt.Event{Kind: rt.KindTurnFinished, Stop: &rt.Stop{Reason: rt.StopError}},
 		)
-		a.runACPSession(m, context.Background(), sess, "")
+		a.runACPSession(m, context.Background(), sess, turnInput{})
 
 		if state := a.RuntimeState(); state != "error" {
 			t.Errorf("runtimeState = %q, want error", state)

@@ -85,10 +85,10 @@ func cliSlashCommands() []slashCmd {
 		{Name: "/context", Hint: "查看上下文窗口占用拆解、AGENTS.md 与挂载能力", Group: "上下文"},
 		{Name: "/compact", Args: "[保留重点]", Hint: "智能压缩历史消息以释放上下文窗口", Group: "上下文"},
 		{Name: "/undo", Args: "[chat|files|both]", Hint: "撤回上一轮：只撤对话 / 只撤文件 / 都撤", Group: "上下文"},
-		{Name: "/diff", Hint: "查看本会话文件工具改过的内容（不依赖 Git）", Group: "工作区与代码"},
+		{Name: "/diff", Hint: "查看当前检出的未提交改动，以及本会话文件工具改过的内容", Group: "工作区与代码"},
 		{Name: "/review", Args: "[范围]", Hint: "对当前改动执行严格代码审查", Group: "工作区与代码"},
 		{Name: "/init", Hint: "扫描当前仓库自动生成或更新 AGENTS.md", Group: "工作区与代码"},
-		{Name: "/skills", Args: "[reload|<技能名>]", Hint: "查看开放目录 SKILL.md 技能或按名激活", Group: "扩展与协作"},
+		{Name: "/skills", Args: "[reload|<技能名>]", Hint: "列出技能及来源；/skills <名> 查看正文，/<名> 激活", Group: "扩展与协作"},
 		{Name: "/mcp", Hint: "查看已连接 MCP 服务、状态与工具列表", Group: "扩展与协作"},
 		{Name: "/doctor", Hint: "自检模型连通性、工具链、规则与 MCP/Skills", Group: "模型与权限"},
 		{Name: "/export", Args: "[路径.md]", Hint: "将当前会话导出为 Markdown 文件", Group: "上下文"},
@@ -96,6 +96,7 @@ func cliSlashCommands() []slashCmd {
 		{Name: "/resume", Args: "[名字|ID]", Hint: "列出或切换到已有会话", Group: "会话"},
 		{Name: "/name", Args: "<名字>", Hint: "修改当前会话名称", Group: "会话"},
 		{Name: "/model", Args: "[provider/model]", Hint: "交互式切换提供商与模型（同 Ctrl+K）", Group: "模型与权限"},
+		{Name: "/worktree", Args: "[merge|discard] [会话]", Hint: "查看、合回或丢弃显式隔离的 git 工作树", Group: "工作区与代码"},
 		{Name: "/add-dir", Args: "[目录|-|clear]", Hint: "把另一个目录挂进当前会话（额外工作区根）", Group: "工作区与代码"},
 		{Name: "/mode", Args: "[ask|auto|full|readonly|plan]", Hint: "切换审批模式：谨慎 / 自动 / 全部放开 / 只读 / 计划（同 Shift+Tab）", Group: "模型与权限"},
 		{Name: "/agents", Hint: "查看当前主对话协助的子智能体状态", Group: "扩展与协作"},
@@ -314,6 +315,7 @@ func newCLIModel(ctx context.Context, mgr *agent.Manager, agentID, cwd string, r
 		m.pushSystem(m.sessionView().OpeningLine)
 	} else if a, ok := mgr.Get(m.agentID); ok {
 		m.syncAgentState(a, true)
+		m.loadPendingApprovals()
 	} else {
 		m.agentID = ""
 		m.pushSystem("没有这个会话。用 /resume 选择，或 /new 新建。")
@@ -805,6 +807,18 @@ func (m *cliModel) renderThinkCell(c transcriptCell, w int) string {
 	return strings.Join(lines, "\n")
 }
 
+func liveOutputTail(s string, n int) string {
+	s = strings.TrimRight(s, "\n")
+	if s == "" || n <= 0 {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) <= n {
+		return strings.Join(lines, "\n")
+	}
+	return strings.Join(lines[len(lines)-n:], "\n")
+}
+
 func (m *cliModel) renderToolCell(c transcriptCell, w int) string {
 	icon := m.theme.Accent.Render(spinFrames[m.spin%len(spinFrames)])
 	if c.done {
@@ -839,6 +853,18 @@ func (m *cliModel) renderToolCell(c transcriptCell, w int) string {
 	effCell := c
 	if effCell.diff == "" {
 		_, effCell.diff = synthesizeInputDiff(c.tool, c.input)
+	}
+
+	if !c.done {
+		if tail := liveOutputTail(c.output, 8); tail != "" {
+			for i, ln := range strings.Split(tail, "\n") {
+				prefix := "    " + m.theme.Border.Render("│ ")
+				if i == 0 {
+					prefix = "    " + m.theme.Border.Render("⎿  ")
+				}
+				rows = append(rows, prefix+m.theme.Muted.Render(clitui.FitWidth(ln, max(12, w-8))))
+			}
+		}
 	}
 
 	if c.done {
@@ -947,6 +973,12 @@ func semanticToolCall(toolName, path, title, rawInput string) (verb, target stri
 			cmd = "project checks"
 		}
 		return "Verify", firstLine(cmd)
+	case "web_search":
+		q := getStr("query", "q")
+		return "联网搜索", firstLine(q)
+	case "web_fetch":
+		u := getStr("url")
+		return "抓网页", firstLine(u)
 	case "web":
 		op := getStr("op")
 		u := getStr("url", "ref")
@@ -1495,9 +1527,33 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		m.cells[m.liveIdx].raw += v.Delta
 		m.vp = m.vp.ReplaceItem(m.liveIdx, m.renderCellCached(m.liveIdx))
 
+	case "agent.steer":
+		v, ok := toAgentSteer(msg.data)
+		if !ok || v.ID != m.agentID || v.Text == "" {
+			return
+		}
+		// steerTurn 已经在发送时写过同一句，这里避免重复。
+		if n := len(m.cells); n > 0 && m.cells[n-1].kind == cellSystem && m.cells[n-1].raw == v.Text {
+			return
+		}
+		m.pushSystem(v.Text)
+
 	case "agent.message":
 		v, ok := toAgentMessage(msg.data)
 		if !ok || v.ID != m.agentID || v.Message.Role != "assistant" {
+			return
+		}
+		if v.Aside {
+			if v.Message.Content == "" {
+				return
+			}
+			m.cells = append(m.cells, transcriptCell{
+				kind: cellAssistant,
+				role: m.currentAgentName(),
+				raw:  v.Message.Content,
+				done: true,
+			})
+			m.rebuildViewport(false)
 			return
 		}
 		if v.TokensIn > 0 || v.TokensOut > 0 {
@@ -1561,19 +1617,29 @@ func (m *cliModel) onEvent(msg cliMsg) {
 
 	case "tool.approval":
 		v, ok := toApprovalEvent(msg.data)
-		if !ok || (m.agentID != "" && v.AgentID != m.agentID && !m.isChildAgent(v.AgentID)) {
+		if !ok || !m.approvalBelongsHere(v.AgentID, v.RootAgentID) {
 			return
 		}
-		m.approvals = m.approvals.Enqueue(clitui.ApprovalReq{
-			ID: v.ID, Tool: v.Tool, Title: v.Title,
-			Detail: v.Detail, Diff: v.Diff, Root: v.Root,
-			AgentID: v.AgentID, AgentName: v.AgentName,
-			AgentFrom: m.approvalAgentLabel(v.AgentID, v.AgentName),
-		})
+		m.enqueueApproval(v)
 
 	case "tool.approval.done":
-		if id, ok := approvalDoneID(msg.data); ok {
-			m.approvals = m.approvals.Remove(id)
+		d, ok := toApprovalDone(msg.data)
+		if !ok {
+			return
+		}
+		var cur clitui.ApprovalReq
+		had := m.approvals.Has(d.ID)
+		if had {
+			for _, q := range m.approvals.Queue() {
+				if q.ID == d.ID {
+					cur = q
+					break
+				}
+			}
+		}
+		m.approvals = m.approvals.Remove(d.ID)
+		if had {
+			m.pushSystem(approvalDoneLine(d, cur.Tool, cur.Title))
 		}
 	}
 }
@@ -1867,8 +1933,20 @@ func (m *cliModel) isChildAgent(childID string) bool {
 		return false
 	}
 	if m.mgr != nil {
-		if a, ok := m.mgr.Get(childID); ok && a.Snapshot().ParentID == m.agentID {
-			return true
+		cur := childID
+		for i := 0; i < 32 && cur != ""; i++ {
+			a, ok := m.mgr.Get(cur)
+			if !ok {
+				break
+			}
+			p := a.Snapshot().ParentID
+			if p == "" || p == cur {
+				break
+			}
+			if p == m.agentID {
+				return true
+			}
+			cur = p
 		}
 	}
 	for i := len(m.cells) - 1; i >= 0; i-- {
@@ -1907,6 +1985,53 @@ func (m *cliModel) activeSubAgentCount() int {
 		}
 	}
 	return n
+}
+
+func (m *cliModel) enqueueApproval(v ApprovalView) {
+	if v.ID == "" {
+		return
+	}
+	m.approvals = m.approvals.Enqueue(clitui.ApprovalReq{
+		ID: v.ID, Tool: v.Tool, Title: v.Title,
+		Detail: v.Detail, Diff: v.Diff, Root: v.Root, Why: v.Why,
+		AgentID: v.AgentID, AgentName: v.AgentName,
+		AgentFrom: m.approvalAgentLabel(v.AgentID, v.AgentName),
+	})
+}
+
+func (m *cliModel) loadPendingApprovals() {
+	m.approvals = m.approvals.Clear()
+	if m.mgr == nil || m.mgr.Approvals() == nil {
+		return
+	}
+	for _, v := range m.mgr.Approvals().Pending() {
+		if !m.approvalBelongsHere(v.AgentID, v.RootAgentID) {
+			continue
+		}
+		m.enqueueApproval(toApprovalView(v))
+	}
+}
+
+func (m *cliModel) approvalBelongsHere(agentID, rootID string) bool {
+	if m.agentID == "" || agentID == m.agentID || rootID == m.agentID {
+		return true
+	}
+	return m.isChildAgent(agentID)
+}
+
+func approvalDoneLine(d ApprovalDone, tool, title string) string {
+	act := "已拒绝"
+	if d.Allow && d.Project {
+		act = "已允许，本项目总是允许"
+	} else if d.Allow && d.Remember {
+		act = "已允许并记住（本会话）"
+	} else if d.Allow {
+		act = "已允许"
+	}
+	if d.Reason != "" && !d.Allow {
+		act += "（" + d.Reason + "）"
+	}
+	return fmt.Sprintf("%s · %s %s", act, tool, firstLine(title))
 }
 
 func (m *cliModel) approvalAgentLabel(agentID, agentName string) string {
@@ -2236,7 +2361,7 @@ func (m *cliModel) cmdLogs(arg string) (string, string) {
 func subAgentModeLabel(it subAgentItem) string {
 	switch {
 	case it.Branch != "":
-		return it.Branch
+		return "独立工作树 " + it.Branch
 	case it.Mode == "read":
 		return "只读检索"
 	case it.Mode == "write":
@@ -2298,6 +2423,7 @@ func (m *cliModel) cmdAgents() string {
 		}
 		fmt.Fprintf(&b, "  %d  %-16s %-8s%s  %s\n", i+1, it.Name, st, extra, detail)
 	}
+	b.WriteString("\n已隔离的子会话可用 /worktree merge <名字或ID> 合回主干，或 /worktree discard <名字或ID> 丢弃（会删除工作树和 mad/ 分支）。共用检出的子会话不需要合回。")
 	return strings.TrimRight(b.String(), "\n")
 }
 

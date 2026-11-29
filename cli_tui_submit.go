@@ -114,10 +114,15 @@ func (m *cliModel) steerTurn(line string) (tea.Model, tea.Cmd) {
 	}
 	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, done: true})
 	m.rebuildViewport(true)
+	intent := agent.ClassifySteer(promptText)
 	if err := m.mgr.Prompt(m.ctx, agent.PromptRequest{AgentID: m.agentID, Text: promptText, Blocks: blocks, Ctx: m.ctx}); err != nil {
 		m.pushError("没能插入这一轮：" + err.Error())
 	} else {
-		m.pushSystem("已并入当前这一轮。")
+		m.pushSystem(agent.SteerAck(intent))
+		if intent == agent.SteerStop {
+			m.busy = false
+			m.phase = ""
+		}
 	}
 	m.layout()
 	return m, nil

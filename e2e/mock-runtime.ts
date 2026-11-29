@@ -100,6 +100,33 @@ export type PlanMock = {
   actionError?: string
 }
 
+export type SessionChangeFileMock = {
+  path: string
+  source?: string
+  status?: string
+  staged?: boolean
+  untracked?: boolean
+  binary?: boolean
+  add?: number
+  del?: number
+  diff?: string
+  truncated?: boolean
+}
+
+export type SessionChangesMock = {
+  workDir?: string
+  branch?: string
+  isGit?: boolean
+  isolated?: boolean
+  worktree?: string
+  worktreeBranch?: string
+  sharedCheckout?: boolean
+  shellWarn?: boolean
+  noWorkDir?: boolean
+  emptyReason?: string
+  files?: SessionChangeFileMock[]
+}
+
 type MockState = {
   agents: unknown[]
   channels: unknown[]
@@ -110,6 +137,7 @@ type MockState = {
   gateway?: GatewayMock
   memory?: MemoryMock
   plan?: PlanMock
+  sessionChanges?: SessionChangesMock
 }
 
 const EMPTY_STATE: MockState = { agents: [], channels: [], notes: [], feishu: [] }
@@ -153,6 +181,32 @@ export async function mockRuntime(page: Page, state: MockState = EMPTY_STATE) {
         model: 'mock',
       }),
       'API.GetWorkDir': () => '',
+      'API.SessionChanges': (id) => {
+        const snap = initial.sessionChanges ?? {}
+        const files = [...(snap.files ?? [])]
+        const noWorkDir = snap.noWorkDir ?? false
+        const isGit = snap.isGit ?? (files.length > 0 || !noWorkDir)
+        let emptyReason = snap.emptyReason
+        if (files.length === 0 && emptyReason === undefined) {
+          if (noWorkDir) emptyReason = '这个会话还没有工作目录，无法查看改动。'
+          else if (isGit) emptyReason = '当前检出没有未提交改动。'
+          else emptyReason = '当前目录不是 git 仓库，本会话也还没有文件工具改动。'
+        }
+        return {
+          agentId: id,
+          workDir: snap.workDir ?? '/tmp/e2e-project',
+          branch: snap.branch ?? (isGit ? 'main' : ''),
+          isGit,
+          isolated: snap.isolated ?? false,
+          worktree: snap.worktree ?? '',
+          worktreeBranch: snap.worktreeBranch ?? '',
+          sharedCheckout: snap.sharedCheckout ?? (isGit && !snap.isolated),
+          shellWarn: snap.shellWarn ?? false,
+          noWorkDir,
+          emptyReason: emptyReason ?? '',
+          files,
+        }
+      },
       'API.IsAlwaysOnTop': () => false,
       'API.ListAllModels': () => [
         { model: 'qwen2.5-0.5b-instruct-q4_k_m.gguf', provider: 'llamacpp', local: true, ready: true, current: true, reasoning: false },

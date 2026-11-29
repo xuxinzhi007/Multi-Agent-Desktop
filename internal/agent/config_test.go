@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,13 +12,14 @@ import (
 
 	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/tool"
 )
 
 // newQuietManager 返回一个不推事件的 Manager，用于只需读取状态的用例。
 func newQuietManager(t *testing.T, cfg llm.Config) *Manager {
 	t.Helper()
 	m := NewManager(cfg, func(string, any) {})
-	// 等异步落盘结束再让 t.TempDir 清理目录，否则残留 agents.json.tmp。
+	// 等异步落盘结束并关掉 sessions.db，再让 t.TempDir 清理目录。
 	t.Cleanup(m.drainTest)
 	return m
 }
@@ -390,23 +390,15 @@ func TestSystemPromptFor(t *testing.T) {
 	}
 }
 
-// Create 的首条 system 不读知识库，无论库里有没有笔记。
+// Create 不再把 leftover systemPromptFor 写进新会话历史。
 func TestCreateInjectsKnowledge(t *testing.T) {
 	kb := &stubKnowledge{lines: []string{"约定: 用 Go 风格"}}
 	m := newQuietManager(t, llm.Config{Provider: "mock"})
 	m.SetKnowledge(kb)
 
 	a := m.Create("a1", "A1", "后端专家")
-	if len(a.Messages) == 0 {
-		t.Fatal("Create(\"a1\"): Messages empty, want initial system message")
-	}
-	if a.Messages[0].Role != "system" {
-		t.Errorf("Create(\"a1\"): Messages[0].Role = %q, want %q", a.Messages[0].Role, "system")
-	}
-	if strings.Contains(a.Messages[0].Content, "## 知识库") ||
-		strings.Contains(a.Messages[0].Content, "约定: 用 Go 风格") {
-		t.Errorf("Create(\"a1\") with knowledge: system prompt = %q, want no knowledge section",
-			a.Messages[0].Content)
+	if len(a.Messages) != 0 {
+		t.Fatalf("Create(\"a1\"): Messages = %+v, want empty history", a.Messages)
 	}
 	if kb.calls != 0 {
 		t.Errorf("Create(\"a1\"): knowledge reads = %d, want 0", kb.calls)
@@ -415,9 +407,8 @@ func TestCreateInjectsKnowledge(t *testing.T) {
 	m2 := newQuietManager(t, llm.Config{Provider: "mock"})
 	m2.SetKnowledge(nil)
 	b := m2.Create("a2", "A2", "后端专家")
-	if strings.Contains(b.Messages[0].Content, "知识库") {
-		t.Errorf("Create(\"a2\") with nil knowledge: system prompt = %q, want no knowledge section",
-			b.Messages[0].Content)
+	if len(b.Messages) != 0 {
+		t.Fatalf("Create(\"a2\") with nil knowledge: Messages = %+v, want empty history", b.Messages)
 	}
 }
 
@@ -439,7 +430,7 @@ func TestAppendSystemMessage(t *testing.T) {
 	}
 }
 
-// 持久化落盘必须是合法 JSON 且只含预期字段（防止白名单漂移写坏文件）。
+// 持久化落盘必须能读回预期字段（防止白名单漂移写坏存档）。
 func TestSaveWritesJSONShape(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agents.json")
 	m := newQuietManager(t, llm.Config{Provider: "mock"})
@@ -452,22 +443,18 @@ func TestSaveWritesJSONShape(t *testing.T) {
 		t.Fatalf("Save: %v", err)
 	}
 
-	buf, err := os.ReadFile(path)
+	saved, err := ReadPersistedAgents(path)
 	if err != nil {
-		t.Fatalf("ReadFile(%q): %v", path, err)
+		t.Fatalf("ReadPersistedAgents(%q): %v", path, err)
 	}
-	var raw []map[string]any
-	if err := json.Unmarshal(buf, &raw); err != nil {
-		t.Fatalf("Save(%q) wrote invalid JSON: %v", path, err)
+	if len(saved) != 1 {
+		t.Fatalf("Save(%q): len = %d, want 1", path, len(saved))
 	}
-	if len(raw) != 1 {
-		t.Fatalf("Save(%q): len = %d, want 1", path, len(raw))
+	if saved[0].WorkDir != "/w" {
+		t.Errorf("Save(%q): workDir = %q, want %q", path, saved[0].WorkDir, "/w")
 	}
-	if got, _ := raw[0]["workDir"].(string); got != "/w" {
-		t.Errorf("Save(%q): workDir = %q, want %q", path, got, "/w")
-	}
-	if got, _ := raw[0]["status"].(string); got != string(StatusIdle) {
-		t.Errorf("Save(%q): status = %q, want %q", path, got, StatusIdle)
+	if saved[0].Status != StatusIdle && saved[0].Status != "" {
+		t.Errorf("Save(%q): status = %q, want idle/empty", path, saved[0].Status)
 	}
 }
 
@@ -516,16 +503,12 @@ func TestAgentConcurrentSaveKeepsFileValid(t *testing.T) {
 	wg.Wait()
 	m.waitSaves()
 
-	buf, err := os.ReadFile(path)
+	saved, err := ReadPersistedAgents(path)
 	if err != nil {
-		t.Fatalf("ReadFile(%q): %v", path, err)
+		t.Fatalf("concurrent Save(%q) left unreadable store: %v", path, err)
 	}
-	var raw []map[string]any
-	if err := json.Unmarshal(buf, &raw); err != nil {
-		t.Fatalf("concurrent Save(%q) produced invalid JSON: %v (content=%q)", path, err, buf)
-	}
-	if len(raw) != 3 {
-		t.Errorf("concurrent Save(%q): len = %d, want 3", path, len(raw))
+	if len(saved) != 3 {
+		t.Errorf("concurrent Save(%q): len = %d, want 3", path, len(saved))
 	}
 	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
 		t.Errorf("Save(%q) left temporary file behind: stat err = %v", path, err)
@@ -734,5 +717,65 @@ func TestPermissionModeSurvivesRestart(t *testing.T) {
 	}
 	if v := got.Snapshot(); len(v.AllowedTools) != 1 || v.AllowedTools[0] != "write_file@"+dir {
 		t.Fatalf("放行清单没恢复或重复：%v", v.AllowedTools)
+	}
+}
+
+func TestDecideRememberPersistsBashSegments(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "agents.json")
+	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	mustSetStore(t, m, store)
+	m.SetApprovals(approval.New(func(string, any) {}))
+	a := m.Create("a1", "甲", "r")
+	if err := m.SetAgentWorkDir(a.ID, dir); err != nil {
+		t.Fatal(err)
+	}
+	c := m.Approvals()
+	c.SetMode(a.ID, approval.ModeAsk)
+
+	done := make(chan bool, 1)
+	go func() {
+		ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
+			Name:    "bash",
+			Input:   []byte(`{"command":"ls && git status"}`),
+			Preview: tool.Preview{Title: "运行命令", Detail: "ls && git status"},
+		})
+		done <- ok
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(c.Pending()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(c.Pending()) == 0 {
+		t.Fatal("审批卡没有挂上")
+	}
+	if err := c.Decide(c.Pending()[0].ID, true, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("应当放行")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Decide 没有解开审批")
+	}
+	m.waitSaves()
+	list := a.Snapshot().AllowedTools
+	if len(list) < 2 {
+		t.Fatalf("复合命令应按段写入放行清单，得到 %v", list)
+	}
+
+	m2 := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	mustSetStore(t, m2, store)
+	m2.SetApprovals(approval.New(func(string, any) {}))
+	m2.RestorePermissions()
+	c2 := m2.Approvals()
+	allowed, reason := c2.Approve(context.Background(), "a1", "甲", tool.Call{
+		Name:  "bash",
+		Input: []byte(`{"command":"ls && git status"}`),
+	})
+	if !allowed {
+		t.Fatalf("重启后应按段记住并放行，reason=%q", reason)
 	}
 }

@@ -144,3 +144,94 @@ func TestDiscoverSkillMDAndFoldedYAMLFrontmatter(t *testing.T) {
 		t.Fatalf("expected workspace skill override body, got ok=%v %+v", ok, fullTDD)
 	}
 }
+
+func TestDefaultGlobalDirsExcludeForeignTools(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MAD_SKILL_DIRS", "")
+	// UserHomeDir on Windows also consults USERPROFILE / HOMEDRIVE+HOMEPATH.
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOMEDRIVE", "")
+	t.Setenv("HOMEPATH", "")
+
+	for _, rel := range []string{
+		filepath.Join(".multi-agent-desktop", "skills"),
+		filepath.Join(".cursor", "skills"),
+		filepath.Join(".claude", "skills"),
+		filepath.Join(".agents", "skills"),
+	} {
+		if err := os.MkdirAll(filepath.Join(home, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := DefaultGlobalSkillDirs()
+	wantMAD := filepath.Join(home, ".multi-agent-desktop", "skills")
+	if len(got) != 1 || got[0] != wantMAD {
+		t.Fatalf("default global dirs = %v, want only %s", got, wantMAD)
+	}
+	for _, d := range ForeignGlobalSkillDirs() {
+		for _, g := range got {
+			if g == d {
+				t.Fatalf("foreign dir %s should not be in the default set", d)
+			}
+		}
+	}
+}
+
+func TestDiscoverSkillsDefaultSkipsForeignHomeDirs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MAD_SKILL_DIRS", "")
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOMEDRIVE", "")
+	t.Setenv("HOMEPATH", "")
+
+	write := func(dir, name, body string) {
+		t.Helper()
+		d := filepath.Join(dir, name)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		md := "---\nname: " + name + "\ndescription: " + name + " desc\n---\n" + body
+		if err := os.WriteFile(filepath.Join(d, "SKILL.md"), []byte(md), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ws := t.TempDir()
+	write(filepath.Join(ws, ".mad", "skills"), "ws-skill", "workspace body")
+	write(filepath.Join(home, ".multi-agent-desktop", "skills"), "mad-skill", "mad body")
+	write(filepath.Join(home, ".cursor", "skills"), "cursor-skill", "cursor body")
+	write(filepath.Join(home, ".claude", "skills"), "claude-skill", "claude body")
+
+	defaultList := DiscoverSkills(ws, nil, nil)
+	byName := map[string]Skill{}
+	for _, sk := range defaultList {
+		byName[sk.Name] = sk
+	}
+	if _, ok := byName["ws-skill"]; !ok {
+		t.Fatalf("workspace skill missing: %+v", defaultList)
+	}
+	if sk, ok := byName["mad-skill"]; !ok || sk.Scope != ScopeApp {
+		t.Fatalf("MAD skill missing or wrong scope: %+v", defaultList)
+	}
+	if _, ok := byName["cursor-skill"]; ok {
+		t.Fatalf("cursor global skill should be off by default: %+v", defaultList)
+	}
+	if _, ok := byName["claude-skill"]; ok {
+		t.Fatalf("claude global skill should be off by default: %+v", defaultList)
+	}
+
+	opted := DiscoverSkills(ws, nil, append(OwnedGlobalSkillDirs(), ForeignGlobalSkillDirs()...))
+	byName = map[string]Skill{}
+	for _, sk := range opted {
+		byName[sk.Name] = sk
+	}
+	if sk, ok := byName["cursor-skill"]; !ok || sk.Scope != ScopeForeign {
+		t.Fatalf("opt-in should load foreign cursor skill: %+v", opted)
+	}
+	if SourceLabel(ScopeWorkspace) != "工作区" || SourceLabel(ScopeApp) != "本应用" || SourceLabel(ScopeForeign) != "外部" {
+		t.Fatalf("source labels: %q %q %q", SourceLabel(ScopeWorkspace), SourceLabel(ScopeApp), SourceLabel(ScopeForeign))
+	}
+}

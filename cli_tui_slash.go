@@ -71,6 +71,11 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 		if m.mgr != nil && trimmed != "" && trimmed != "reload" {
 			skName, extra := splitSlash(trimmed)
 			if sk, ok := m.mgr.ReadSkillFor(m.cwd, skName); ok {
+				if strings.TrimSpace(extra) == "" {
+					m.pushSystem(formatSkillView(sk))
+					m.layout()
+					return m, nil
+				}
 				return m.submitSkill(sk, extra)
 			}
 		}
@@ -107,6 +112,8 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 		// 已从指令表移除：会话中途换主目录会让上下文里的路径、规则与技能目录全部错位，
 		// 换目录就在目标目录下启动 cli；要同时访问别的目录用 /add-dir。
 		m.pushSystem("/cd 已移除：换工作目录请在目标目录下启动 cli（当前 " + shortPath(m.cwd) + "）；需要同时访问别的目录用 /add-dir <目录>。")
+	case "/worktree":
+		m.pushSystem(m.cmdWorktree(arg))
 	case "/add-dir":
 		m.pushSystem(m.cmdAddDir(arg))
 	case "/mode":
@@ -286,6 +293,10 @@ func slashArgItems(cmds []slashCmd) map[string][]clitui.SuggestItem {
 		{Name: "full", Hint: "全部放开：所有工具和命令都不再询问（危险）", Kind: "模式"},
 		{Name: "readonly", Hint: "纯只读，禁止修改", Kind: "模式"},
 		{Name: "plan", Hint: "只阅读并给出计划，不写文件、不跑会改环境的命令", Kind: "模式"},
+	}
+	arg["/worktree"] = []clitui.SuggestItem{
+		{Name: "merge", Hint: "把隔离工作树合回主仓当前分支，成功后删除工作树和分支", Kind: "子命令"},
+		{Name: "discard", Hint: "丢弃隔离工作树和 mad/ 分支，未合回的改动会丢失", Kind: "子命令"},
 	}
 	arg["/paste"] = []clitui.SuggestItem{{Name: "clear", Hint: "清空待发送的附图", Kind: "子命令"}}
 	arg["/add-dir"] = []clitui.SuggestItem{{Name: "clear", Hint: "清空所有附加目录", Kind: "子命令"}}

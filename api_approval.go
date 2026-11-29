@@ -27,6 +27,8 @@ func (s *API) ListApprovals() []ApprovalView {
 }
 
 // DecideApproval 是审批卡上的那一下。remember 表示本会话对这个工具以后放行。
+// 「本会话允许」的落盘由审批中心按段交给 Manager.RememberTool，这里不再
+// 用卡片上的拼接签名另记一份，避免复合命令重启后对不上。
 func (s *API) DecideApproval(id string, allow, remember bool) error {
 	if s.mgr == nil {
 		return fmt.Errorf("会话还没准备好")
@@ -35,19 +37,20 @@ func (s *API) DecideApproval(id string, allow, remember bool) error {
 	if center == nil {
 		return fmt.Errorf("当前没有审批队列")
 	}
-	// 放行清单要落盘，否则重启后又从头问一遍。
-	// 在 Decide 之前拿卡片：Decide 会把它从 pending 里删掉。
-	// 记忆粒度是 工具 + 命中的根目录 (+ bash 命令族签名)；卡片上的 Root 拿不到时
-	// 退化为工具级，Sig 解析不出时这条 bash 不入记忆。
-	if allow && remember {
-		for _, v := range center.Pending() {
-			if v.ID == id {
-				s.mgr.RememberTool(v.AgentID, v.Tool, v.Root, v.Sig)
-				break
-			}
-		}
-	}
 	return center.Decide(id, allow, remember, "")
+}
+
+// ApplyProjectApproval 允许本次，并写入「本项目总是允许」（project-allow.json）。
+// 没有工作区根时，审批中心仍会放行这一次，但不会写入项目清单。
+func (s *API) ApplyProjectApproval(id string) error {
+	if s.mgr == nil {
+		return fmt.Errorf("会话还没准备好")
+	}
+	center := s.mgr.Approvals()
+	if center == nil {
+		return fmt.Errorf("当前没有审批队列")
+	}
+	return center.ApplyProject(id, "")
 }
 
 // RecentAudit 返回最近的副作用操作记录（只读）。
@@ -92,7 +95,7 @@ func (s *API) AgentPermission(agentID string) string {
 //
 // 工作目录是工具层的硬边界，任何一档都放不开它；
 // shellguard 对危险命令的拦截也不受模式影响。
-// 模式落在会话上（agents.json），重启后还是你选的那一档。
+// 模式落在会话上（sessions.db），重启后还是你选的那一档。
 // 之前只存在审批中心的内存 map 里，用户选了自动，下次打开又变回每次问。
 func (s *API) SetAgentPermission(agentID, mode string) (string, error) {
 	if _, ok := s.mgr.Get(agentID); !ok {
@@ -106,25 +109,8 @@ func (s *API) SetAgentPermission(agentID, mode string) (string, error) {
 	c.SetMode(agentID, m)
 	s.mgr.SetPermissionMode(agentID, string(m))
 	// 改档后还挂着的卡按新档位收口：只读/计划一律拒绝；自动只放行
-	// 文件编辑类卡，bash 卡仍保留等人决定——auto 不放行命令执行；
+	// 本来就符合自动档的文件编辑（工作区根内），bash 与越界写仍保留；
 	// full 则把还在等的卡（含 bash）全部放行，不再询问。
-	for _, v := range c.Pending() {
-		if v.AgentID != agentID {
-			continue
-		}
-		switch m {
-		case approval.ModeAuto:
-			if v.Tool == "bash" {
-				continue
-			}
-			_ = c.Decide(v.ID, true, false, "已切到自动")
-		case approval.ModeFull:
-			_ = c.Decide(v.ID, true, false, "已切到全部放开")
-		case approval.ModeReadOnly:
-			_ = c.Decide(v.ID, false, false, "已切到只读")
-		case approval.ModePlan:
-			_ = c.Decide(v.ID, false, false, "已切到计划模式")
-		}
-	}
+	c.ResolvePendingForMode(agentID, m)
 	return string(m), nil
 }

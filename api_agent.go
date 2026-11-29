@@ -249,6 +249,71 @@ func (s *API) SetAgentWorktree(agentId string, on bool) (AgentView, error) {
 	return v, nil
 }
 
+func (s *API) agentViewOf(agentId string) (AgentView, error) {
+	a, ok := s.mgr.Get(agentId)
+	if !ok {
+		return AgentView{}, fmt.Errorf("agent %s not found", agentId)
+	}
+	v := toAgentView(a)
+	AgentConfig.Emit(s.win, catalogView(v))
+	return v, nil
+}
+
+// MergeAgentWorktree 把这个会话的隔离工作树合回主仓当前分支。
+// 成功后删除工作树和 mad/ 分支，会话回到原来的共享目录。
+// 冲突或工作区不干净时失败，主仓保持合并前状态。
+func (s *API) MergeAgentWorktree(agentId string) (WorktreeOpResult, error) {
+	if s.mgr == nil {
+		return WorktreeOpResult{}, fmt.Errorf("会话还没准备好")
+	}
+	res, err := s.mgr.MergeWorktree(context.Background(), agentId)
+	if err != nil {
+		out := WorktreeOpResult{Action: "merge", Message: err.Error(), Branch: res.Branch, Into: res.Into, Conflicts: res.Conflicts}
+		if a, ok := s.mgr.Get(agentId); ok {
+			out.Agent = toAgentView(a)
+		}
+		return out, err
+	}
+	v, viewErr := s.agentViewOf(agentId)
+	if viewErr != nil {
+		return WorktreeOpResult{Action: "merge", Message: agent.FormatWorktreeMerge(res), Merged: res.Merged, FastForward: res.FastFwd, Branch: res.Branch, Into: res.Into}, viewErr
+	}
+	return WorktreeOpResult{
+		Agent:       v,
+		Action:      "merge",
+		Message:     agent.FormatWorktreeMerge(res),
+		Merged:      res.Merged,
+		FastForward: res.FastFwd,
+		Branch:      res.Branch,
+		Into:        res.Into,
+	}, nil
+}
+
+// DiscardAgentWorktree 丢掉这个会话的隔离工作树和 mad/ 分支。
+// 未合回的提交与未提交改动都会丢失；主仓不受影响。
+func (s *API) DiscardAgentWorktree(agentId string) (WorktreeOpResult, error) {
+	if s.mgr == nil {
+		return WorktreeOpResult{}, fmt.Errorf("会话还没准备好")
+	}
+	st, _, _ := s.mgr.WorktreeStatus(context.Background(), agentId)
+	if err := s.mgr.DiscardWorktree(context.Background(), agentId); err != nil {
+		out := WorktreeOpResult{Action: "discard", Message: err.Error(), Branch: st.Branch}
+		if a, ok := s.mgr.Get(agentId); ok {
+			out.Agent = toAgentView(a)
+		}
+		return out, err
+	}
+	v, viewErr := s.agentViewOf(agentId)
+	msg := "已丢弃隔离工作树"
+	if st.Branch != "" {
+		msg = "已丢弃隔离工作树和分支 " + st.Branch + "，未合回的改动已删除；会话已回到原来的目录。"
+	}
+	if viewErr != nil {
+		return WorktreeOpResult{Action: "discard", Message: msg, Branch: st.Branch}, viewErr
+	}
+	return WorktreeOpResult{Agent: v, Action: "discard", Message: msg, Branch: st.Branch}, nil
+}
+
 // SetAgentRuntime 切换会话执行体（进程内 native / 外部 ACP），并落盘、广播。
 // 切回 native 时保留已有 ACP 配置；切到 acp 必须先有非空启动命令。
 func (s *API) SetAgentRuntime(req AgentRuntimeRequest) (AgentView, error) {

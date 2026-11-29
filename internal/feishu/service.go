@@ -20,10 +20,16 @@ type Piece struct {
 }
 
 // RunRequest 是飞书这条消息要在桌面会话里跑的内容。
+// Text 是本轮这一句；Context 是房间记录（数据，不含指令套话）。
+// 两者都只作为这一轮的不信任输入，不写入编程会话的 Messages。
 type RunRequest struct {
-	AgentID string
-	Text    string
-	Pieces  []Piece
+	AgentID  string
+	Text     string
+	Pieces   []Piece
+	Context  string
+	ChatID   string
+	ChatName string
+	Join     bool
 }
 
 // Hooks 是飞书包向外要的事。
@@ -99,7 +105,6 @@ type liveRun struct {
 }
 
 const (
-	taskLead    = "这是从飞书来的一件任务。可以用这台电脑上的工具完成。\n"
 	workingLine = "已在这台电脑上处理"
 	// processingEmoji 是飞书表情类型。Typing 是「敲键盘」，表示这条还在处理。
 	processingEmoji = "Typing"
@@ -637,15 +642,14 @@ func (s *Service) dispatch(t Turn) {
 		s.groupAcquire(t.ChatID)
 		defer s.groupRelease(t.ChatID)
 	}
-	text := taskLead + joinPieces(pieces)
-	// 群和单聊都要带上本会话的对话记录。
+	text := joinPieces(pieces)
+	// 群和单聊都把本房间的对话记录作为这一轮的不信任上下文带上。
 	// 不带的话，连发两条时模型看不到上一条，用户会觉得「接不上」。
-	// 单聊用 join=false 的措辞：那里不是「群里接话」，是接着同一段对话。
+	// 指令套话不再写进 Text：飞书说明只出现在这一轮的系统提示里。
+	join := t.ChatType == "group" && mode == modeActive
+	contextText := ""
 	if s.log != nil && t.ChatID != "" {
-		join := t.ChatType == "group" && mode == modeActive
-		if framed := s.log.Prompt(t.ChatID, t.ChatName, join); framed != "" {
-			text = taskLead + framed
-		}
+		contextText = s.log.Transcript(t.ChatID, t.ChatName)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -664,7 +668,15 @@ func (s *Service) dispatch(t Turn) {
 	run.card = cardID
 	s.mu.Unlock()
 	agentID := run.agent
-	reply, err := s.hooks.Run(ctx, RunRequest{AgentID: agentID, Text: text, Pieces: pieces})
+	reply, err := s.hooks.Run(ctx, RunRequest{
+		AgentID:  agentID,
+		Text:     text,
+		Pieces:   pieces,
+		Context:  contextText,
+		ChatID:   t.ChatID,
+		ChatName: t.ChatName,
+		Join:     join,
+	})
 	final := reply
 	failed := false
 	switch {

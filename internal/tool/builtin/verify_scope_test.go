@@ -102,3 +102,88 @@ func runGit(t *testing.T, dir string, args ...string) {
 		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
 	}
 }
+
+func TestScriptLooksHeavy(t *testing.T) {
+	heavy := []string{
+		"npm run typecheck && go vet ./... && go test -race ./... && npm run test:e2e",
+		"playwright test",
+		"cypress run",
+		"npm run test:e2e",
+	}
+	for _, c := range heavy {
+		if !scriptLooksHeavy(c) {
+			t.Fatalf("应视为过重：%q", c)
+		}
+	}
+	light := []string{"npx tsc --noEmit", "vitest run", "eslint .", "jest"}
+	for _, c := range light {
+		if scriptLooksHeavy(c) {
+			t.Fatalf("不应视为过重：%q", c)
+		}
+	}
+}
+
+func TestTSNativeStepsUsesConfigAndSkipsHeavyVerify(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{
+		"scripts":{
+			"verify":"npm run typecheck && go vet ./... && go test -race ./... && npm run test:e2e",
+			"test":"playwright test",
+			"lint":"eslint ."
+		}
+	}`), 0o644)
+	os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("verify: \"npx tsc --noEmit\"\n"), 0o644)
+
+	steps := tsNativeSteps(dir)
+	cmds := make([]string, len(steps))
+	for i, s := range steps {
+		cmds[i] = s.Command
+	}
+	joined := strings.Join(cmds, " | ")
+	if !strings.Contains(joined, "npx tsc --noEmit") {
+		t.Fatalf("应使用 config.yaml 的轻量命令：%v", cmds)
+	}
+	for _, c := range cmds {
+		if c == "npm run verify" || c == "npm test" {
+			t.Fatalf("过重的 verify/test 不应进入默认套件：%v", cmds)
+		}
+	}
+	if !strings.Contains(joined, "npm run lint") {
+		t.Fatalf("有 lint 脚本时应追加：%v", cmds)
+	}
+}
+
+func TestTSNativeStepsAddsLightweightTest(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"scripts":{"test":"vitest run"}}`), 0o644)
+
+	steps := tsNativeSteps(dir)
+	cmds := make([]string, 0, len(steps))
+	for _, s := range steps {
+		cmds = append(cmds, s.Command)
+	}
+	joined := strings.Join(cmds, " | ")
+	if !strings.Contains(joined, "npx tsc --noEmit") {
+		t.Fatalf("没有 config.yaml 时应回落 tsc：%v", cmds)
+	}
+	if !strings.Contains(joined, "npm test") {
+		t.Fatalf("轻量 test 脚本应加入默认套件：%v", cmds)
+	}
+}
+
+func TestTSNativeStepsUsesLightPackageVerify(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"scripts":{"verify":"tsc --noEmit && eslint .","test":"vitest run"}}`), 0o644)
+	steps := tsNativeSteps(dir)
+	cmds := make([]string, 0, len(steps))
+	for _, s := range steps {
+		cmds = append(cmds, s.Command)
+	}
+	joined := strings.Join(cmds, " | ")
+	if !strings.Contains(joined, "npm run verify") {
+		t.Fatalf("轻量 scripts.verify 应作为默认检查：%v", cmds)
+	}
+	if strings.Contains(joined, "npm test") {
+		t.Fatalf("已跑 scripts.verify 时不应再重复 npm test：%v", cmds)
+	}
+}

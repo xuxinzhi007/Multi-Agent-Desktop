@@ -1,6 +1,6 @@
 // Package knowledge 提供面向多 agent 的轻量知识库：
-// 人类编写的短笔记（约定、术语、偏好）。system prompt 里只放标题目录，
-// 正文由 agent 用 list_notes 按需取。
+// 人类编写的短笔记（约定、术语、偏好）。system prompt 里只放本会话已挂上的标题目录，
+// 正文由 agent 用 list_notes 按需取；默认不再倾倒全库。
 package knowledge
 
 import (
@@ -293,11 +293,8 @@ func hasAllTags(have, want []string) bool {
 	return true
 }
 
-// Catalog 把笔记渲染成目录：只有标题，不包含正文。
-//
-// 参照 pi 的 skills：system prompt 里只列“有什么”和“怎么取”，
-// 全文靠 list_notes <query> 现查。直接注入正文等于把整个知识库
-// 每一轮都塞进上下文，既占预算又把模型的注意力拉向不相干的旧结论。
+// Catalog 把笔记渲染成目录：只有标题和来源，不包含正文。
+// 调用方应只传入本会话已挂上的笔记，不要把全库塞进来。
 func Catalog(notes []Note, limit int) string {
 	if len(notes) == 0 {
 		return ""
@@ -307,7 +304,7 @@ func Catalog(notes []Note, limit int) string {
 		notes = notes[:limit]
 	}
 	var b strings.Builder
-	b.WriteString("可查的知识（用 list_notes 取正文，别凭标题猜）：\n")
+	b.WriteString("本会话已挂上的笔记（用 list_notes 取正文；这不是被压缩的对话，也不是全库目录）：\n")
 	for _, n := range notes {
 		title := strings.TrimSpace(n.Title)
 		if title == "" {
@@ -315,6 +312,9 @@ func Catalog(notes []Note, limit int) string {
 		}
 		b.WriteString("- ")
 		b.WriteString(title)
+		b.WriteString("（")
+		b.WriteString(SourceLabel(n.Source))
+		b.WriteString("）")
 		if len(n.Tags) > 0 {
 			b.WriteString(" [")
 			b.WriteString(strings.Join(n.Tags, ","))
@@ -323,13 +323,29 @@ func Catalog(notes []Note, limit int) string {
 		b.WriteString("\n")
 	}
 	if total > len(notes) {
-		b.WriteString("（共 ")
+		b.WriteString("（已挂上共 ")
 		b.WriteString(strconv.Itoa(total))
 		b.WriteString(" 条，这里只列前 ")
 		b.WriteString(strconv.Itoa(len(notes)))
-		b.WriteString(" 条；用 list_notes 的 query 搜剩下的）\n")
+		b.WriteString(" 条；用 list_notes 查看已挂上的其余笔记）\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// SourceLabel 把笔记来源写成给人看的短标签。
+func SourceLabel(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "auto":
+		return "自动"
+	case "manual":
+		return "手动"
+	case "imported":
+		return "导入"
+	case "":
+		return "未标注"
+	default:
+		return source
+	}
 }
 
 // Render 把笔记渲染成 system prompt 片段，供 agent 注入。

@@ -69,6 +69,10 @@ function normalizeApproval(raw: GatewayApprovalView | undefined): GatewayApprova
     detail: str(r.detail),
     diff: str(r.diff),
     createdAt: num(r.createdAt),
+    why: str(r.why) || undefined,
+    rootAgentId: str(r.rootAgentId) || undefined,
+    rootAgentName: str(r.rootAgentName) || undefined,
+    parentId: str(r.parentId) || undefined,
   }
 }
 

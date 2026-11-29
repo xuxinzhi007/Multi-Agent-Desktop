@@ -770,3 +770,183 @@ func TestRememberCompoundDoesNotStoreGitPush(t *testing.T) {
 	}()
 	waitPending(t, c)
 }
+
+func TestApprovalCardExplainsWhoAndWhy(t *testing.T) {
+	c := New(nil)
+	c.SetMode("child", ModeAsk)
+	c.SetIdentityLookup(func(agentID string) Identity {
+		if agentID == "child" {
+			return Identity{RootID: "root", RootName: "主会话", ParentID: "root"}
+		}
+		return Identity{}
+	})
+	go func() {
+		_, _ = c.Approve(context.Background(), "child", "后端协助", bashCall("ls"))
+	}()
+	v := waitPending(t, c)
+	if v.RootAgentID != "root" || v.RootAgentName != "主会话" || v.ParentID != "root" {
+		t.Fatalf("根会话信息不对：%+v", v)
+	}
+	if v.AgentID != "child" || v.AgentName != "后端协助" {
+		t.Fatalf("申请方不对：%+v", v)
+	}
+	if !strings.Contains(v.Why, "谨慎模式") {
+		t.Fatalf("缺少原因：%q", v.Why)
+	}
+	_ = c.Decide(v.ID, false, false, "测试拒绝")
+}
+
+func TestSessionPersisterGetsBashSegments(t *testing.T) {
+	var got []string
+	c := New(nil)
+	c.SetMode("a1", ModeAsk)
+	c.SetSessionPersister(func(agentID, toolName, rootKey, sig string) {
+		got = append(got, agentID+"|"+toolName+"|"+rootKey+"|"+sig)
+	})
+	root := t.TempDir()
+	c.SetRoots("a1", root, nil)
+	done := make(chan bool, 1)
+	go func() {
+		ok, _ := c.Approve(context.Background(), "a1", "A", bashCall("ls && git status"))
+		done <- ok
+	}()
+	v := waitPending(t, c)
+	if err := c.Decide(v.ID, true, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("应当放行")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Decide 没有解开审批")
+	}
+	if len(got) != 2 {
+		t.Fatalf("复合命令应按段落盘，得到 %#v", got)
+	}
+	joined := strings.Join(got, ",")
+	if !strings.Contains(joined, "ls") || !strings.Contains(joined, "git status") {
+		t.Fatalf("落盘签名不对：%#v", got)
+	}
+	if strings.Contains(joined, "ls && git status") || strings.Contains(joined, "ls ; git status") {
+		t.Fatalf("不应把拼接签名整段落盘：%#v", got)
+	}
+}
+
+func TestResolvePendingAutoOnlyAllowsInRootEdits(t *testing.T) {
+	c := New(nil)
+	root := t.TempDir()
+	c.SetRoots("a1", root, nil)
+	c.SetMode("a1", ModeAsk)
+
+	inDone := make(chan bool, 1)
+	outDone := make(chan bool, 1)
+	bashDone := make(chan bool, 1)
+	go func() {
+		ok, _ := c.Approve(context.Background(), "a1", "A", fileCall("edit_file", filepath.Join(root, "in.txt")))
+		inDone <- ok
+	}()
+	waitPending(t, c)
+	go func() {
+		ok, _ := c.Approve(context.Background(), "a1", "A", fileCall("edit_file", filepath.Join(t.TempDir(), "out.txt")))
+		outDone <- ok
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(c.Pending()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	go func() {
+		ok, _ := c.Approve(context.Background(), "a1", "A", bashCall("ls"))
+		bashDone <- ok
+	}()
+	deadline = time.Now().Add(2 * time.Second)
+	for len(c.Pending()) < 3 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := len(c.Pending()); n != 3 {
+		t.Fatalf("pending=%d, want 3", n)
+	}
+
+	c.SetMode("a1", ModeAuto)
+	c.ResolvePendingForMode("a1", ModeAuto)
+	select {
+	case ok := <-inDone:
+		if !ok {
+			t.Fatal("根内编辑在切到 auto 后应当放行")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("根内编辑卡没有被收口")
+	}
+	if n := len(c.Pending()); n != 2 {
+		t.Fatalf("越界写和 bash 应仍 pending，pending=%d", n)
+	}
+	select {
+	case <-outDone:
+		t.Fatal("越界写不应因切到 auto 被放行")
+	case <-bashDone:
+		t.Fatal("bash 不应因切到 auto 被放行")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestDoneEventCarriesDecision(t *testing.T) {
+	var mu sync.Mutex
+	var events []Done
+	c := New(func(name string, data any) {
+		if name != "tool.approval.done" {
+			return
+		}
+		d, ok := data.(Done)
+		if !ok {
+			t.Errorf("done 负载类型 %T，want Done", data)
+			return
+		}
+		mu.Lock()
+		events = append(events, d)
+		mu.Unlock()
+	})
+	c.SetMode("a1", ModeAsk)
+	done := make(chan bool, 1)
+	go func() {
+		ok, reason := c.Approve(context.Background(), "a1", "A", bashCall("ls"))
+		if ok || reason != "不要" {
+			t.Errorf("结果不对：ok=%v reason=%q", ok, reason)
+		}
+		done <- true
+	}()
+	v := waitPending(t, c)
+	if err := c.Decide(v.ID, false, false, "不要"); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 1 || events[0].ID != v.ID || events[0].Allow || events[0].Reason != "不要" {
+		t.Fatalf("done 事件不对：%+v", events)
+	}
+}
+
+func TestTimeoutDoneEventDenies(t *testing.T) {
+	var mu sync.Mutex
+	var events []Done
+	c := New(func(name string, data any) {
+		if name != "tool.approval.done" {
+			return
+		}
+		d, _ := data.(Done)
+		mu.Lock()
+		events = append(events, d)
+		mu.Unlock()
+	})
+	c.SetTimeout(20 * time.Millisecond)
+	ok, reason := c.Approve(context.Background(), "a1", "A", bashCall("ls"))
+	if ok || !strings.Contains(reason, "超时") {
+		t.Fatalf("超时应当拒绝：ok=%v reason=%q", ok, reason)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 1 || events[0].Allow || !strings.Contains(events[0].Reason, "超时") {
+		t.Fatalf("超时 done 不对：%+v", events)
+	}
+}

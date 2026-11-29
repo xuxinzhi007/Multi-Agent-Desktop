@@ -39,7 +39,7 @@ func TestPromptStoresImage(t *testing.T) {
 	var id string
 	for time.Now().Before(deadline) {
 		sn := a.Snapshot()
-		if sn.Status == StatusIdle && len(sn.Messages) >= 3 {
+		if sn.Status == StatusIdle && len(sn.Messages) >= 2 {
 			for _, msg := range sn.Messages {
 				if msg.Role == "user" && msg.Content == "看这个报错" && len(msg.Blocks) > 0 {
 					id = msg.Blocks[0].ID

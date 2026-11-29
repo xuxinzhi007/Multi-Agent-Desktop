@@ -2,7 +2,7 @@ package agent
 
 import "strings"
 
-// Feed 是领域板。结论发上去，其他会话下一轮来读。不把整段聊天投进去。
+// Feed 仍可作为应用内频道表面。不再把领域板上的结论当作系统提示里的权威结论总线。
 type Feed interface {
 	Publish(fromID, fromName, domain, dir, title, body string)
 	Recent(domain, exceptID string, limit int) []string

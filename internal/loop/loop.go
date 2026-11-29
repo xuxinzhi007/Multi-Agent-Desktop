@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -149,7 +148,7 @@ type Emitter interface {
 // 为什么单独定义而不复用 main.go 的事件类型：
 // 依赖方向必须是 loop <- main，不能让底层包认识 UI 层。
 type Event struct {
-	Kind    string        `json:"kind"` // iter.start | compact.start | compact | tool.start | tool.output | tool.end | done | stopped | failed
+	Kind    string        `json:"kind"` // iter.start | compact.start | compact | tool.start | tool.output | tool.end | turn.partial | done | stopped | failed
 	Phase   Phase         `json:"phase"`
 	Iter    int           `json:"iter"`
 	Text    string        `json:"text,omitempty"`
@@ -202,10 +201,13 @@ type Runner struct {
 	// Steer 在每次问模型之前取出后到的用户消息，插进这一轮，而不是等整轮结束。
 	Steer func() []llm.Message
 	// SteerCh 是插话到达的通知通道：只发信号，消息内容仍由 Steer() 取出。
-	// 非 nil 时，工具执行期间收到信号会立即取消本轮在跑的调用（标 cancelled）、
-	// 跳过尚未派发的剩余调用，再带着新消息进入下一轮 —— 是「接管并继续」，
-	// 不终止整次运行。nil 时保持旧的两个固定点轮询行为，既有调用方不受影响。
+	// 非 nil 时，模型生成和工具执行期间收到信号都会取消当前这一步（只取消
+	// 本步 ctx，不取消整次运行的 runCtx），再带着新消息进入下一轮 —— 是
+	// 「接管并继续」。生成期间到达的信号不会在派发工具前被当成残留排空，
+	// 因此不会把刚打断的那批调用再跑一遍。nil 时保持旧的两个固定点轮询行为。
 	SteerCh <-chan struct{}
+	// Inject 在检查点把不打断主循环的附加消息（例如旁问的问答）并进历史。
+	Inject func() []llm.Message
 	// Summarize 在窗口快满时，用模型把较早的那段历史收成结构化摘要。
 	// dropped 是这次新收走的原文（完整的，含工具调用和结果），previous 是上一份摘要，
 	// budget 是摘要的 token 上限。返回空串表示失败，循环退回本地裁剪，不推进分界点。
@@ -284,12 +286,13 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 	noProgress := 0
 	badArgs := 0
 	lastFail := ""
-	// verify 连续失败次数。它在"改完不验"的产品里是唯一的硬约束：
-	// 模型可以嘴上说完成，但 verify 的红是它自己跑出来的证据。
+	// verify 连续失败次数。通过才清 dirty；失败只回灌摘要，不算验过。
 	verifyFails := 0
+	// 改了代码却反复口头收尾、始终不跑过一次绿的 verify 时的拦截次数。
+	// 与 maxVerifyFails 同上限，避免无迭代上限时一直烧 token。
+	missingVerifyNudge := 0
 	toolsInvokedThisRun := 0
 	dirtyCodeEdit := false
-	nudgedDirtyVerify := false
 	nudgedUngrounded := false
 
 	for {
@@ -319,6 +322,9 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 		if r.Steer != nil {
 			if extra := r.Steer(); len(extra) > 0 {
 				st.Messages = append(st.Messages, extra...)
+				// 只在确实取走了消息之后排空对应信号，避免把生成期间新到的
+				// 插话当成上一轮残留、接着又把这一轮的工具跑起来。
+				drainSteerCh(r.SteerCh)
 				r.checkpoint(runCtx, st)
 			}
 		}
@@ -346,10 +352,14 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 		st.Budget.UsedPromptTokens = llm.EstMessages(msgs)
 		var turn llm.Turn
 		var streamed bool
+		var streamedText string
 		var err error
+		turnCtx, turnCancel := context.WithCancel(runCtx)
+		var genSteered atomic.Bool
+		stopGenWatch := watchSteer(r.SteerCh, turnCancel, &genSteered)
 		for try := 0; try < 4; try++ {
-			turn, streamed, err = r.turn(runCtx, msgs)
-			if err == nil || budget == 512 || !llm.IsContextOverflow(err.Error()) || runCtx.Err() != nil {
+			turn, streamed, streamedText, err = r.turn(turnCtx, msgs)
+			if genSteered.Load() || err == nil || budget == 512 || !llm.IsContextOverflow(err.Error()) || runCtx.Err() != nil {
 				break
 			}
 			if budget <= 0 {
@@ -364,17 +374,30 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			msgs = r.fit(st, budget)
 			st.Budget.UsedPromptTokens = llm.EstMessages(msgs)
 		}
-		if err != nil {
-			if runCtx.Err() != nil {
-				st.Phase = PhaseStopped
-				st.StopReason = r.stopCause()
-				if st.StopReason == "" {
-					st.StopReason = "cancelled during model call"
-				}
-				r.emit(Event{Kind: "stopped", Phase: st.Phase, Iter: st.Iteration, Reason: st.StopReason})
-				r.checkpoint(runCtx, st)
-				return st
+		stopGenWatch()
+		turnCancel()
+		if runCtx.Err() != nil && !genSteered.Load() {
+			st.Phase = PhaseStopped
+			st.StopReason = r.stopCause()
+			if st.StopReason == "" {
+				st.StopReason = "cancelled during model call"
 			}
+			r.emit(Event{Kind: "stopped", Phase: st.Phase, Iter: st.Iteration, Reason: st.StopReason})
+			r.checkpoint(runCtx, st)
+			return st
+		}
+		if genSteered.Load() {
+			// 生成过程中被插话：保留已经流式发出的文本，不把未完成的工具调用派发出去。
+			text := streamedText
+			if strings.TrimSpace(text) == "" {
+				text = turn.Text
+			}
+			r.keepPartialTurn(st, text, turn.Reasoning)
+			r.foldSteer(st)
+			r.checkpoint(runCtx, st)
+			continue
+		}
+		if err != nil {
 			st.Phase = PhaseFailed
 			st.StopReason = err.Error()
 			if llm.IsContextOverflow(st.StopReason) {
@@ -416,13 +439,22 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 				r.checkpoint(runCtx, st)
 				continue
 			}
-			if dirtyCodeEdit && !nudgedDirtyVerify && r.Tools != nil && r.Tools.Has("verify") {
-				nudgedDirtyVerify = true
+			if dirtyCodeEdit && r.Tools != nil && r.Tools.Has("verify") {
+				missingVerifyNudge++
 				st.Messages = append(st.Messages, llm.Message{
 					Role:      "system",
-					Content:   "[治理拦截] 本轮已修改代码文件，但在收尾前尚未调用 verify。请立即调用 verify 验证编译与类型检查通过后再声称完成。",
+					Content:   "[治理拦截] 本轮已修改代码文件，但尚未通过 verify。请立即调用 verify；只有返回通过（status ok）后才能声称完成。不要用 bash 代替，也不要在失败后再口头收尾。",
 					Timestamp: time.Now().Unix(),
 				})
+				if missingVerifyNudge >= maxVerifyFails {
+					st.Phase = PhaseFailed
+					st.StopReason = fmt.Sprintf(
+						"改了代码但尚未通过 verify，停下来交给人（连续 %d 次试图在未验证时收尾）",
+						missingVerifyNudge)
+					r.emit(Event{Kind: "failed", Phase: st.Phase, Iter: st.Iteration, Reason: st.StopReason})
+					r.checkpoint(runCtx, st)
+					return st
+				}
 				r.checkpoint(runCtx, st)
 				continue
 			}
@@ -433,15 +465,16 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			return st
 		}
 
-		// 用户在模型生成期间插了话（仅轮询路径保留这个固定点）：这批调用先不派发，
-		// 下一轮带着新说明再决定。未派发的调用不回填任何消息 —— 不伪造成功，也不
-		// 伪造失败。推送路径下插话由 SteerCh 在工具执行期间直接接管，不走这里。
-		if r.SteerCh == nil && r.Steer != nil {
-			if extra := r.Steer(); len(extra) > 0 {
+		// 用户在模型刚返回、工具尚未派发时插了话：这批调用先不派发。
+		// 轮询路径靠 Steer()；推送路径还要看 SteerCh 里是否已有新信号。
+		// 未派发的调用不回填任何消息 —— 不伪造成功，也不伪造失败。
+		if extra, skip := r.takePendingSteer(); skip {
+			stripUndispatchedCalls(st)
+			if len(extra) > 0 {
 				st.Messages = append(st.Messages, extra...)
-				r.checkpoint(runCtx, st)
-				continue
 			}
+			r.checkpoint(runCtx, st)
+			continue
 		}
 
 		// ── 7. 执行工具
@@ -450,25 +483,11 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 		// 插话接管用的本轮工具上下文：信号到达只取消本轮在跑的调用，不取消 runCtx ——
 		// 下一轮还要继续。整跑停止仍由 Stop 走 runCtx，两条路径互不干扰。
 		toolCtx, toolCancel := context.WithCancel(runCtx)
-		defer toolCancel()
 		var steered atomic.Bool
-		if r.SteerCh != nil {
-			// 排空上一轮遗留的信号：消息已在轮首由 Steer() 取走，残留信号不该误杀这一批。
-			select {
-			case <-r.SteerCh:
-			default:
-			}
-			go func() {
-				select {
-				case <-r.SteerCh:
-					steered.Store(true)
-					toolCancel()
-				case <-toolCtx.Done():
-				}
-			}()
-		}
+		stopToolWatch := watchSteer(r.SteerCh, toolCancel, &steered)
 
 		outcomes := r.runCalls(toolCtx, st, turn.Calls, &steered)
+		stopToolWatch()
 		toolCancel()
 
 		// 插话到达：取新消息进历史，跳过本轮打转判定，直接进入下一轮。
@@ -501,9 +520,6 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 					dirtyCodeEdit = true
 				}
 			}
-			if c.Name == "verify" {
-				dirtyCodeEdit = false
-			}
 			if !res.Meta.BadArgs {
 				allBadArgs = false
 			}
@@ -512,10 +528,13 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			}
 			// 同参数重复调用被注册表拦下时，结果也是 error，但它证明的是"在打转"，
 			// 不是"验证失败"。把它算进 verify 连败会让停止理由误导人。
+			// 只有通过的 verify 才清 dirty：失败的调用不能给口头收尾开绿灯。
 			if c.Name == "verify" && !isRepeatBlock(res.Content) {
 				switch res.Status {
 				case tool.StatusOK, tool.StatusTruncated:
 					verifyOK = true
+					dirtyCodeEdit = false
+					missingVerifyNudge = 0
 				default:
 					verifyFailed = true
 					if verifyDetail == "" {
@@ -762,21 +781,124 @@ func (r *Runner) advanceSummary(st *State, budget, used int) (tried, ok bool) {
 	st.SummaryAtIter = st.Iteration
 	return true, true
 }
-func (r *Runner) turn(ctx context.Context, msgs []llm.Message) (llm.Turn, bool, error) {
+func (r *Runner) turn(ctx context.Context, msgs []llm.Message) (llm.Turn, bool, string, error) {
 	specs := r.specs()
 	if sm, ok := r.Model.(StreamModel); ok {
+		var buf strings.Builder
 		turn, err := sm.TurnStream(ctx, msgs, specs, func(d llm.Delta) {
 			if d.Text != "" {
+				buf.WriteString(d.Text)
 				r.emit(Event{Kind: "delta", Phase: PhaseThinking, Text: d.Text})
 			}
 			if d.Reasoning != "" {
 				r.emit(Event{Kind: "reasoning", Phase: PhaseThinking, Text: d.Reasoning})
 			}
 		})
-		return turn, true, err
+		return turn, true, buf.String(), err
 	}
 	turn, err := r.Model.Turn(ctx, msgs, specs)
-	return turn, false, err
+	return turn, false, turn.Text, err
+}
+
+// drainSteerCh 排空通道里已有的信号，不阻塞。
+func drainSteerCh(ch <-chan struct{}) {
+	if ch == nil {
+		return
+	}
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+// watchSteer 在信号到达时取消本步 ctx，并标记 flagged。
+// 返回的 stop 只结束监听，不会顺手把通道里后到的信号吃掉：
+// 监听停在 ctx.Done() 上时，后到的信号会被当成「残留」排空，工具就又跑起来了。
+func watchSteer(ch <-chan struct{}, cancel context.CancelFunc, flagged *atomic.Bool) func() {
+	if ch == nil {
+		return func() {}
+	}
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	var once sync.Once
+	go func() {
+		defer close(exited)
+		select {
+		case <-ch:
+			flagged.Store(true)
+			cancel()
+		case <-done:
+		}
+	}()
+	return func() {
+		once.Do(func() { close(done) })
+		<-exited
+	}
+}
+
+func (r *Runner) foldSteer(st *State) {
+	if r.Steer == nil {
+		return
+	}
+	if extra := r.Steer(); len(extra) > 0 {
+		st.Messages = append(st.Messages, extra...)
+	}
+}
+
+// takePendingSteer 在工具派发前看是否已有插话：有则取走消息并跳过本批工具。
+func (r *Runner) takePendingSteer() ([]llm.Message, bool) {
+	if r.SteerCh != nil {
+		select {
+		case <-r.SteerCh:
+			var extra []llm.Message
+			if r.Steer != nil {
+				extra = r.Steer()
+			}
+			return extra, true
+		default:
+			return nil, false
+		}
+	}
+	if r.Steer == nil {
+		return nil, false
+	}
+	if extra := r.Steer(); len(extra) > 0 {
+		return extra, true
+	}
+	return nil, false
+}
+
+func (r *Runner) keepPartialTurn(st *State, text, reasoning string) {
+	if strings.TrimSpace(text) == "" && strings.TrimSpace(reasoning) == "" {
+		return
+	}
+	st.Messages = append(st.Messages, llm.Message{
+		Role:      "assistant",
+		Content:   text,
+		Reasoning: reasoning,
+		Timestamp: time.Now().Unix(),
+	})
+	r.emit(Event{Kind: "turn.partial", Phase: st.Phase, Iter: st.Iteration, Text: text})
+}
+
+// stripUndispatchedCalls 从刚刚记下的助手消息里拿掉还没派发的工具调用，
+// 避免下一轮模型看到没有结果的 tool_calls。已发出的文本原样保留。
+func stripUndispatchedCalls(st *State) {
+	n := len(st.Messages)
+	if n == 0 || st.Messages[n-1].Role != "assistant" {
+		return
+	}
+	if len(st.Messages[n-1].ToolCalls) == 0 {
+		return
+	}
+	if strings.TrimSpace(st.Messages[n-1].Content) == "" && strings.TrimSpace(st.Messages[n-1].Reasoning) == "" {
+		st.Messages = st.Messages[:n-1]
+		return
+	}
+	st.Messages[n-1].ToolCalls = nil
 }
 
 func (r *Runner) specs() []tool.Spec {
@@ -966,6 +1088,11 @@ func (r *Runner) backfillTool(st *State, c tool.Call, res tool.Result) {
 // （用户按了停止，得知道停在哪、为什么停）。
 // 所以给一个独立的短超时上下文，与运行生命周期解耦。
 func (r *Runner) checkpoint(_ context.Context, st *State) {
+	if r.Inject != nil {
+		if extra := r.Inject(); len(extra) > 0 {
+			st.Messages = append(st.Messages, extra...)
+		}
+	}
 	if r.Store == nil {
 		return
 	}
@@ -1033,17 +1160,10 @@ func claimsUngroundedMeasurement(text string) bool {
 	return false
 }
 
-var codeExtensions = map[string]bool{
-	".go": true, ".ts": true, ".tsx": true, ".js": true, ".jsx": true,
-	".mjs": true, ".cjs": true, ".py": true, ".rs": true, ".c": true,
-	".cc": true, ".cpp": true, ".h": true, ".java": true, ".kt": true,
-	".swift": true, ".vue": true, ".svelte": true, ".css": true,
-}
-
 // IsCodePath 判断一个路径是不是代码文件。改了代码文件，收尾前就要 verify。
 // 导出给派活那一侧用：子任务替父会话改了什么，要按同一个口径算。
 func IsCodePath(p string) bool {
-	return codeExtensions[strings.ToLower(filepath.Ext(strings.TrimSpace(p)))]
+	return tool.IsCodePath(p)
 }
 
 func isCodeWriteCall(c tool.Call, res tool.Result) bool {
@@ -1064,7 +1184,7 @@ func isCodeWriteCall(c tool.Call, res tool.Result) bool {
 	if p == "" {
 		return c.Name == "apply_patch"
 	}
-	return codeExtensions[strings.ToLower(filepath.Ext(p))]
+	return tool.IsCodePath(p)
 }
 
 func keepLatestImage(msgs []llm.Message) {

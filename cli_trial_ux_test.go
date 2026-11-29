@@ -93,10 +93,10 @@ func TestContextBadgeUsesResolvedModelWindowBeforeSession(t *testing.T) {
 	}
 }
 
-func TestSkillSlashDoesNotDumpBodyIntoTranscript(t *testing.T) {
+func TestSkillSlashShowsBodyToUser(t *testing.T) {
 	cwd := testWorkDir(t)
-	bodyMarker := "UNIQUE-SKILL-BODY-TOKEN-数据工作流正文不应出现在转录里"
-	writeTrialSkill(t, cwd, "data-workflow", "整理表格与校验字段的完整规范。\n\n"+bodyMarker+"\n"+strings.Repeat("细则。", 80))
+	bodyMarker := "UNIQUE-SKILL-BODY-TOKEN-数据工作流正文应当对用户可见"
+	writeTrialSkill(t, cwd, "data-workflow", "整理表格与校验字段的完整规范。\n\n"+bodyMarker+"\n"+strings.Repeat("细则。\n", 80))
 
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	mgr.SetApprovals(approval.New(func(string, any) {}))
@@ -113,8 +113,11 @@ func TestSkillSlashDoesNotDumpBodyIntoTranscript(t *testing.T) {
 	if !strings.Contains(prompt, bodyMarker) || !strings.Contains(prompt, `<skill name="data-workflow">`) {
 		t.Fatalf("发给模型的提示词必须仍包含技能全文，got %q", prompt)
 	}
-	if strings.Contains(display, bodyMarker) {
-		t.Fatalf("界面展示不应包含技能正文：%q", display)
+	if strings.Contains(prompt, "严格遵循") {
+		t.Fatalf("不应在用户看不见的情况下要求严格遵循：%q", prompt)
+	}
+	if !strings.Contains(display, bodyMarker) {
+		t.Fatalf("界面展示必须能看到技能正文：%q", display)
 	}
 	if !strings.Contains(display, "使用技能 data-workflow") || !strings.Contains(display, "请整理这份月报") {
 		t.Fatalf("界面应留下可扫描的技能提示：%q", display)
@@ -123,23 +126,23 @@ func TestSkillSlashDoesNotDumpBodyIntoTranscript(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("激活技能应提交给模型")
 	}
-	text := m.plainTranscript()
+	out := m.plainTranscript()
 	view := m.View()
-	if strings.Contains(text, bodyMarker) || strings.Contains(view, bodyMarker) {
-		t.Fatalf("转录/界面把技能全文摊开了：\n%s", text)
+	if !strings.Contains(out, bodyMarker) && !strings.Contains(view, bodyMarker) {
+		t.Fatalf("转录/界面应让用户看到技能正文：\n%s", out)
 	}
-	if !strings.Contains(text, "使用技能 data-workflow") {
-		t.Fatalf("转录应留下使用技能的提示：\n%s", text)
+	if !strings.Contains(out, "使用技能 data-workflow") {
+		t.Fatalf("转录应留下使用技能的提示：\n%s", out)
 	}
-	if !strings.Contains(text, "请整理这份月报") {
-		t.Fatalf("用户补充任务应仍可见：\n%s", text)
+	if !strings.Contains(out, "请整理这份月报") {
+		t.Fatalf("用户补充任务应仍可见：\n%s", out)
 	}
 
 	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: prompt, done: true})
 	m.rebuildViewport(true)
 	m.layout()
-	if strings.Contains(m.View(), bodyMarker) || strings.Contains(m.plainTranscript(), bodyMarker) {
-		t.Fatal("回看历史时也不应把技能正文重新摊开")
+	if !strings.Contains(m.View(), bodyMarker) && !strings.Contains(m.plainTranscript(), bodyMarker) {
+		t.Fatal("回看历史时也应能看到技能正文")
 	}
 }
 

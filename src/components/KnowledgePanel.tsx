@@ -4,11 +4,27 @@ import Select from './Select'
 
 type Props = {
   notes: Note[]
+  injected?: Note[]
   agents: Agent[]
   onUpsert: (n: Note) => void
   onDelete: (id: string) => void
   onAttach?: (noteId: string, agentId: string) => void
   onDetach?: (noteId: string, agentId: string) => void
+}
+
+function sourceLabel(source?: string) {
+  switch ((source ?? '').toLowerCase()) {
+    case 'auto':
+      return '自动'
+    case 'manual':
+      return '手动'
+    case 'imported':
+      return '导入'
+    case '':
+      return '未标注'
+    default:
+      return source ?? '未标注'
+  }
 }
 
 /**
@@ -20,6 +36,7 @@ type Props = {
 const TAG_CAP = 12
 export default function KnowledgePanel({
   notes,
+  injected = [],
   agents,
   onUpsert,
   onDelete,
@@ -83,6 +100,7 @@ export default function KnowledgePanel({
       body: body.trim(),
       tags: tags.split(',').map((t) => t.trim()).filter(Boolean),
       scope: '',
+      source: 'manual',
       at: 0,
     })
     setTitle('')
@@ -110,6 +128,30 @@ export default function KnowledgePanel({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+      <div
+        style={{
+          padding: 'var(--space-3)',
+          borderBottom: '1px solid var(--border-subtle)',
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, marginBottom: 'var(--space-2)' }}>
+          本轮注入 {injected.length} 条
+        </div>
+        {injected.length === 0 ? (
+          <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-disabled)' }}>
+            本轮没有向模型注入笔记。只有已挂到当前会话的笔记才会进入提示。
+          </div>
+        ) : (
+          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' }}>
+            {injected.map((n) => (
+              <li key={n.id}>
+                {n.title || n.id}（{sourceLabel(n.source)}）
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
       {/* 概览：沉淀得怎么样，一眼能看到 */}
       <div
         style={{

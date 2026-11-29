@@ -18,11 +18,16 @@ func dirSnapshot(t *testing.T, dir string) map[string]string {
 	}
 	snap := make(map[string]string, len(entries))
 	for _, e := range entries {
+		name := e.Name()
+		// WAL/SHM 可能在 checkpoint 时改动，不代表还有我们的后台写协程。
+		if strings.HasSuffix(name, "-wal") || strings.HasSuffix(name, "-shm") {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			t.Fatal(err)
 		}
-		snap[e.Name()] = fmt.Sprintf("%d %d", info.Size(), info.ModTime().UnixNano())
+		snap[name] = fmt.Sprintf("%d %d", info.Size(), info.ModTime().UnixNano())
 	}
 	return snap
 }
@@ -86,7 +91,7 @@ func TestSetStoreDrainsBeforeSwitchingPath(t *testing.T) {
 	if err := m.Save(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(dirB, "agents.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(dirB, sessionDBFileName)); err != nil {
 		t.Fatalf("新路径未落盘: %v", err)
 	}
 

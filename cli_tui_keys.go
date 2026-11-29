@@ -265,7 +265,6 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *cliModel) applyApproval(req clitui.ApprovalReq, c clitui.ApprovalChoice) {
-	m.approvals = m.approvals.Pop()
 	if m.mgr == nil || m.mgr.Approvals() == nil {
 		m.pushError("没有审批中心")
 		return
@@ -284,13 +283,14 @@ func (m *cliModel) applyApproval(req clitui.ApprovalReq, c clitui.ApprovalChoice
 		m.pushError(err.Error())
 		return
 	}
-	act := "已拒绝"
-	if c.Allow && c.Project {
-		act = "已允许，本项目总是允许"
-	} else if c.Allow && c.Remember {
-		act = "已允许并记住（本会话）"
-	} else if c.Allow {
-		act = "已允许"
+	// 成功后再从队列拿掉，失败时卡片还在，可以重试。
+	// Decide 若已同步把 done 事件送进界面，队列已被收起并写过结果行，这里不再重复。
+	if m.approvals.Has(req.ID) {
+		m.approvals = m.approvals.Remove(req.ID)
+		d := ApprovalDone{ID: req.ID, Allow: c.Allow, Remember: c.Remember, Project: c.Project}
+		if !c.Allow {
+			d.Reason = reason
+		}
+		m.pushSystem(approvalDoneLine(d, req.Tool, req.Title))
 	}
-	m.pushSystem(fmt.Sprintf("%s · %s %s", act, req.Tool, firstLine(req.Title)))
 }

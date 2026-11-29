@@ -258,3 +258,52 @@ func TestFeishuBotsKeepSecretAndRejectDuplicateApp(t *testing.T) {
 		t.Fatalf("dup err = %v", err)
 	}
 }
+
+func TestApplyEnvCommandTimeoutMs(t *testing.T) {
+	base := Settings{CommandTimeoutMs: 5000}
+	got := ApplyEnv(base)
+	if got.CommandTimeoutMs != 5000 {
+		t.Fatalf("no env: %d", got.CommandTimeoutMs)
+	}
+	t.Setenv("MAD_COMMAND_TIMEOUT_MS", "45000")
+	got = ApplyEnv(base)
+	if got.CommandTimeoutMs != 45000 {
+		t.Fatalf("env override: %d", got.CommandTimeoutMs)
+	}
+	t.Setenv("MAD_COMMAND_TIMEOUT_MS", "nope")
+	got = ApplyEnv(base)
+	if got.CommandTimeoutMs != 5000 {
+		t.Fatalf("invalid env should leave file value: %d", got.CommandTimeoutMs)
+	}
+}
+
+func TestApplyEnvExternalImportToggles(t *testing.T) {
+	t.Setenv("MAD_ENABLE_EXTERNAL_SKILLS", "")
+	t.Setenv("MAD_DISABLE_EXTERNAL_SKILLS", "")
+	t.Setenv("MAD_ENABLE_EXTERNAL_MCP", "")
+	t.Setenv("MAD_DISABLE_EXTERNAL_MCP", "")
+
+	got := ApplyEnv(Settings{})
+	if got.ImportExternalSkills || got.ImportExternalMCP {
+		t.Fatalf("default should be off: %+v", got)
+	}
+
+	got = ApplyEnv(Settings{ImportExternalSkills: true, ImportExternalMCP: true})
+	if !got.ImportExternalSkills || !got.ImportExternalMCP {
+		t.Fatalf("config file opt-in should stick when env is unset: %+v", got)
+	}
+
+	t.Setenv("MAD_ENABLE_EXTERNAL_SKILLS", "1")
+	t.Setenv("MAD_ENABLE_EXTERNAL_MCP", "true")
+	got = ApplyEnv(Settings{})
+	if !got.ImportExternalSkills || !got.ImportExternalMCP {
+		t.Fatalf("enable env should turn on: %+v", got)
+	}
+
+	t.Setenv("MAD_DISABLE_EXTERNAL_SKILLS", "1")
+	t.Setenv("MAD_DISABLE_EXTERNAL_MCP", "1")
+	got = ApplyEnv(Settings{ImportExternalSkills: true, ImportExternalMCP: true})
+	if got.ImportExternalSkills || got.ImportExternalMCP {
+		t.Fatalf("disable env should win over config and enable: %+v", got)
+	}
+}

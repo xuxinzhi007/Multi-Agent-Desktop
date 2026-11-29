@@ -2,7 +2,6 @@ package agent
 
 import (
 	"strings"
-	"time"
 
 	"multi-agent-desktop/internal/llm"
 )
@@ -21,42 +20,10 @@ var specialties = []specialty{
 	{"test", "测试", "测试和验收，关注可复现的结果", []string{"测试", "验收", "复现"}},
 }
 
-// evolveProfile 看最近几轮用户实际在问什么。某一块明显占上风，
-// 就把简介收成这块领域。名字里还写着另一块时，改名并告诉用户。
+// evolveProfile 曾经根据最近几句对话自动改名字和职责、绕过 BioPinned，
+// 并写/挂/发布「擅长领域」笔记。人设只能由用户或明确的 set_profile / 界面修改。
 func evolveProfile(m *Manager, a *Agent, messages []llm.Message) {
-	id, label, role, hits, total := dominantSpecialty(messages)
-	if id == "" || total < 3 || hits*2 <= total {
-		return
-	}
-	sn := a.Snapshot()
-	if strings.Contains(sn.Role, label) && specialtyInName(sn.Name) == id {
-		return
-	}
-	if strings.Contains(sn.Role, label) && specialtyInName(sn.Name) == "" {
-		return
-	}
-	newName := sn.Name
-	renamed := false
-	if old := specialtyInName(sn.Name); old != "" && old != id {
-		newName = renameSpecialty(sn.Name, old, id)
-		renamed = newName != sn.Name
-	}
-	if err := m.SetProfile(a.ID, newName, role); err != nil {
-		return
-	}
-	rememberSpecialty(m, a.ID, label, role)
-	var text string
-	if renamed {
-		text = "这几轮主要在做" + label + "。我把名字从「" + sn.Name + "」改成了「" + newName + "」，简介也改成「" + role + "」。"
-	} else {
-		text = "这几轮主要在做" + label + "。简介已改成「" + role + "」。"
-	}
-	msg := llm.Message{Role: "assistant", Content: text, Timestamp: time.Now().Unix()}
-	a.mu.Lock()
-	a.Messages = append(a.Messages, msg)
-	a.mu.Unlock()
-	m.emit("agent.message", map[string]any{"id": a.ID, "message": msg})
-	m.goSave()
+	return
 }
 
 func dominantSpecialty(messages []llm.Message) (id, label, role string, hits, total int) {
@@ -141,26 +108,6 @@ func renameSpecialty(name, from, to string) string {
 }
 
 func rememberSpecialty(m *Manager, agentID, label, role string) {
-	kb := m.NoteBook()
-	if kb == nil {
-		return
-	}
-	title := "擅长领域：" + label
-	for _, n := range kb.ListNotes() {
-		if strings.TrimSpace(asString(n["title"])) == title {
-			if id, _ := n["id"].(string); id != "" {
-				_ = m.AttachNote(agentID, id)
-			}
-			return
-		}
-	}
-	saved, err := kb.SaveNote(title, "最近的对话集中在"+label+"。"+role, []string{label})
-	if err != nil {
-		return
-	}
-	m.Emit("knowledge.changed", saved)
-	if id, _ := saved["id"].(string); id != "" {
-		_ = m.AttachNote(agentID, id)
-	}
-	publishFinding(m, agentID, title, "最近的对话集中在"+label+"。"+role, []string{label})
+	// 不再自动写、挂上或发布「擅长领域」笔记。
+	return
 }

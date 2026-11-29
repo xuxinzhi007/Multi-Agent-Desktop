@@ -97,6 +97,12 @@ type Agent struct {
 	LastError  string `json:"-"` // 最近一次错误内容
 	turnKind   string `json:"-"` // ok / error / stopped，本轮结束原因，给等待方读
 	turnReason string `json:"-"`
+	// turnEphemeral 为本轮来自群聊或飞书：输入不写入 Messages。
+	turnEphemeral bool `json:"-"`
+	// turnFromFeishu 为本轮来自飞书进线：系统提示里的飞书说明只在这时出现。
+	turnFromFeishu bool `json:"-"`
+	// turnReply 是群聊/飞书这类不写入 Messages 的回合给出的回复，供 settle 回给等待方。
+	turnReply  string `json:"-"`
 	workerGone bool   `json:"-"`
 	// BusyPlace 非空表示这一轮是在答某个群，值是群名。不落盘。
 	BusyPlace string `json:"-"`
@@ -108,6 +114,7 @@ type Agent struct {
 	// 让正在跑的工具立刻被接管。仅私有 loop 回合持有，run 结束置 nil；
 	// 群回合、ACP/CLI 运行时与临时子会话都不挂。不落盘、重启后不保留。
 	steerCh chan struct{}   `json:"-"`
+	aside   []llm.Message   `json:"-"` // 旁问问答，等检查点并进主循环历史
 	folded  []PromptRequest `json:"-"` // 已插进当前这一轮、等它结束再回复的消息
 	later   []PromptRequest `json:"-"` // 群消息，等当前这一轮结束再单独跑
 	done    chan struct{}   `json:"-"` // worker 退出信号
@@ -140,15 +147,16 @@ type Manager struct {
 	llmCfg    llm.Config
 	providers []llm.Config
 	emit      Emitter
-	store     string // 持久化文件路径，空则不持久化
-	imageDir  string // 图片字节目录，与 json 分开
-	observDir string // 工具输出原文目录，供 context 折叠后还原
+	store     string     // 调用方传入的路径（通常是 agents.json），空则不持久化
+	sqlStore  *sessionDB // 同目录 sessions.db；就绪后读写都走这里，不再写 JSON
+	imageDir  string     // 图片字节目录，与会话存档分开
+	observDir string     // 工具输出原文目录，供 context 折叠后还原
 	// mcps 是外部 MCP Server 的连接池。工具在本应用之外执行，
 	// 每轮 prompt 只把已就绪的那部分包进工具表。
 	mcps      *mcp.Manager
 	workDir   string // CLI agent 默认工作目录
 	knowledge KnowledgeProvider
-	// memory 是跨会话长期记忆库；nil 表示未启用（测试/无数据目录）。
+	// memory 是会话事件日志库（memory.db）；nil 表示未启用（测试/无数据目录）。
 	memory   *memory.Store
 	skills   SkillStore
 	feed     Feed
@@ -162,8 +170,9 @@ type Manager struct {
 	waiting map[string]string
 	// routed 记录转发出去、还没结束的目标。
 	routed map[string][]string
-	// worktreeMode 决定谁自动开独立 git 工作树：children(默认) / all / off。
-	// 默认只隔离子会话：父会话隔离会让用户"自己选的目录"消失，代价不对等。
+	// worktreeMode 决定谁在选目录时自动开独立 git 工作树：children(默认) / all / off。
+	// 默认（children）和 off 都不自动隔离，子会话共用父会话检出；
+	// all 才会给每个新会话自动建工作树。显式隔离（delegate isolated 等）不受此限制。
 	worktreeMode string
 	// running 是全局并发执行的名额。同时跑多个 agent 会同时拉起多个模型流，
 	// 每个还各开一棵工作树，不限量会把用户机器拖死。nil 表示不限（测试）。
@@ -172,12 +181,14 @@ type Manager struct {
 	// testModel / testTools 仅测试用：替换进程内 loop 的模型调用器并追加测试工具。
 	// 生产路径恒为 nil，外部不得设置。
 	testModel      loop.Model
+	testAside      loop.Model
 	testTools      []tool.Tool
 	pluginTools    func(workDir, agentID string) []tool.Tool
 	externalSkills bool
+	externalMCP    bool
 
-	// saveMu 串行化落盘：Create/SetAgent*/Delete 都会 go m.Save()，
-	// 并发写同一个文件会互相截断产生损坏的 JSON。
+	// saveMu 串行化本进程的落盘：Create/SetAgent*/Delete 都会 goSave。
+	// SQLite 路径靠事务保护；JSON 回退路径仍靠这把锁避免交错截断。
 	saveMu      sync.Mutex
 	saveStateMu sync.Mutex
 	saveRunning bool
@@ -221,7 +232,7 @@ func (m *Manager) SetKnowledge(k KnowledgeProvider) {
 	m.mu.Unlock()
 }
 
-// SetMemory 注入长期记忆库；传 nil 表示不启用记忆检索。
+// SetMemory 注入会话日志库；传 nil 表示不启用日志检索。
 func (m *Manager) SetMemory(s *memory.Store) {
 	m.mu.Lock()
 	m.memory = s
@@ -236,10 +247,31 @@ func (m *Manager) Memory() *memory.Store {
 }
 
 // SetApprovals 注入审批中心。nil 表示写操作不审批。
+// 同时把会话树查询和「本会话允许」落盘接到审批中心，这样桌面、终端、飞书
+// 走同一条记住路径，不会只在其中一个入口落盘。
 func (m *Manager) SetApprovals(c *approval.Center) {
 	m.mu.Lock()
 	m.approvals = c
 	m.mu.Unlock()
+	if c == nil {
+		return
+	}
+	c.SetIdentityLookup(func(agentID string) approval.Identity {
+		rootID := m.RootID(agentID)
+		ident := approval.Identity{RootID: rootID}
+		if a, ok := m.Get(agentID); ok {
+			ident.ParentID = a.Snapshot().ParentID
+		}
+		if rootID != "" {
+			if a, ok := m.Get(rootID); ok {
+				ident.RootName = a.Snapshot().Name
+			}
+		}
+		return ident
+	})
+	c.SetSessionPersister(func(agentID, toolName, rootKey, sig string) {
+		m.RememberTool(agentID, toolName, rootKey, sig)
+	})
 }
 
 // Approvals 返回审批中心，没装时为 nil。
@@ -281,8 +313,8 @@ func (m *Manager) buildSystemPrompt(role string) string {
 	return systemPromptFor(role)
 }
 
-// systemPromptFor 是无锁的纯函数，供 Create 在持锁时调用。
-// 首条 system 只写角色。已挂到会话上的笔记由当轮循环按 knowledgeIDs 带上。
+// systemPromptFor 是旧的会话首条 system 文本。新会话不再把它写入历史；
+// 每轮系统提示由 loopSystemForTurn 现拼。已有会话的历史原样保留。
 func systemPromptFor(role string) string {
 	_ = role
 	return "你在 multi-agent-desktop 里工作。工具规则、工作目录和安全约束由应用持有。回答要具体、可执行。" +
@@ -342,6 +374,8 @@ func uniqueAgentID(now int64, existing map[string]*Agent) string {
 	}
 }
 
+// SetFeishuOn 只记下桌面是否接了飞书机器人，不再把飞书说明写进每一轮系统提示。
+// 飞书那一行只在 FromFeishu 的回合里出现。
 func (m *Manager) SetFeishuOn(on bool) {
 	m.mu.Lock()
 	m.feishuOn = on
@@ -477,13 +511,11 @@ func (m *Manager) createWith(id, name, role, parentID string, inheritLLM bool) *
 		Color:     palette[len(m.order)%len(palette)],
 		Status:    StatusIdle,
 		CreatedAt: time.Now().Unix(),
-		Messages: []llm.Message{
-			{Role: "system", Content: systemPromptFor(role)},
-		},
-		Backend:  "loop",
-		ParentID: parentID,
-		queue:    make(chan PromptRequest, 32),
-		done:     make(chan struct{}),
+		Messages:  nil, // 系统提示每轮由 loop 现拼；不再把 leftover systemPromptFor 写进历史。
+		Backend:   "loop",
+		ParentID:  parentID,
+		queue:     make(chan PromptRequest, 32),
+		done:      make(chan struct{}),
 	}
 	// 新会话直接继承当前选中的模型，不留在「没选模型」的空档。
 	// 空档下 EffectiveLLM 返回零值配置，会话跑不起来，用户还得手动再选一次。
@@ -516,7 +548,7 @@ func (m *Manager) createWith(id, name, role, parentID string, inheritLLM bool) *
 //   - 不写 m.agents / m.order，Save 序列化时自然不会带上它；
 //   - 不起 workerLoop，没有常驻消费 goroutine；
 //   - 不发 agent.created，前端侧栏看不到；
-//   - 不触发 goSave，不往 agents.json 写任何记录。
+//   - 不触发 goSave，不往会话存档写任何记录。
 //
 // 对象只活在本次派活的 goroutine 里，runTransientRead 结束后即可被 GC 回收。
 func (m *Manager) newTransientAgent(parent *Agent, name, role, workDir string, extra []string) *Agent {
@@ -686,8 +718,15 @@ type PromptRequest struct {
 	ChannelID string `json:"channelId,omitempty"`
 	// ChannelName 是群名，会话上用它写「正在某个群里回答」。
 	ChannelName string `json:"channelName,omitempty"`
-	// Context 是这一轮给模型看的群上文。不写入会话记录。
+	// Context 是这一轮给模型看的群上文或飞书房间记录。不写入会话记录。
 	Context string `json:"-"`
+	// FromFeishu 表示本轮来自飞书进线。飞书原文和房间记录只作为本轮的
+	// 不信任输入，不写入本会话的 Messages。飞书系统提示也只在这类回合出现。
+	FromFeishu bool `json:"-"`
+	// FeishuChatID 用于把飞书回合的检查点与私聊检查点分开。
+	FeishuChatID string `json:"-"`
+	// FeishuJoin 为真表示这是主动接话的群：系统提示用「不用别人 @」那套措辞。
+	FeishuJoin bool `json:"-"`
 	// Images 是这一轮附上的图。发出前会落成 Blocks。
 	Images []llm.ImageIn `json:"images,omitempty"`
 	// Blocks 是已经落盘的图和穿插的字。不进前端请求。
@@ -733,25 +772,23 @@ func complete(req PromptRequest, text, err string) {
 
 // RunPrompt 入队并等到这条消息结束。不写 ChannelID，回复留在该会话里。
 func (m *Manager) RunPrompt(ctx context.Context, agentID, text string) (string, error) {
-	out := &promptOutcome{done: make(chan struct{})}
-	if err := m.Prompt(ctx, PromptRequest{AgentID: agentID, Text: text, Done: out.done, outcome: out, Ctx: ctx}); err != nil {
-		return "", err
-	}
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-out.done:
-	}
-	if out.err != "" {
-		return "", fmt.Errorf("%s", out.err)
-	}
-	return out.text, nil
+	return m.RunTurn(ctx, PromptRequest{AgentID: agentID, Text: text})
 }
 
 // RunBlocks 入队一条带图的消息并等到结束。图已经在 Blocks 里。
 func (m *Manager) RunBlocks(ctx context.Context, agentID, text string, blocks []llm.Block) (string, error) {
+	return m.RunTurn(ctx, PromptRequest{AgentID: agentID, Text: text, Blocks: blocks})
+}
+
+// RunTurn 入队一条 PromptRequest 并等到结束。飞书进线走这条，避免把房间记录写入 Messages。
+func (m *Manager) RunTurn(ctx context.Context, req PromptRequest) (string, error) {
 	out := &promptOutcome{done: make(chan struct{})}
-	if err := m.Prompt(ctx, PromptRequest{AgentID: agentID, Text: text, Blocks: blocks, Done: out.done, outcome: out, Ctx: ctx}); err != nil {
+	req.Done = out.done
+	req.outcome = out
+	if req.Ctx == nil {
+		req.Ctx = ctx
+	}
+	if err := m.Prompt(ctx, req); err != nil {
 		return "", err
 	}
 	select {
@@ -809,6 +846,20 @@ func (m *Manager) Prompt(ctx context.Context, req PromptRequest) error {
 		}
 		req.Blocks = append(req.Blocks, blocks...)
 		req.Images = nil
+	}
+	if req.ChannelID == "" && !req.FromFeishu && a.isPrivateRunning() {
+		switch ClassifySteer(req.Text) {
+		case SteerStop:
+			return m.handleSteerStop(a, req)
+		case SteerAside:
+			return m.handleSteerAside(a, req)
+		default:
+			if err := a.enqueue(req); err != nil {
+				return fmt.Errorf("agent %s: %w", req.AgentID, err)
+			}
+			m.emitSteer(a.ID, SteerRedirect)
+			return nil
+		}
 	}
 	if err := a.enqueue(req); err != nil {
 		return fmt.Errorf("agent %s: %w", req.AgentID, err)
@@ -1124,11 +1175,15 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 	}
 	a.turnKind = ""
 	a.turnReason = ""
+	in := turnFromRequest(req)
+	a.turnEphemeral = in.ephemeral()
+	a.turnFromFeishu = in.FromFeishu
+	a.turnReply = ""
 	channelTurn := req.ChannelID != ""
 	if channelTurn {
 		a.BusyPlace = req.ChannelName
 	}
-	if !channelTurn {
+	if !in.ephemeral() {
 		a.Messages = append(a.Messages, llm.Message{Role: "user", Content: req.Text, Blocks: req.Blocks, Timestamp: time.Now().Unix()})
 	}
 	a.Status = StatusRunning
@@ -1155,7 +1210,7 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 	a.mu.Unlock()
 
 	m.emit("agent.status", a.statusPayload(StatusRunning))
-	if !channelTurn {
+	if !in.ephemeral() {
 		m.emit("agent.message", map[string]any{"id": a.ID, "message": llm.Message{Role: "user", Content: req.Text, Blocks: req.Blocks, Timestamp: time.Now().Unix()}})
 		m.goSave()
 	}
@@ -1170,15 +1225,15 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 
 	switch {
 	case a.EffectiveRuntime() == RuntimeACP:
-		a.executeACP(m, runCtx, req.Text, req.ChannelID, req.Context, req.Blocks)
+		a.executeACP(m, runCtx, in)
 	case backend == "loop":
-		a.executeNativeRuntime(m, runCtx, req.Text, req.ChannelID, req.Context, req.Blocks)
+		a.executeNativeRuntime(m, runCtx, in)
 	case backend == "supervisor":
-		a.executeSupervisor(m, runCtx, req.Text, req.ChannelID, req.Context, req.Blocks)
+		a.executeSupervisor(m, runCtx, in)
 	case backend == "doubao":
-		a.executeDoubao(m, runCtx, req.Text, req.ChannelID, req.Context, req.Blocks)
+		a.executeDoubao(m, runCtx, in)
 	default:
-		a.executeMock(m, runCtx, req.Text, req.ChannelID, req.Context, req.Blocks)
+		a.executeMock(m, runCtx, in)
 	}
 
 	cancel()
@@ -1186,19 +1241,13 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 }
 
 // executeMock 用内置 mock LLM 执行。
-func (a *Agent) executeMock(m *Manager, runCtx context.Context, text, channelID, contextText string, blocks []llm.Block) {
+func (a *Agent) executeMock(m *Manager, runCtx context.Context, in turnInput) {
 	// 每轮开始时对配置取一次快照：中途改配置只影响下一轮。
 	cfg := a.EffectiveLLM(m)
 	client := llm.New(cfg)
 
 	a.mu.Lock()
-	history := append([]llm.Message(nil), a.Messages...)
-	if channelID != "" {
-		if contextText != "" {
-			history = append(history, llm.Message{Role: "system", Content: contextText})
-		}
-		history = append(history, llm.Message{Role: "user", Content: text, Blocks: blocks, Timestamp: time.Now().Unix()})
-	}
+	history := turnHistory(a.Messages, in)
 	a.mu.Unlock()
 	llm.LoadImages(m.ImageDir(), history)
 	history = llm.WithoutRuntimeErrors(history)
@@ -1221,7 +1270,7 @@ func (a *Agent) executeMock(m *Manager, runCtx context.Context, text, channelID,
 			a.mu.Lock()
 			a.Chars += len(chunk.Delta)
 			a.mu.Unlock()
-			m.emit("agent.delta", map[string]any{"id": a.ID, "delta": chunk.Delta, "channelId": channelID})
+			m.emit("agent.delta", map[string]any{"id": a.ID, "delta": chunk.Delta, "channelId": in.ChannelID})
 		}
 		if chunk.TokensIn > 0 {
 			tokensIn = chunk.TokensIn
@@ -1237,13 +1286,20 @@ func (a *Agent) executeMock(m *Manager, runCtx context.Context, text, channelID,
 		return
 	}
 
-	if channelID != "" {
+	if in.ephemeral() {
+		a.noteTurnReply(full)
+	}
+	if in.ChannelID != "" {
 		m.emit("agent.channel.reply", map[string]any{
-			"channelId": channelID,
+			"channelId": in.ChannelID,
 			"agentId":   a.ID,
 			"agentName": a.Name,
 			"text":      full,
 		})
+		a.setIdleOrQueued(m)
+		return
+	}
+	if in.FromFeishu {
 		a.setIdleOrQueued(m)
 		return
 	}
@@ -1280,6 +1336,12 @@ func (a *Agent) AppendSystemMessage(content string) {
 	a.mu.Unlock()
 }
 
+func (a *Agent) noteTurnReply(text string) {
+	a.mu.Lock()
+	a.turnReply = text
+	a.mu.Unlock()
+}
+
 // setIdleOrQueued 设置状态为 idle 或 queued（还有排队消息）。
 func (a *Agent) setIdleOrQueued(m *Manager) {
 	a.mu.Lock()
@@ -1307,7 +1369,8 @@ func (m *Manager) finish(a *Agent, st Status, msg string) {
 		a.turnKind = "error"
 		a.turnReason = msg
 		// 失败留在会话里给界面看，但不是助手说过的话，下一轮不会回灌给模型。
-		if strings.TrimSpace(msg) != "" {
+		// 群聊/飞书回合不往编程会话里写这条，避免把外部房间的失败记成会话历史。
+		if !a.turnEphemeral && strings.TrimSpace(msg) != "" {
 			content := llm.RuntimeErrorPrefix + msg
 			n := len(a.Messages)
 			if n == 0 || a.Messages[n-1].Content != content {
@@ -1411,7 +1474,7 @@ func (a *Agent) foldIntoTurn(m *Manager) []llm.Message {
 	for {
 		select {
 		case req := <-a.queue:
-			if req.ChannelID != "" {
+			if req.ChannelID != "" || req.FromFeishu {
 				later = append(later, req)
 				continue
 			}
@@ -1462,7 +1525,7 @@ func (a *Agent) playLater(m *Manager) bool {
 }
 
 func (a *Agent) settle(m *Manager, req PromptRequest) {
-	// 用户刚说的那句话不是简介。领域变化由 evolveProfile 收，人改简介走 set_profile。
+	// 用户刚说的那句话不是简介。人设只能由用户或明确的 set_profile / 界面修改。
 	if req.outcome == nil {
 		if req.Done != nil {
 			close(req.Done)
@@ -1472,6 +1535,11 @@ func (a *Agent) settle(m *Manager, req PromptRequest) {
 	}
 	sn := a.Snapshot()
 	text := lastAssistantTextSince(sn, req.outcome.base)
+	if strings.TrimSpace(text) == "" {
+		a.mu.Lock()
+		text = a.turnReply
+		a.mu.Unlock()
+	}
 	errMsg := ""
 	switch sn.turnKind {
 	case "error":
@@ -1621,6 +1689,7 @@ func (m *Manager) SetProfile(id, name, role string) error {
 	return nil
 }
 
+// noteBio 只提出改简介的建议，等用户点头。不再自动覆盖 Name/Role，也不绕过 BioPinned。
 func (a *Agent) noteBio(m *Manager, text string) {
 	text = clipBio(text)
 	if text == "" {
@@ -1628,14 +1697,8 @@ func (a *Agent) noteBio(m *Manager, text string) {
 	}
 	a.mu.Lock()
 	changed := false
-	if a.BioPinned {
-		if a.Role != text && a.Proposal != text {
-			a.Proposal = text
-			changed = true
-		}
-	} else if a.Role != text {
-		a.Role = text
-		a.Proposal = ""
+	if a.Role != text && a.Proposal != text {
+		a.Proposal = text
 		changed = true
 	}
 	a.mu.Unlock()

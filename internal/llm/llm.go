@@ -11,7 +11,7 @@ import (
 // Message 是对话历史里的一条。
 //
 // ToolCalls / ToolID 让工具调用可以留在同一条历史里，
-// 而不是另建一套结构 —— 已有的 agents.json 里有几千条老消息，
+// 而不是另建一套结构 —— 已有存档（含从 agents.json 迁来的 sessions.db）里有几千条老消息，
 // 新字段带 omitempty 可平滑反序列化，不需要迁移脚本。
 type Message struct {
 	Role      string     `json:"role"` // system | user | assistant | tool

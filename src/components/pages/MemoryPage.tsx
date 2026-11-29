@@ -25,10 +25,10 @@ import type { AgentView as Agent } from '../../mygo'
 /**
  * 记忆页（M1 / internal/memory）。
  *
- * 数据全部来自记忆 IPC：状态总览、最近记忆、跨会话搜索、手写笔记增删。
- * 记忆是跨会话自动沉淀的消息 / 事实 / 笔记，与现有知识库（人工整理、
+ * 数据全部来自记忆 IPC：状态总览、最近日志、按会话过滤的搜索、此库手写条目增删。
+ * 这里是可搜索的会话事件日志（说过的话、做过的事），与现有知识库（人工整理、
  * 可挂载到会话的资料）是两套数据；本页只保留一个跳知识库的入口，
- * 不把知识库列表伪装成本页记忆。
+ * 不把知识库列表伪装成本页日志，也不把日志命中当成结论。
  *
  * 四态齐全：加载 / 读取错误（可重试）/ 未启用（未装配、初始化失败，或不在桌面运行时内）/ 已接入。
  * 错误原文上屏，不编数据；空结果明确提示没有找到。
@@ -75,11 +75,11 @@ function formatTime(sec: number): string {
 function kindLabel(kind: string): string {
   switch (kind) {
     case 'note':
-      return '笔记'
+      return '手写条目'
     case 'fact':
-      return '事实'
+      return '旧事实行'
     default:
-      return '消息'
+      return '日志'
   }
 }
 
@@ -211,8 +211,8 @@ export default function MemoryPage({
         <PageBody>
           <DisabledState
             icon="🧠"
-            title="记忆后端尚未接入"
-            description="这里沉淀跨会话的消息、事实与手写笔记，按 Agent 归属并支持全文检索；它们和人工整理的知识库资料分开管理。当前记忆库未装配或初始化失败，本页不展示任何记忆条目。"
+            title="会话日志尚未接入"
+            description="这里是可搜索的会话事件日志（说过的话、做过的事），可按会话过滤；与人工整理的知识库分开。当前日志库未装配或初始化失败，本页不展示任何日志条目。"
             note={status.error || '现有的人工资料请使用知识库（检查器 → 知识），二者不是同一套数据。'}
           >
             <button type="button" className="c-btn c-btn--secondary c-btn--sm" onClick={onOpenKnowledge}>
@@ -244,7 +244,7 @@ export default function MemoryPage({
       <PageBody>
         <div style={{ display: 'grid', gap: 'var(--space-3)' }}>
           {/* 状态总览 */}
-          <section style={PANEL_STYLE} aria-label="记忆状态">
+          <section style={PANEL_STYLE} aria-label="会话日志状态">
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, alignItems: 'center' }}>
               <span style={META_STYLE}>
                 事件 <strong>{status.events}</strong>
@@ -275,8 +275,8 @@ export default function MemoryPage({
           </section>
 
           {/* 搜索 */}
-          <section style={PANEL_STYLE} aria-label="记忆搜索" data-testid="memory-search">
-            <div style={SECTION_TITLE}>搜索记忆</div>
+          <section style={PANEL_STYLE} aria-label="会话日志搜索" data-testid="memory-search">
+            <div style={SECTION_TITLE}>搜索会话日志</div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
               <input
                 value={query}
@@ -284,13 +284,13 @@ export default function MemoryPage({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void runSearch()
                 }}
-                placeholder="搜索记忆内容（关键词）…"
+                placeholder="搜索日志内容（关键词）…"
                 style={{ ...FIELD_STYLE, flex: 1, minWidth: 160 }}
               />
               <div style={{ width: 160 }}>
                 <Select
                   value={agentFilter}
-                  placeholder="全部 Agent"
+                  placeholder="全部会话"
                   options={agents.map((a) => ({ value: a.id, label: a.name || a.id }))}
                   onChange={setAgentFilter}
                 />
@@ -313,12 +313,12 @@ export default function MemoryPage({
 
             <div data-testid="memory-results">
               {results === null ? (
-                <div style={META_STYLE}>输入关键词按 Agent 过滤，查跨会话沉淀的消息、事实与笔记；不是知识库资料。</div>
+                <div style={META_STYLE}>输入关键词，可选按会话过滤。本页可浏览全部会话的日志记录；命中是当时的记录，不是结论，也不是知识库。</div>
               ) : results.length === 0 ? (
                 <EmptyState
                   icon="🔍"
-                  title="没有找到相关记忆。"
-                  hint="换个关键词，或清空 Agent 过滤后再试；空结果不会编造内容。"
+                  title="没有找到相关日志。"
+                  hint="换个关键词，或清空会话过滤后再试；空结果不会编造内容。"
                 />
               ) : (
                 <ItemList items={results} />
@@ -327,10 +327,10 @@ export default function MemoryPage({
           </section>
 
           {/* 最近记忆 */}
-          <section style={PANEL_STYLE} aria-label="最近记忆" data-testid="memory-recent">
-            <div style={SECTION_TITLE}>最近记忆（{recent.length}）</div>
+          <section style={PANEL_STYLE} aria-label="最近日志" data-testid="memory-recent">
+            <div style={SECTION_TITLE}>最近日志（{recent.length}）</div>
             {recent.length === 0 ? (
-              <div style={META_STYLE}>还没有沉淀记忆。会话里的用户 / 助手文本会按 Agent 自动归档，工具流与空内容不入记忆。</div>
+              <div style={META_STYLE}>还没有会话日志。会话里的用户 / 助手文本会按会话自动记入，工具流与空内容不写入。</div>
             ) : (
               <ItemList items={recent} />
             )}
@@ -340,7 +340,7 @@ export default function MemoryPage({
           <section style={PANEL_STYLE} aria-label="记忆笔记" data-testid="memory-notes">
             <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
               <div style={SECTION_TITLE}>笔记（{notes.length}）</div>
-              <span style={META_STYLE}>手动写下的决策与备忘，可被记忆检索命中。</span>
+              <span style={META_STYLE}>此库里的手写条目，与知识库笔记分开；不会自动变成结论或挂到会话上。</span>
             </div>
 
             <div

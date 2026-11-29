@@ -1,7 +1,8 @@
 package main
 
-// 长期记忆：跨会话的事件流水、笔记与事实检索。与知识库（knowledge.jsonl）分开，
+// 会话事件日志：自动写入的对话流水，另有可选的笔记与事实表。与知识库（knowledge.jsonl）分开，
 // 存储是 internal/memory 的单文件 SQLite。memStore / memBridge 由 main 在启动时接线。
+// 模型侧 memory_search 默认只查当前会话的事件日志；本文件的 IPC 供记忆页浏览日志。
 
 import (
 	"context"
@@ -15,7 +16,7 @@ import (
 var memStore *memory.Store
 var memBridge *memory.Bridge
 
-// MemoryStatusView 是记忆库状态卡的数据视图。
+// MemoryStatusView 是会话日志库状态卡的数据视图。
 type MemoryStatusView struct {
 	Available   bool   `json:"available"`
 	Path        string `json:"path"`
@@ -27,7 +28,7 @@ type MemoryStatusView struct {
 	Error       string `json:"error,omitempty"`
 }
 
-// MemoryItemView 是合并检索后的单条记忆视图。
+// MemoryItemView 是合并检索后的单条日志视图。
 type MemoryItemView struct {
 	ID        int64  `json:"id"`
 	Kind      string `json:"kind"` // message | note | fact
@@ -71,7 +72,7 @@ func (s *API) MemoryStatus() MemoryStatusView {
 	return view
 }
 
-// MemorySearch 跨事件 / 笔记 / 事实检索记忆；agentID 非空时只过滤事件归属。
+// MemorySearch 供记忆页检索会话日志（事件，以及此库里已有的笔记/事实行）；agentID 非空时只过滤事件归属。空 query 返回最近记录，供页面浏览，不是模型工具的默认行为。
 func (s *API) MemorySearch(query, agentID string, limit int) ([]MemoryItemView, error) {
 	if memStore == nil {
 		return nil, fmt.Errorf("记忆库未启用")
@@ -87,7 +88,7 @@ func (s *API) MemorySearch(query, agentID string, limit int) ([]MemoryItemView, 
 	return out, nil
 }
 
-// MemoryRecent 返回最近的记忆，空查询走合并检索的最近记录。
+// MemoryRecent 返回最近的日志条目，供记忆页浏览。
 func (s *API) MemoryRecent(limit int) ([]MemoryItemView, error) {
 	if memStore == nil {
 		return []MemoryItemView{}, nil

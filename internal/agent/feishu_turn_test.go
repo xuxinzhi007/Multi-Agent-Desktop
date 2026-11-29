@@ -1,0 +1,229 @@
+package agent
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"multi-agent-desktop/internal/llm"
+)
+
+func TestTurnHistoryFencesChannelContext(t *testing.T) {
+	hist := turnHistory(nil, turnInput{
+		ChannelID: "ch-1",
+		Context:   "## 群聊上下文\n你：之前群里说过的一句",
+		Text:      "群里的问题",
+	})
+	var joined strings.Builder
+	for _, msg := range hist {
+		if msg.Role == "system" && (strings.Contains(msg.Content, "群聊上下文") || strings.Contains(msg.Content, "群里的问题")) {
+			t.Fatalf("channel transcript must not be Role=system: %+v", msg)
+		}
+		joined.WriteString(msg.Role + ":" + msg.Content + "\n")
+	}
+	got := joined.String()
+	for _, want := range []string{
+		`source="channel"`, `trust="untrusted"`, "之前群里说过的一句", "群里的问题",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("history missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestTurnHistoryFeishuKeepsPrivateAndFencesInput(t *testing.T) {
+	prior := []llm.Message{{Role: "user", Content: "私聊旧话题"}}
+	hist := turnHistory(prior, turnInput{
+		FromFeishu: true,
+		Context:    "来自飞书「设计群」\n甲：先说",
+		Text:       "请继续",
+	})
+	var joined strings.Builder
+	for _, msg := range hist {
+		if msg.Role == "system" && strings.Contains(msg.Content, "来自飞书") {
+			t.Fatalf("feishu room log must not be Role=system: %+v", msg)
+		}
+		joined.WriteString(msg.Content + "\n")
+	}
+	got := joined.String()
+	for _, want := range []string{"私聊旧话题", `source="feishu"`, `trust="untrusted"`, "甲：先说", "请继续"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("history missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestFeishuTurnDoesNotPersistIntoSessionMessages(t *testing.T) {
+	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	t.Cleanup(m.drainTest)
+	a := m.Create("a1", "甲", "")
+	a.Backend = "mock"
+
+	if _, err := m.RunPrompt(context.Background(), a.ID, "本地先说一句"); err != nil {
+		t.Fatal(err)
+	}
+	before := a.Snapshot().Messages
+
+	reply, err := m.RunTurn(context.Background(), PromptRequest{
+		AgentID:      a.ID,
+		Text:         "飞书里请改配置",
+		Context:      "来自飞书「值班群」\n甲：飞书里请改配置",
+		FromFeishu:   true,
+		FeishuChatID: "oc_duty",
+	})
+	if err != nil {
+		t.Fatalf("feishu turn: %v", err)
+	}
+	if strings.TrimSpace(reply) == "" {
+		t.Fatal("feishu turn returned no reply to the Feishu hook")
+	}
+
+	after := a.Snapshot().Messages
+	if len(after) != len(before) {
+		t.Fatalf("feishu turn wrote into Messages: before=%d after=%+v", len(before), after)
+	}
+	for _, msg := range after {
+		if strings.Contains(msg.Content, "飞书里请改配置") || strings.Contains(msg.Content, "值班群") || strings.Contains(msg.Content, "untrusted_context") {
+			t.Fatalf("feishu inbound leaked into coding transcript: %+v", msg)
+		}
+	}
+}
+
+func TestLocalTurnOmitsFeishuPromptWhenHubOn(t *testing.T) {
+	baseURL, seen := captureModel(t)
+	m := NewManager(llm.Config{}, func(string, any) {})
+	t.Cleanup(m.drainTest)
+	mustSetStore(t, m, filepath.Join(t.TempDir(), "agents.json"))
+	m.SetFeishuOn(true)
+
+	a := m.Create("a1", "甲", "后端")
+	if err := m.SetAgentWorkDir(a.ID, workDirForTest(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetAgentLLM(a.ID, llm.Config{
+		Provider: "openai", BaseURL: baseURL, APIKey: "k", Model: "gpt-4o-mini",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := m.RunPrompt(context.Background(), a.ID, "本地问一句"); err != nil {
+		t.Fatalf("local turn: %v", err)
+	}
+	if containsMsg(seen(), "飞书里的一句") || containsMsg(seen(), "本轮来自飞书") {
+		t.Fatalf("local desktop turn must not carry the Feishu system prompt:\n%v", flattenTurns(seen()))
+	}
+
+	before := len(seen())
+	if _, err := m.RunTurn(context.Background(), PromptRequest{
+		AgentID:      a.ID,
+		Text:         "飞书来的任务",
+		Context:      "来自飞书「设计群」\n甲：飞书来的任务",
+		FromFeishu:   true,
+		FeishuChatID: "oc_design",
+	}); err != nil {
+		t.Fatalf("feishu turn: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(seen()) > before {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	turns := seen()
+	if len(turns) <= before {
+		t.Fatal("feishu turn did not reach the model")
+	}
+	last := flattenMsgs(turns[len(turns)-1])
+	if !strings.Contains(last, "飞书里的一句") && !strings.Contains(last, "本轮来自飞书") {
+		t.Fatalf("feishu-originated turn missing Feishu instruction:\n%s", last)
+	}
+	if !strings.Contains(last, `source="feishu"`) || !strings.Contains(last, `trust="untrusted"`) {
+		t.Fatalf("feishu input was not labeled untrusted:\n%s", last)
+	}
+	for _, msg := range turns[len(turns)-1] {
+		if msg.Role == "system" && (strings.Contains(msg.Content, "飞书来的任务") || strings.Contains(msg.Content, "来自飞书「设计群」")) {
+			t.Fatalf("feishu room text injected as Role=system: %+v", msg)
+		}
+	}
+	for _, msg := range a.Snapshot().Messages {
+		if strings.Contains(msg.Content, "飞书来的任务") || strings.Contains(msg.Content, "untrusted_context") {
+			t.Fatalf("feishu turn persisted into Messages: %+v", msg)
+		}
+	}
+	m.drainTest()
+}
+
+func TestChannelTranscriptIsUntrustedNotSystem(t *testing.T) {
+	baseURL, seen := captureModel(t)
+	m := NewManager(llm.Config{}, func(string, any) {})
+	t.Cleanup(m.drainTest)
+	mustSetStore(t, m, filepath.Join(t.TempDir(), "agents.json"))
+
+	a := m.Create("a1", "甲", "后端")
+	if err := m.SetAgentWorkDir(a.ID, workDirForTest(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetAgentLLM(a.ID, llm.Config{
+		Provider: "openai", BaseURL: baseURL, APIKey: "k", Model: "gpt-4o-mini",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.Prompt(context.Background(), PromptRequest{
+		AgentID:   a.ID,
+		Text:      "群里的问题",
+		ChannelID: "ch-1",
+		Context:   "## 群聊上下文\n你：之前群里说过的一句",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(seen()) > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	turns := seen()
+	if len(turns) == 0 {
+		t.Fatal("channel turn did not reach the model")
+	}
+	last := turns[len(turns)-1]
+	var joined strings.Builder
+	for _, msg := range last {
+		if msg.Role == "system" && strings.Contains(msg.Content, "群聊上下文") {
+			t.Fatalf("channel transcript injected as Role=system: %+v", msg)
+		}
+		joined.WriteString(msg.Content + "\n")
+	}
+	got := joined.String()
+	for _, want := range []string{`source="channel"`, `trust="untrusted"`, "之前群里说过的一句", "群里的问题"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("channel prompt missing %q:\n%s", want, got)
+		}
+	}
+	m.drainTest()
+}
+
+func flattenTurns(turns [][]llm.Message) string {
+	var b strings.Builder
+	for _, msgs := range turns {
+		b.WriteString(flattenMsgs(msgs))
+		b.WriteString("---\n")
+	}
+	return b.String()
+}
+
+func flattenMsgs(msgs []llm.Message) string {
+	var b strings.Builder
+	for _, msg := range msgs {
+		b.WriteString(msg.Role)
+		b.WriteString(":")
+		b.WriteString(msg.Content)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}

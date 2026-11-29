@@ -1,7 +1,7 @@
 # 设计文档：multi-agent-desktop
 
 > 版本：0.5.0
-> 最后更新：2026-11-25
+> 最后更新：2026-11-29
 
 这一份写的是**代码里已经落地的行为**。`docs/reviews/` 里的评审和方案是历史提案，不代表现在能用。
 
@@ -13,11 +13,11 @@
 N 个 AI agent 并行工作，各自独立会话。用户可以看舰队和对话、中途插话、停止、改这个会话的模型和工作目录。
 
 **当前形态**：多 agent 会话 + 进程内工具循环（读写文件、shell、内置浏览器、会话之间派活）
-+ 三档权限模式与写操作审批（应用内卡片 **和飞书卡片**）+ 命令审计
++ 五档权限模式与写操作审批（应用内卡片 **和飞书卡片**）+ 命令审计
 + 多根工作区（主目录 + 附加目录）+ git worktree 隔离
 + 频道（共享 transcript + 投递记录）+ 知识库 + 技能 + 飞书多机器人 + Supervisor 自动拆任务。
 
-**还没做**：检查器里的改动/任务数据、shell 流式输出和手动命令的超时、API Key 进钥匙串、历史改 SQLite、agent id 改 ULID、打包签名。
+**还没做**：API Key 进钥匙串、agent id 改 ULID、打包签名。检查器没有单独的「任务」页（计划任务在计划页，不另建任务模型）。
 
 **待决策（不是已落地）**：产品定位是否收窄为「飞书里的值班排障 copilot」。
 依据见 `docs/reviews/research-product-value-and-maturity.md`——抓取的 14 个同赛道竞品无一支持飞书，
@@ -195,7 +195,7 @@ Go Event → useBackend reducer → React state → 组件渲染
          用户操作 → send() → Go 方法
 ```
 
-非当前会话在 React state 里只留 id、名字、状态、最后一句。点进某个会话，再向 Go 要最近一页（默认 40 条，上限 80）。`agents.json` 仍是完整记录。每个 delta 不写盘；检查点在 loop 里，跟发起模型请求的节奏走，不按 token 落盘。
+非当前会话在 React state 里只留 id、名字、状态、最后一句。点进某个会话，再向 Go 要最近一页（默认 40 条，上限 80）。完整记录在 `sessions.db`（由旧的 `agents.json` 迁入）。每个 delta 不写盘；检查点在 loop 里，跟发起模型请求的节奏走，不按 token 落盘。
 
 ### 4.2 事件命名
 
@@ -215,7 +215,7 @@ Go Event → useBackend reducer → React state → 组件渲染
 | `tool.approval.done` | Go → 前端 **和飞书** | 这张卡已有结果，收起按钮 |
 | `agent.config` | Go → 前端 | 会话级模型或目录变更，带完整 `AgentView` |
 | `tool.start` | Go → 主窗口 | 旧的工具开始事件 |
-| `shell.start` / `shell.result` | Go → 主窗口 | 手动执行的命令，整段结果 |
+| `shell.start` / `shell.output` / `shell.result` | Go → 主窗口 | 手动执行的命令：开始、增量输出、最终结果（含超时 / 取消） |
 | `llm.config` / `workdir` | Go → 前端 | 全局配置 |
 | `channel.created` / `channel.deleted` / `channel.message` | Go → 前端 | 频道 |
 | `knowledge.changed` / `knowledge.deleted` | Go → 前端 | 笔记 |
@@ -241,7 +241,7 @@ running / queued --BlockAgent--> blocked
 一轮正常结束调用 `setIdleOrQueued`：队列空则 `idle`，还有消息则 `queued`。`done` 留在类型里，当前收尾路径不把它当成停留状态。
 
 **用户操作**：
-- **发送**：空闲则马上跑；正在跑时，本会话的新消息在下一步模型调用前插进当前轮（`foldIntoTurn`）。频道消息留到这轮结束再入队
+- **发送**：空闲则马上跑；正在跑时，本会话的新消息立刻接住——停下、接管或旁边先答一句，不必等当前工具循环吞掉这行。频道消息留到这轮结束再入队
 - **停止**：取消当前执行，并清空还没跑的队列。飞书侧若这条会话正在答，一并停掉
 - 界面把排队中的句子标出来。没有「跳过当前、执行下一条」，也没有把排队项提前或删掉的操作
 
@@ -252,11 +252,11 @@ running / queued --BlockAgent--> blocked
 | 工具 | 作用 |
 |---|---|
 | `read_file` / `write_file` / `edit_file` | 只碰主目录 + 附加目录里面的文件（见 5.5b） |
-| `bash` | 不读登录脚本。默认 60 秒，超时杀进程组，输出有上限，整段返回 |
+| `bash` | 不读登录脚本。跑着时流式推送 stdout/stderr。默认 120 秒（`config.json` 的 `commandTimeoutMs` 或 `MAD_COMMAND_TIMEOUT_MS` 可改），单次可用 `timeout_ms` 覆盖；超时杀进程组并返回已有输出。输出有上限 |
 | `web` | 操作内置浏览器。先看控件，再用编号或页面上的文字。`steps` 最多 12 步，中间步骤不把页面交回 |
 | `list_agents` / `ask_agent` / `create_agent` / `delete_agent` | 看会话、等对方答完、建子会话、删自己或自己建的子会话 |
 | `delegate` | 把当前任务切成 1-3 块并行做，各建子会话在独立工作树里，汇总回父会话 |
-| `list_notes` / `save_note` | 读知识库、写一条并挂到当前会话 |
+| `list_notes` / `save_note` | 默认读本会话已挂笔记；`save_note` 写入知识库但不会自动挂上或发布 |
 | `read_skill` / `save_skill` | 取技能全文、把走通的流程沉淀成技能（见 5.9c） |
 | `set_profile` | 改自己的名字、简介或工作目录 |
 
@@ -279,7 +279,7 @@ running / queued --BlockAgent--> blocked
 
 **系统提示缓存边界**：系统提示在装配时拆成两段——静态段（身份、行为规则、工具使用规则、边界防御声明）与动态段（工作区根、渠道提示、技能清单/学习摘要/领域板/知识命中等会话级注入块）。静态段拼在最前、动态段固定尾部，两段在构造时冻结，循环每轮原样重申；静态段在同一运行内逐字节不变，为 OpenAI 兼容 / DeepSeek 等服务端自动前缀缓存提供稳定前缀。当前所有 provider 都走 OpenAI 兼容网关，请求体**未打** Anthropic `cache_control` 标记；待接 Anthropic 原生客户端后，在静态段末尾补 `cache_control`（OpenAI 兼容形状不挂）。
 
-写操作在 `Registry.Invoke` 里分两步：先调工具的 `Preview`（标题、命令、diff），策略拦截的直接以 `denied` 结束；再由审批中心挂起，等卡片决定。**权限模式先于逐次审批**（见 5.9b）。允许一次只放行这一次，本会话允许按「会话 + 工具」记忆，删会话即失效。等待上限 5 分钟，ctx 取消（按停止）也会收起卡片。
+写操作在 `Registry.Invoke` 里分两步：先调工具的 `Preview`（标题、命令、diff），策略拦截的直接以 `denied` 结束；再由审批中心挂起，等卡片决定。**权限模式先于逐次审批**（见 5.9b）。卡片会标明申请方（含子系统会话及其根会话）以及为什么现在要问。允许一次只放行这一次；本会话允许按「会话 + 工具 + 工作区根（bash 再加命令族签名）」记忆，删会话即失效，桌面、终端、飞书勾选都会落盘；本项目总是允许写入 `<数据目录>/project-allow.json`，按工作区根隔离。等待上限 30 分钟，ctx 取消（按停止）也会收起卡片，超时或取消一律按拒绝，不会自动放行。
 
 卡片同时出现在应用内和飞书那条对话里，任一侧决定后另一侧收起。
 
@@ -357,7 +357,7 @@ Supervisor（`backend=supervisor`）：侧栏「自动拆任务」填一句目�
 前端 `DeliveryRow` 直接显示「谁收到了、谁没收到、为什么」。
 早期版本把失败拼成字符串抛出、前端 `.catch` 吞掉，用户看到「发出去了」其实没人收到——那条已修。
 
-领域结论（知识蒸馏命中某一块专业）会发到同名频道，下一轮的系统提示里带上别人在这块记下的几条。
+领域频道仍可作为聊天表面，但不再把「其他人记下的结论」悄悄塞进下一轮系统提示。
 
 飞书房间不是这里的频道。见 5.7。
 
@@ -400,7 +400,9 @@ Claude Code 的 `--add-dir` / `permissions.additionalDirectories` 一手证据�
 
 - 启用的机器人必须有 App ID、App Secret 和一个本机会话，否则状态是 error
 - 群可以 `MentionOnly`：只有被 @ 或被回复才回答。私聊照常接
-- 文本、富文本、图片、合并转发会进会话。其它类型回一句「目前只接收文本、富文本和图片」
+- 文本、富文本、图片、合并转发记进 `feishu-rooms.json` 的房间记录，由飞书房间视图展示。其它类型回一句「目前只接收文本、富文本和图片」
+- 飞书进线不会写入所绑定编程会话的 `Messages`。这一轮跑编程循环时，当前这句话和需要的房间上文只作为带 `trust="untrusted"` 的本轮输入；已经混进旧会话记录里的飞书台词保持原样，不做迁移或清理
+- 系统提示里「飞书里的一句是一件任务……」只出现在飞书进线的那一轮，本地桌面或 CLI 回合不会看到这条
 - 同一条 `message_id` 重推会被丢掉
 - 权限检查对照六项，分必需和可选，见下表。设置页「检查权限」逐项列出：缺哪些、scope 名、缺了会出现什么现象，另有「已有 N 项」和「租户已授予的 N 个 scope」可以展开看。只有缺必需项时才弹开通页
 
@@ -476,35 +478,50 @@ Claude Code 的 `--add-dir` / `permissions.additionalDirectories` 一手证据�
 
 ### 5.9b 权限模式与飞书审批卡（已落地）
 
-`internal/approval` 给每个会话一个权限模式，输入栏底栏的 `PermissionPicker` 切换：
+`internal/approval` 给每个会话一个权限模式。桌面输入栏的 `PermissionPicker` 与 CLI 的 `/mode`、Shift+Tab 使用同一循环：`ask` → `auto` → `full` → `readonly` → `plan`。
 
 | 模式 | 语义 |
 |---|---|
-| `ask` | 每次写操作都问（默认） |
-| `auto` | 工作目录内的写与命令直接执行，不再逐次问 |
+| `ask` | 每次写操作都问 |
+| `auto` | 默认档：工作区内的文件编辑自动放行；bash 与其它写操作仍走审批 |
+| `full` | 全部放开：写文件和命令都不再询问（危险，用完请切回）。不是 auto |
 | `readonly` | 只读，写操作**直接拒绝**，不挂卡也不等人 |
+| `plan` | 只阅读并给出计划；写文件和会改环境的命令直接拒绝，只读命令可放行 |
 
-**刻意不做「完整权限」**：工作目录是工具层的硬边界（文件工具不出目录、bash 的 cwd 就是它），
-审批模式不该能把这条边界放开。无论哪一档，`shellguard` 对危险命令的拦截都照旧生效。
-不认识的模式一律回落 `ask`；模式是运行期状态，重启回到最保守的一档。
+工作目录仍是工具层的硬边界（文件工具不出目录、bash 的 cwd 就是它），审批模式不能把这条边界放开。
+无论哪一档，`shellguard` 对危险命令的拦截都照旧生效。不认识的模式一律回落 `auto`；模式会随会话落盘，重启后保持上次的档位。
 
-切模式时**还挂着的卡立刻有结果**（auto 放行 / readonly 拒绝），不让它们继续等到超时。
+切模式时**还挂着的卡立刻有结果**（auto 放行工作区内文件编辑、full 放行还在等的卡、readonly / plan 拒绝），不让它们继续等到超时。
+
+桌面审批卡与 CLI 按键卡是同一条队列：拒绝 / 允许一次 / 本会话允许；有工作区根时还可以选「本项目总是允许」。CLI 在切换会话或启动时会把还挂着的卡重新铺出来，不会因为离开那一屏就丢。决定结果会写进终端记录，桌面用一条提示说明已允许或已拒绝；另一侧（含飞书）收到 `tool.approval.done` 后收起按钮。
 
 审批卡同时发到飞书：`Service.Ask` 把卡片发在正在回答的那条对话里，三个按钮
 「拒绝 / 允许一次 / 本会话允许」，点完 `Hooks.Decide` 送回 `approval.Center`，卡片就地改写成结果。
 桌面先处理过时 `Hub.CloseAsk` 收掉飞书上还挂着的按钮。
-**没有这条链路时，用户在飞书里提问、审批卡弹在应用内，5 分钟后自动拒**——这是最难受的失败方式。
+**没有这条链路时，用户在飞书里提问、审批卡弹在应用内，30 分钟后自动拒**——这是最难受的失败方式。
 
 飞书侧同时支持 `/help`、`/stop`、`/status`、`/use 名字` 四条指令。
 
 ### 5.9c 技能（已落地）
 
-`internal/skill` 存「怎么做某类事」的步骤，文件在 `<dataDir>/skills/*.md`，带 frontmatter（name / description）。
+`internal/skill` 存「怎么做某类事」的步骤。默认来源只有工作区
+（`.mad/skills`、`.cursor/skills`、`.claude/skills`、`.agents/skills`）
+和本应用目录（`<dataDir>/skills/*.md`、`~/.multi-agent-desktop/skills`），带 frontmatter（name / description）。
+其他工具的全局目录（`~/.cursor/skills`、`~/.claude/skills`、`~/.agents/skills`）默认不扫描；
+要纳入时在配置里打开 `importExternalSkills`，或设置 `MAD_ENABLE_EXTERNAL_SKILLS=1`（`MAD_DISABLE_EXTERNAL_SKILLS=1` 强制关闭）。
+
+MCP 默认只读工作区 `.mcp.json`（及工作区 `.cursor/mcp.json`）和本应用配置
+（设置里的 server 列表、`~/.multi-agent-desktop/mcp.json`、`~/.multi-agent-desktop/bin/*-mcp`）。
+`~/.cursor/mcp.json`、`~/.claude.json`、`~/bin/*-mcp` 需打开 `importExternalMCP` 或设置 `MAD_ENABLE_EXTERNAL_MCP=1` 才会导入；
+`MAD_DISABLE_EXTERNAL_MCP=1` 仍可强制关闭。
 
 和知识库分工：**note 存这个项目的事实与结论，skill 存跨项目复用的步骤**。
 
-加载按需：系统提示只放名字和一句话描述（`skill.Catalog`，最多 20 条），
+加载按需：系统提示只放名字和一句话描述（`skill.Catalog`，最多 40 条），
 模型判断用得上时用 `read_skill` 取全文。把所有正文塞进每一轮上下文既烧预算又稀释注意力。
+`/skills` 与桌面能力页会标明每条技能来自工作区、本应用还是已选入的外部目录；
+`/skills <名>` 查看正文，`/<名>` 激活并把说明展示给用户（长文可先看前几行再展开）。
+`/context` 按实际注入的技能清单和 MCP 工具表计 token，并列出本轮出现在提示里的技能名。
 
 - `read_skill(name)`：取全文，名字或 id 都能找
 - `save_skill(name, description, body)`：走审批，让会话把走通的流程沉淀下来
@@ -516,11 +533,11 @@ Claude Code 的 `--add-dir` / `permissions.additionalDirectories` 一手证据�
 
 `internal/knowledge` 用 `<dataDir>/knowledge.jsonl`（追加写，删除时整体重写）。
 
-- 创建会话时**不**注入笔记。首条 system 只说明自己在这个应用里工作
-- 挂到会话上的 id 存在 `Agent.Knowledge`。loop 开始时 `View` 按这些 id 拼进系统提示，预算大约 1600 字
-- 界面按引用人数排序，能挂、能摘
-- `save_note` 和一轮结束后的蒸馏都会写笔记。蒸馏只在模型判断值得长期记住时落盘
-- 最近几轮明显集中在前端 / 后端 / 审查 / 测试时，简介会收成这块。名字里还写着另一块时会改名，并在对话里告诉用户
+- 创建会话时**不**把 leftover 系统提示或全局笔记写入历史。每轮系统提示由 loop 现拼
+- 挂到会话上的 id 存在 `Agent.Knowledge`。loop 开始时 `View` **只**按这些 id 列出目录，不会在挂上一条之后带出全库
+- 界面按引用人数排序，能挂、能摘。检查器会单独列出本轮实际注入的标题
+- `save_note` 仍可显式写入笔记，但不会自动挂上，也不会发布到领域频道。一轮结束后不再自动蒸馏
+- 人设只能由用户或明确的 `set_profile` / 界面修改，不会根据最近几句话自动改名字或职责
 
 ### 5.11 模型与诊断（已落地）
 
@@ -560,7 +577,7 @@ Claude Code 的 `--add-dir` / `permissions.additionalDirectories` 一手证据�
 - 不在底部：保持当前位置，不强制跳转
 - 用户回到底部：恢复自动跟随
 
-主窗口用 `agent.delta` 做流式。
+主窗口用 `agent.delta` 做流式。模型调用的 `bash` 在跑着时通过 `agent.tool`（phase=`output`）增量推送 stdout/stderr；界面上手动执行的命令走 `shell.output`。CLI 工具行和桌面思考链 / 命令卡片都会显示已经打出来的输出，而不是等命令结束再给一整段。
 
 ### 6.2 连续对话
 
@@ -580,7 +597,7 @@ Claude Code 的 `--add-dir` / `permissions.additionalDirectories` 一手证据�
 
 正常结束回到灰色空闲，不留一颗绿色的「完成」点。
 
-**检查器**：工具、知识、**能力**三个页。工具行来自 `agent.tool`。没有改动页，也没有任务页。
+**检查器**：工具、**改动**、知识、**能力**四个页。工具行来自 `agent.tool`。改动页来自 `API.SessionChanges`，与 CLI `/diff` 共用 `SessionWorkspaceChanges`：列出这个会话工作目录相对 HEAD 的未提交改动（可展开统一 diff）；不是 git 仓库时回退到本会话文件工具检查点。没有改动就如实说明。隔离工作树只看自己的检出。没有单独的任务页。
 能力页列出这个会话此刻的工具与技能，**不可用的直接写明原因**（没文件夹 / 没模型 / 浏览器没开），
 数据来自 `API.AgentCapabilities`，不是前端硬编码清单。
 
@@ -610,32 +627,34 @@ Claude Code 的 `--add-dir` / `permissions.additionalDirectories` 一手证据�
 | agent 可以互相派活 | ✅ 已落地 | `Route`、`ask_agent`、`create_agent`、`delegate`；批量拆任务走 Supervisor |
 | 子会话名额 | ✅ 已修 | `maxChildAgents = 6` **只算模型自建的**；用户自建不占名额也不设上限。旧的总数上限 8 会让派活永久失败 |
 | 空闲子会话复用 | ✅ 已落地 | 名额满且有空闲子会话时改名复用，都在忙才拒绝 |
-| 会话持久化 | ✅ 已落地 | `agents.json`。不是 SQLite |
+| 会话持久化 | ✅ 已落地 | `sessions.db`（SQLite，WAL，按会话行事务）。与会话日志库 `memory.db` 分开。旧 `agents.json` 首次启动时迁入并改名为 `agents.json.bak` |
+| 会话日志 | ✅ 已落地 | `memory.db` 自动记录说过的话、做过的事。`memory_search` 默认只查当前会话，显式 `all` / `agentId` 才查更广。不自动注入提示，不是长期记忆或结论库 |
 | 群聊 | ✅ 已落地 | `discuss` / `direct` / `roundrobin`；共享 transcript + 每人一条投递记录 |
 | 会话级模型与目录 | ✅ 已落地 | 输入栏选择，凭据在设置里 |
 | **多根工作区** | ✅ 已落地 | 主目录 + 附加目录；文件工具可读写全部根，bash 的 cwd 仍是主目录。见 5.5b |
-| 知识库 | ✅ 已落地 | 挂上的笔记下一轮注入。创建时不塞全局 top-8 |
+| 知识库 | ✅ 已落地 | 只注入本会话已挂上的笔记。不再自动蒸馏、自动挂上或把领域结论塞进提示 |
 | **技能** | ✅ 已落地 | `<dataDir>/skills/*.md`；清单进提示、正文按需 `read_skill`。见 5.9c |
-| 读写代码与 shell | ✅ 已落地 | 边界内。bash 有 60 秒上限，不流式 |
+| 读写代码与 shell | ✅ 已落地 | 边界内。bash 和手动命令流式输出，默认 120 秒超时 |
 | 内置浏览器 | ✅ 已落地 | `web` 工具 + 单独窗口 + 刷新菜单。**引擎是 WebKit，不是 Chrome** |
 | 飞书多机器人 | ✅ 已落地 | 长连接、双身份、权限自检、助手认领、房间只读 |
 | **飞书审批卡** | ✅ 已落地 | 卡片发在对话里，拒绝/允许一次/本会话允许；任一侧决定后另一侧收起。见 5.9b |
-| **权限模式** | ✅ 已落地 | `ask` / `auto` / `readonly` 三档，输入栏切换。**刻意不做「完整权限」**：工作目录是工具层硬边界 |
+| **权限模式** | ✅ 已落地 | `ask` / `auto` / `full` / `readonly` / `plan` 五档，桌面输入栏与 CLI Shift+Tab 同一循环。`full` 会放开审批（危险），工作目录仍是工具层硬边界；危险命令始终拦截 |
 | 学习摘要 | ✅ 已落地 | 子会话或本会话自己写，不挡当前回复。飞书协助与学习助手自身不再建学习子会话 |
 | 父子会话 | ✅ 已落地 | `ParentID`，侧栏嵌套；深度上限 2 |
 | Qoder、StaleBuild、模型选择 | ✅ 已落地 | 见 5.11 |
-| 工具审批 | ✅ 已落地 | 写前快照 + 结构化 diff；允许一次 / 本会话允许；5 分钟超时，停止即取消 |
+| 工具审批 | ✅ 已落地 | 写前快照 + 结构化 diff；标明申请方与原因；允许一次 / 本会话允许 / 本项目总是允许；30 分钟超时，停止即取消 |
 | 命令审计 | ✅ 已落地 | `<dataDir>/audit.jsonl`；危险命令前置拦截，不受权限模式影响 |
-| git worktree | ✅ 已落地 | 会话级开关；`.mad-worktrees/<仓库>/`，分支 `mad/<slug>`。**解绑与物理删除分离**：删不掉也能关掉 |
+| git worktree | ✅ 已落地 | 会话级开关；默认不自动隔离。`.mad-worktrees/<仓库>/`，分支 `mad/<slug>`。显式隔离后可合回（ff 优先，冲突 abort）或丢弃（删除目录和 mad/ 分支）。**解绑与物理删除分离**：仅解绑删不掉也能关掉，但会留下分支 |
 | Supervisor 自动拆任务 | ✅ 已落地 | `backend=supervisor`；单次最多 3 个子任务、20 分钟总时限、子会话默认各建 worktree |
 | 失败可解释 | 🟡 一半 | 终止理由带真实错误、参数错误单独计数；`tools/runs.py` 可自查。**还没做进界面** |
 | 视觉与可读性 | 🟡 持续 | 字号刻度、失效 token、氛围层、阅读宽度已修；16 张界面截图巡检见 `e2e/visual-audit.spec.ts` |
-| 检查器的改动 / 任务 | ❌ 未做 | 页已经拿掉，没有结构化数据 |
+| 检查器的改动 | ✅ 已落地 | `API.SessionChanges` + CLI `/diff` 共用会话工作区快照；可打开真实 diff；空态如实说明 |
+| 检查器的任务 | ❌ 不做 | 不另开任务页或任务模型；计划任务在计划页 |
 | composer 未抽成模块 | ❌ 未做 | 单聊/群聊各一个输入框，切换丢草稿。见 `docs/reviews/review-recheck-2026-11-25.md` #5 |
 | channel / agent 落盘重复 | ❌ 未做 | `goSave` / 原子写各一份。**纯结构收益，等真实需求压出来再抽**，不凭空做泛型 |
-| shell 流式输出；手动命令的超时 | ❌ 未做 | 手动执行只在取消时杀进程组 |
-| API Key / 飞书 Secret 明文 | 🔴 未做 | `config.json` 权限 600；会话 Key 在 `agents.json`。**交付给别人前必须解决** |
-| 历史改 SQLite | ❌ 未做 | 仍是整份 JSON |
+| shell 流式输出；命令超时 | ✅ 已落地 | bash 与手动执行都流式推送；默认 120 秒，到点杀进程组并返回已有输出。取消与超时分开标注 |
+| API Key / 飞书 Secret 明文 | 🔴 未做 | `config.json` 权限 600；会话 Key 在 `sessions.db` 的会话载荷里。**交付给别人前必须解决** |
+| 历史改 SQLite | ✅ 已落地 | `sessions.db`；迁移失败则仍读 `agents.json`，成功后不再双写 |
 | agent id 改 ULID | ❌ 未做 | `agent-<时间戳>` |
 | 打包签名 / 分发 | 🔴 未做 | Gatekeeper / SmartScreen 会拦。开发版 ad-hoc 签名导致钥匙串反复弹窗，`tools/dev-sign.sh` 可建固定身份 |
 
@@ -657,9 +676,10 @@ Claude Code 的 `--add-dir` / `permissions.additionalDirectories` 一手证据�
    写工具带 `ifVersion`，或"读过且版本已变"即 `STALE_WRITE`，零写入（patch 整批原子）。
 2. **冲突提前可见**：写操作通过审批、落盘前发 `agent.file.intent`，桌面顶部条与 SSE 客户端都能看见
    "谁在改哪个文件"。
-3. **默认隔离 + 可合回**：`config.worktree.mode`（`children` 默认 / `all` / `off`）；子会话自动落在
-   `.mad-worktrees/<repo>/<slug>`、分支 `mad/<slug>`；`worktree_merge` 先试 ff，冲突 `merge --abort`
-   干净退回，双端不干净就拒绝。
+3. **默认同检 + 显式隔离可合回**：`config.worktree.mode`（`children` 默认，不自动隔离 / `all` / `off`）。
+   只有显式隔离（`delegate isolated`、Supervisor、`EnableWorktree`、mode=all）才落到
+   `.mad-worktrees/<repo>/<slug>`、分支 `mad/<slug>`。合回先试 ff，冲突 `merge --abort`
+   干净退回，双端不干净就拒绝；成功或丢弃后删除工作树和 `mad/` 分支，避免留下残骸。
 
 **不做什么**：不做三方合并、不做跨机器锁、不做 CRDT。冲突的语义只有写的人知道，工具只负责把冲突
 变成一次明确的失败。

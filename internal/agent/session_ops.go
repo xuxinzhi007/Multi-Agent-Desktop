@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/skill"
 )
 
 type ContextStats struct {
@@ -28,6 +29,12 @@ type ContextStats struct {
 	Compacted int
 	// SentMessages 是这一轮真正会带给模型的历史消息条数。
 	SentMessages int
+	// InjectedNotes 是这一轮系统提示里实际注入的已挂笔记标题。
+	InjectedNotes []string
+	// InjectedNoteCount 与 InjectedNotes 条数相同，便于展示。
+	InjectedNoteCount int
+	// InjectedSkills 是这一轮系统提示技能清单里实际列出的技能名（最多与 Catalog 上限相同）。
+	InjectedSkills []string
 }
 
 // LoadWorkspaceGuide 按主流约定查找工作区根目录下的项目规范文档（AGENTS.md / CLAUDE.md / .cursorrules），
@@ -75,14 +82,24 @@ func (m *Manager) EstimateContextUsage(agentID, workDir string) ContextStats {
 	limit := llm.ContextLimit(cfg)
 	guideFile, guideBody := LoadWorkspaceGuide(workDir)
 	skills := m.ListSkillsFor(workDir)
-	stats := ContextStats{WindowLimitTok: limit, GuideFile: guideFile, SkillCount: len(skills)}
+	catalog := skill.Catalog(skills, 40)
+	injectedSkills := make([]string, 0, min(len(skills), 40))
+	for i, sk := range skills {
+		if i >= 40 {
+			break
+		}
+		injectedSkills = append(injectedSkills, sk.Name)
+	}
+	stats := ContextStats{WindowLimitTok: limit, GuideFile: guideFile, SkillCount: len(skills), InjectedSkills: injectedSkills}
 
 	var msgs []llm.Message
 	summary, covered, role := "", 0, ""
+	var knowledgeIDs []string
 	if a, ok := m.Get(agentID); ok {
 		a.mu.Lock()
 		msgs = append([]llm.Message(nil), a.Messages...)
 		summary, covered, role = a.CtxSummary, a.CtxCovered, a.Role
+		knowledgeIDs = append([]string(nil), a.Knowledge...)
 		a.mu.Unlock()
 	}
 	stats.Messages = len(msgs)
@@ -97,10 +114,16 @@ func (m *Manager) EstimateContextUsage(agentID, workDir string) ContextStats {
 	} else {
 		total = 2600 // 系统静态提示词 + 内置工具 Schema 基准开销
 		total += llm.EstTokens(guideBody)
-		total += len(skills) * 28
+		if catalog != "" {
+			total += llm.EstTokens(catalog)
+		}
 		if mcps := m.MCP(); mcps != nil {
 			stats.MCPToolCount = mcps.Tools()
-			total += stats.MCPToolCount * 95
+			if n := mcps.SchemaTokens(llm.EstTokens); n > 0 {
+				total += n
+			} else {
+				total += stats.MCPToolCount * 95
+			}
 		}
 		m.mu.RLock()
 		plugFn := m.pluginTools
@@ -114,6 +137,14 @@ func (m *Manager) EstimateContextUsage(agentID, workDir string) ContextStats {
 		}
 		total += llm.EstMessages(live)
 		stats.SentMessages = len(live)
+		if m.knowledge != nil && len(knowledgeIDs) > 0 {
+			block, ids := m.knowledge.View(agentID, role, knowledgeIDs, "", 1600)
+			if block != "" {
+				total += llm.EstTokens(block)
+			}
+			stats.InjectedNotes = injectedNoteTitles(m, ids)
+			stats.InjectedNoteCount = len(stats.InjectedNotes)
+		}
 	}
 	stats.EstimatedTok = total
 	stats.Percent = (total * 100) / max(1, limit)
@@ -121,6 +152,35 @@ func (m *Manager) EstimateContextUsage(agentID, workDir string) ContextStats {
 		stats.Percent = 100
 	}
 	return stats
+}
+
+func injectedNoteTitles(m *Manager, ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	titles := make([]string, 0, len(ids))
+	index := map[string]string{}
+	if kb := m.NoteBook(); kb != nil {
+		for _, n := range kb.ListNotes() {
+			id, _ := n["id"].(string)
+			if id == "" {
+				continue
+			}
+			title, _ := n["title"].(string)
+			if title == "" {
+				title = id
+			}
+			index[id] = title
+		}
+	}
+	for _, id := range ids {
+		if title := index[id]; title != "" {
+			titles = append(titles, title)
+		} else {
+			titles = append(titles, id)
+		}
+	}
+	return titles
 }
 
 // CompactResult 是一次手动压缩的结果。

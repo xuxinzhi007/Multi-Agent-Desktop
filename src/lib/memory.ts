@@ -8,20 +8,20 @@ import {
 } from '../mygo'
 
 /**
- * 记忆 IPC 薄适配层（M1 / internal/memory）。
+ * 会话日志 IPC 薄适配层（internal/memory）。
  *
  * 契约（api_memory.go / 生成物 src/mygo.ts）：
  * - `API.MemoryStatus` → 总览视图（available / path / 计数 / 大小 / 最近写入 / error）
- * - `API.MemorySearch(query, agentId, limit)` → 命中的事件 / 笔记 / 事实
- * - `API.MemoryRecent(limit)` → 最近写入的记忆
- * - `API.MemoryNotes(limit)` → 手写笔记列表
+ * - `API.MemorySearch(query, agentId, limit)` → 日志命中（事件，以及此库里已有的笔记/事实行）
+ * - `API.MemoryRecent(limit)` → 最近写入的日志
+ * - `API.MemoryNotes(limit)` → 此库手写条目列表
  * - `API.MemoryUpsertNote(title, body, tags)` → 笔记 id
  * - `API.MemoryDeleteNote(id)` → 删除，不存在返回可读错误
  *
  * 视图类型直接复用生成物；运行时若旧二进制还没挂上 typed 方法，回退到按
  * Go 方法名裸 `call` 路由。`src/mygo.ts` 是生成物，本文件不手改它。
  *
- * 注意：记忆（跨会话自动沉淀 + 手写笔记）与知识库（人工整理、挂载到会话的资料）
+ * 注意：会话日志（自动记下的对话事件 + 此库手写条目）与知识库（人工整理、挂载到会话的资料）
  * 是两套数据，本层不读写知识库 note.* 接口。
  */
 
@@ -120,7 +120,7 @@ async function notesCall(limit: number): Promise<MemoryNoteView[]> {
   return (Array.isArray(raw) ? raw : []).map(normalizeNote)
 }
 
-/** 搜索记忆；空 query 由后端回落最近事件。错误原文透传给界面。 */
+/** 搜索会话日志；空 query 由后端回落最近事件，供本页浏览。错误原文透传给界面。 */
 export async function searchMemory(
   query: string,
   agentId: string,
@@ -177,7 +177,7 @@ const INITIAL: MemoryStatusState = {
 }
 
 /**
- * 拉取记忆总览：挂载时拉一次，之后按间隔刷新；页面卸载即停。
+ * 拉取会话日志总览：挂载时拉一次，之后按间隔刷新；页面卸载即停。
  * 明细（最近 / 笔记）由页面在 available 后单独拉取。
  */
 export function useMemoryStatus(pollMs = 5000): MemoryStatusState & { refresh: () => Promise<void> } {

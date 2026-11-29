@@ -14,20 +14,10 @@ type chatter interface {
 	Turn(ctx context.Context, msgs []llm.Message, tools []tool.Spec) (llm.Turn, error)
 }
 
-// distillKnowledge 在一轮做完后看这段结论要不要写进知识库。
-// 判断失败或模型说不用记，就什么都不写。不把这一步的失败算进本轮结果。
+// distillKnowledge 曾经在一轮结束后后台写 Source=auto 的笔记并自动挂上、发布。
+// 那会把不可信的自动结论塞进下一轮，已停用。保留函数是避免旧调用点悄悄复活。
 func distillKnowledge(m *Manager, agentID string, cfg llm.Config, messages []llm.Message, answer string) {
-	kb := m.NoteBook()
-	if kb == nil {
-		return
-	}
-	cfg.Thinking = "off"
-	title, body, tags, saved := distillKnowledgeWith(kb, m.Emit, llm.NewChatModel(cfg), messages, answer, func(id string) {
-		_ = m.AttachNote(agentID, id)
-	})
-	if saved {
-		publishFinding(m, agentID, title, body, tags)
-	}
+	return
 }
 
 func distillKnowledgeWith(kb NoteBook, emit func(string, any), model chatter, messages []llm.Message, answer string, pin func(id string)) (title, body string, tags []string, savedNote bool) {

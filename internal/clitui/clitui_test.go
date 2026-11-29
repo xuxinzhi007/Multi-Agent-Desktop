@@ -350,3 +350,46 @@ func TestEditorInsertTextAndAtomicImageTagBackspace(t *testing.T) {
 		t.Fatalf("中间位置一次 Backspace 应整块删除 [Image #12] ，got %q", ed.Value())
 	}
 }
+
+func TestApprovalBarShowsWhyAndRequester(t *testing.T) {
+	th := DefaultTheme()
+	ab := NewApprovalBar(80, th).Enqueue(ApprovalReq{
+		ID: "ap-1", Tool: "bash", Title: "ls", Detail: "ls -l",
+		Why:       "当前是自动模式：工作区内改文件不用问，但执行命令仍需要你确认。",
+		AgentFrom: "子智能体「阅读」",
+	})
+	view := ab.View()
+	if !strings.Contains(view, "申请方：子智能体「阅读」") {
+		t.Fatalf("应标明申请方：\n%s", view)
+	}
+	if !strings.Contains(view, "执行命令仍需要你确认") {
+		t.Fatalf("应标明原因：\n%s", view)
+	}
+}
+
+func TestApprovalBarHidesProjectWithoutRoot(t *testing.T) {
+	th := DefaultTheme()
+	ab := NewApprovalBar(80, th).Enqueue(ApprovalReq{
+		ID: "ap-1", Tool: "bash", Title: "ls",
+	})
+	view := ab.View()
+	if strings.Contains(view, "本项目总是允许") {
+		t.Fatalf("没有工作区根时不应出现本项目总是允许：\n%s", view)
+	}
+	_, choice, used := ab.HandleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("p")})
+	if used && choice != nil && choice.Project {
+		t.Fatalf("没有根时按 p 不应选中本项目：%+v", choice)
+	}
+
+	ab = NewApprovalBar(80, th).Enqueue(ApprovalReq{
+		ID: "ap-2", Tool: "bash", Title: "ls", Root: "/tmp/proj",
+	})
+	view = ab.View()
+	if !strings.Contains(view, "本项目总是允许") {
+		t.Fatalf("有工作区根时应出现本项目总是允许：\n%s", view)
+	}
+	_, choice, used = ab.HandleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("p")})
+	if !used || choice == nil || !choice.Project {
+		t.Fatalf("有根时按 p 应为本项目：%+v used=%v", choice, used)
+	}
+}

@@ -42,7 +42,7 @@ type rateBucket struct {
 	count       int
 }
 
-// Bridge 把 agent 事件旁路沉淀进记忆库：异步队列消费，不阻塞 emit。
+// Bridge 把 agent 事件旁路写入会话日志：异步队列消费，不阻塞 emit。不把日志提升为知识笔记或事实。
 // 零值不可用，用 NewBridge 构造。
 type Bridge struct {
 	store *Store

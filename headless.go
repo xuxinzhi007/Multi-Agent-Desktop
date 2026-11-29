@@ -48,6 +48,8 @@ type cliArgs struct {
 	Resume bool
 	// Model 支持三种写法：序号(1)、provider 名(deepseek)、provider/model。
 	Model string
+	// OutputFormat 是一次性提问（-p / 无 TTY）的输出格式：text（默认）或 json。
+	OutputFormat string
 }
 
 // parseCLI 结合可执行文件名解析参数：叫 mad / mad.exe 时默认就是 CLI 模式。
@@ -94,10 +96,19 @@ func parseCLIArgs(args []string) cliArgs {
 			}
 		case "-resume", "--resume":
 			c.Resume = true
+		case "-o", "--output-format":
+			if i+1 < len(args) {
+				i++
+				c.OutputFormat = args[i]
+			}
+		case "--json":
+			c.OutputFormat = "json"
 		case "-h", "--help":
 			c.Help = true
 		default:
-			if !strings.HasPrefix(args[i], "-") {
+			if strings.HasPrefix(args[i], "--output-format=") {
+				c.OutputFormat = strings.TrimPrefix(args[i], "--output-format=")
+			} else if !strings.HasPrefix(args[i], "-") {
 				positional = append(positional, args[i])
 			}
 		}
@@ -115,6 +126,27 @@ func (c cliArgs) taskText() string {
 		return s
 	}
 	return strings.TrimSpace(c.Task)
+}
+
+func (c cliArgs) jsonOut() bool {
+	switch strings.ToLower(strings.TrimSpace(c.OutputFormat)) {
+	case "json":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c cliArgs) outputFormat() (string, error) {
+	s := strings.ToLower(strings.TrimSpace(c.OutputFormat))
+	switch s {
+	case "", "text":
+		return "text", nil
+	case "json":
+		return "json", nil
+	default:
+		return "", fmt.Errorf("不支持的输出格式 %q（可用 text 或 json）", c.OutputFormat)
+	}
 }
 
 // workDir 把 -C / 位置参数 / 当前进程目录收敛成一个绝对路径。
@@ -142,6 +174,8 @@ type headlessIO struct {
 	sawReasoning bool
 	deniedNoTTY  bool
 	forceNoTTY   bool
+	jsonMode     bool
+	finalText    string
 }
 
 func (h *headlessIO) inputIsTTY() bool {
@@ -204,7 +238,7 @@ func (h *headlessIO) write(event string, data any) {
 		if v, ok := toAgentDelta(data); ok && v.Delta != "" {
 			h.mu.Lock()
 			h.sawDelta = true
-			if h.out != nil {
+			if !h.jsonMode && h.out != nil {
 				fmt.Fprintf(h.out, "%s", v.Delta)
 			}
 			h.mu.Unlock()
@@ -212,10 +246,20 @@ func (h *headlessIO) write(event string, data any) {
 	case "agent.message":
 		if v, ok := toAgentMessage(data); ok && v.Message.Role == "assistant" && v.Message.Content != "" {
 			h.mu.Lock()
+			if v.Aside {
+				if !h.jsonMode && h.out != nil {
+					fmt.Fprintf(h.out, "\n%s\n", v.Message.Content)
+				}
+				h.mu.Unlock()
+				break
+			}
 			already := h.sawDelta
 			h.sawDelta = false
 			h.sawReasoning = false
-			if h.out != nil {
+			if v.Message.Content != "" {
+				h.finalText = v.Message.Content
+			}
+			if !h.jsonMode && h.out != nil {
 				if already {
 					fmt.Fprintf(h.out, "\n")
 				} else {
@@ -229,12 +273,14 @@ func (h *headlessIO) write(event string, data any) {
 			h.mu.Lock()
 			h.sawDelta = false
 			h.sawReasoning = false
-			target := h.errOut
-			if target == nil {
-				target = h.out
-			}
-			if target != nil {
-				fmt.Fprintf(target, "\n错误：%s\n", v.Error)
+			if !h.jsonMode {
+				target := h.errOut
+				if target == nil {
+					target = h.out
+				}
+				if target != nil {
+					fmt.Fprintf(target, "\n错误：%s\n", v.Error)
+				}
 			}
 			h.mu.Unlock()
 		}
@@ -483,24 +529,32 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 	// 没有 -p、也没有终端时，位置参数的任务同样按一次性处理。
 	oneShot := args.oneShot() || (args.taskText() != "" && !headlessTerminal(h))
 	if oneShot {
+		if format, ferr := args.outputFormat(); ferr != nil {
+			return finishCLIResult(h, args, "", "", ferr)
+		} else if format == "json" && h != nil {
+			h.jsonMode = true
+		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return finishCLIResult(h, args, "", "", err)
 		}
 		id, err := ensureCLIAgent(mgr, args.AgentID, cwd, args.Resume)
 		if err != nil {
-			return err
+			return finishCLIResult(h, args, "", "", err)
 		}
 		if err := applyCLIModel(mgr, id, args.Model); err != nil {
-			return err
+			return finishCLIResult(h, args, id, "", err)
 		}
 		waitCLIMCP(ctx, mgr)
-		_, err = mgr.RunPrompt(ctx, id, args.taskText())
+		text, err := mgr.RunPrompt(ctx, id, args.taskText())
 		if h != nil && h.deniedNoTTY {
 			if err == nil {
 				err = errApprovalNoTTY
 			}
 		}
-		return err
+		if text == "" && h != nil {
+			text = h.finalText
+		}
+		return finishCLIResult(h, args, id, text, err)
 	}
 
 	if headlessTerminal(h) {
@@ -622,6 +676,8 @@ const cliUsage = `用法：
   npm run cli                      在当前目录开始（已配置过模型即可直接交代任务）
   npm run cli -- "任务"            位置参数是任务（不是目录）
   npm run cli -- -p "问题"         只问一次，打完结果退出
+  npm run cli -- -p "问题" --output-format json
+                                 只问一次，stdout 只打一条 JSON（适合脚本）
   npm run cli -- -resume           接着当前目录最近的会话
   npm run cli -- -agent <id>       指定会话
   npm run cli -- -m <模型>         序号 / provider / provider/model

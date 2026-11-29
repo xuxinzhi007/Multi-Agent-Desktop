@@ -33,8 +33,9 @@ type Bash struct {
 	WorkDir string
 	// ExtraDirs 是主根之外声明的工作区根；cwd 只能落在这些根或主根内。
 	ExtraDirs []string
-	// Timeout 是单条命令的可选硬上限。0（默认）表示不加帽，
-	// 命令一直跑到结束或被用户取消（Esc / Ctrl+C 停这一轮）。
+	// Timeout 是这条工具实例的硬上限。0（默认）表示用进程默认
+	// （通常 120 秒，可由 config.json 的 commandTimeoutMs 改）。
+	// 调用参数 timeout_ms 可以再覆盖这一次。
 	Timeout time.Duration
 	// MaxOutput 限制 stdout+stderr 合计采集的字节数。
 	MaxOutput int
@@ -47,9 +48,12 @@ func (*Bash) Description() string {
 	if runtime.GOOS == "windows" {
 		shell = "PowerShell (-NoProfile -NonInteractive). Do not use bash syntax such as && or heredocs unless you know they work in PowerShell"
 	}
-	return "Run " + shell + ". Returns stdout and stderr. " +
+	return "Run " + shell + ". Returns stdout and stderr as the command runs (streamed). " +
 		"Optional cwd sets the working directory for this command; it must stay inside a declared workspace root, " +
 		"otherwise the command is rejected. " +
+		"Commands are capped at 120 seconds by default (or config commandTimeoutMs); " +
+		"pass timeout_ms to raise or lower the cap for this call. " +
+		"On timeout the process group is killed and the output so far is returned with status timeout. " +
 		"Prefer read_file/write_file/edit_file for file operations — " +
 		"they are validated and reversible."
 }
@@ -63,7 +67,7 @@ func (*Bash) Schema() json.RawMessage {
 			"command": {"type": "string"},
 			"description": {"type": "string"},
 			"cwd": {"type": "string", "description": "Working directory for this command; must be inside a declared workspace root. Defaults to the main root."},
-			"timeout_ms": {"type": "integer", "description": "Optional cap in milliseconds. Omit to let the command run until the user cancels."}
+			"timeout_ms": {"type": "integer", "description": "Optional cap in milliseconds for this call. Omit to use the default (120000 ms, or config.json commandTimeoutMs). Raise this for long builds or tests."}
 		},
 		"required": ["command"],
 		"additionalProperties": false
@@ -133,18 +137,23 @@ func (b *Bash) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 	if err != nil {
 		return tool.Fail("%v", err)
 	}
+	// 命令跑完后对比代码工作区签名：sed / 重定向等改了代码文件时标上 WroteCode，
+	// 循环收尾就会要求 verify，不能只认 write_file / edit_file。
+	before := codeWorktreeFingerprint(dir)
+	stamp := func(res tool.Result) tool.Result {
+		if bashWroteCode(dir, before) {
+			res.Meta.WroteCode = true
+		}
+		return res
+	}
 
 	timeout := b.Timeout
 	if in.TimeoutMS > 0 {
 		timeout = time.Duration(in.TimeoutMS) * time.Millisecond
-	}
-	var execCtx context.Context
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		execCtx, cancel = context.WithTimeout(ctx, timeout)
 	} else {
-		execCtx, cancel = context.WithCancel(ctx)
+		timeout = proc.EffectiveTimeout(timeout)
 	}
+	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	cmd := proc.CommandContext(execCtx, in.Command)
@@ -185,16 +194,16 @@ func (b *Bash) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 			if out != "" {
 				content = text + "\n" + out
 			}
-			return tool.Result{
+			return stamp(tool.Result{
 				Status:  st,
 				Content: content,
 				Meta:    tool.Meta{DurationMS: dur},
-			}
+			})
 		}
 		if ee, ok := runErr.(*exec.ExitError); ok {
 			code = ee.ExitCode()
 		} else {
-			return tool.Fail("cannot start command: %v", runErr)
+			return stamp(tool.Fail("cannot start command: %v", runErr))
 		}
 	}
 
@@ -204,17 +213,18 @@ func (b *Bash) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 	if code != 0 {
 		// 非零退出不是「工具坏了」，是「命令失败了」。
 		// 明确告诉模型退出码，它才知道该改参数还是该换命令。
-		return tool.Result{
+		return stamp(tool.Result{
 			Status:  tool.StatusOK,
 			Content: fmt.Sprintf("exit code %d\n%s", code, out),
 			Meta:    tool.Meta{DurationMS: dur, ExitCode: code},
-		}
+		})
 	}
-	return tool.Result{
+	return stamp(tool.Result{
 		Status:  tool.StatusOK,
 		Content: out,
 		Meta:    tool.Meta{DurationMS: dur},
-	}
+	})
+
 }
 
 // limitWriter 只接受前 n 个字节，其余丢弃并标记。
@@ -671,6 +681,7 @@ func RegisterRootsScoped(r *tool.Registry, workDir string, extra []string, scope
 	r.Register(&WorktreeMerge{WorkDir: workDir, ExtraDirs: extra})
 	r.Register(&RestoreObservation{ObservDir: observDir})
 	r.Register(&WebFetch{})
+	r.Register(&WebSearch{})
 }
 
 func detectSupportedImage(path string, data []byte) string {

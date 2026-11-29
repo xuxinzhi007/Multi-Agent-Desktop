@@ -16,14 +16,18 @@ type GatewayAgentView struct {
 
 // GatewayApprovalView 是网关侧待审批卡片的前端视图。
 type GatewayApprovalView struct {
-	ID        string `json:"id"`
-	AgentID   string `json:"agentId"`
-	AgentName string `json:"agentName"`
-	Tool      string `json:"tool"`
-	Title     string `json:"title"`
-	Detail    string `json:"detail"`
-	Diff      string `json:"diff,omitempty"`
-	CreatedAt int64  `json:"createdAt"`
+	ID            string `json:"id"`
+	AgentID       string `json:"agentId"`
+	AgentName     string `json:"agentName"`
+	Tool          string `json:"tool"`
+	Title         string `json:"title"`
+	Detail        string `json:"detail"`
+	Diff          string `json:"diff,omitempty"`
+	CreatedAt     int64  `json:"createdAt"`
+	Why           string `json:"why,omitempty"`
+	RootAgentID   string `json:"rootAgentId,omitempty"`
+	RootAgentName string `json:"rootAgentName,omitempty"`
+	ParentID      string `json:"parentId,omitempty"`
 }
 
 // GatewayBindingView 是外部渠道会话与本地 Agent 绑定的前端视图。
@@ -90,14 +94,18 @@ func (s *API) GatewayStatus() GatewayStatusView {
 	}
 	for _, v := range s.gw.Approvals() {
 		out.PendingApprovals = append(out.PendingApprovals, GatewayApprovalView{
-			ID:        v.ID,
-			AgentID:   v.AgentID,
-			AgentName: v.AgentName,
-			Tool:      v.Tool,
-			Title:     v.Title,
-			Detail:    v.Detail,
-			Diff:      v.Diff,
-			CreatedAt: v.CreatedAt,
+			ID:            v.ID,
+			AgentID:       v.AgentID,
+			AgentName:     v.AgentName,
+			Tool:          v.Tool,
+			Title:         v.Title,
+			Detail:        v.Detail,
+			Diff:          v.Diff,
+			CreatedAt:     v.CreatedAt,
+			Why:           v.Why,
+			RootAgentID:   v.RootAgentID,
+			RootAgentName: v.RootAgentName,
+			ParentID:      v.ParentID,
 		})
 	}
 	return out

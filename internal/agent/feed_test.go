@@ -28,7 +28,10 @@ func TestSaveNotePublishesToDomain(t *testing.T) {
 	if res.Status != tool.StatusOK {
 		t.Fatal(res.Content)
 	}
-	if len(feed.posts) != 1 || feed.posts[0] != "前端 9|后端|查询先分页" {
-		t.Fatalf("posts=%v", feed.posts)
+	if len(feed.posts) != 0 {
+		t.Fatalf("save_note should not auto-publish: posts=%v", feed.posts)
+	}
+	if got := a.Snapshot().Knowledge; len(got) != 0 {
+		t.Fatalf("save_note should not auto-attach: %v", got)
 	}
 }

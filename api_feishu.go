@@ -12,6 +12,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/channel"
 	"multi-agent-desktop/internal/config"
 	"multi-agent-desktop/internal/feishu"
@@ -96,15 +97,26 @@ func (s *API) runFeishu(ctx context.Context, req feishu.RunRequest) (string, err
 	if err != nil {
 		return "", err
 	}
-	return s.mgr.RunBlocks(ctx, req.AgentID, text, blocks)
+	if strings.TrimSpace(text) == "" {
+		text = req.Text
+	}
+	return s.mgr.RunTurn(ctx, agent.PromptRequest{
+		AgentID:      req.AgentID,
+		Text:         text,
+		Blocks:       blocks,
+		Context:      req.Context,
+		FromFeishu:   true,
+		FeishuChatID: req.ChatID,
+		FeishuJoin:   req.Join,
+		Ctx:          ctx,
+	})
 }
 
 func (s *API) showFeishu(_ context.Context, req feishu.RunRequest, reply string) error {
-	blocks, text, err := s.blocksFrom(req)
-	if err != nil {
-		return err
-	}
-	return s.mgr.ShowTurn(req.AgentID, text, blocks, reply)
+	// 飞书来回只记在 feishu-rooms.json 的房间记录里，不再镜像进编程会话的 Messages。
+	_ = req
+	_ = reply
+	return nil
 }
 
 // ListFeishuRooms 返回飞书群和私聊的记录。这不是应用里的频道。

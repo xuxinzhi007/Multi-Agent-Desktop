@@ -120,78 +120,114 @@ func (m *Manager) recordLoadedCanon() {
 	m.mu.Unlock()
 }
 
+// mergeStoreAgents 把本进程的会话与磁盘上的会话合成一份应落盘的列表。
+// 只覆盖本进程改过（或新建）的会话，本进程删掉的会话去掉，
+// 其它进程写进去的会话原样保留。JSON 与 SQLite 两条写路径共用，避免两边漂移。
+func mergeStoreAgents(disk []*Agent, ours map[string]*Agent, order []string, canon, ourHash map[string]string) []*Agent {
+	used := map[string]bool{}
+	var out []*Agent
+	for _, d := range disk {
+		if d == nil || d.ID == "" {
+			continue
+		}
+		used[d.ID] = true
+		_, inMem := ours[d.ID]
+		_, wasOurs := canon[d.ID]
+		if !inMem && wasOurs {
+			// 本进程删掉了这个会话。
+			continue
+		}
+		if inMem {
+			if canon[d.ID] != ourHash[d.ID] || canon[d.ID] == "" {
+				out = append(out, ours[d.ID])
+				continue
+			}
+		}
+		out = append(out, d)
+	}
+	for _, id := range order {
+		if used[id] {
+			continue
+		}
+		if cp, ok := ours[id]; ok {
+			out = append(out, cp)
+		}
+	}
+	return out
+}
+
+func (m *Manager) snapshotForSave() (store string, db *sessionDB, ours map[string]*Agent, ourHash map[string]string, order []string, canon map[string]string) {
+	m.mu.RLock()
+	store = m.store
+	db = m.sqlStore
+	order = append([]string(nil), m.order...)
+	live := make(map[string]*Agent, len(m.agents))
+	for id, a := range m.agents {
+		live[id] = a
+	}
+	canon = make(map[string]string, len(m.loadedCanon))
+	for id, h := range m.loadedCanon {
+		canon[id] = h
+	}
+	m.mu.RUnlock()
+
+	ours = make(map[string]*Agent, len(live))
+	ourHash = make(map[string]string, len(live))
+	for id, a := range live {
+		cp := a.persistCopy()
+		ours[id] = cp
+		ourHash[id] = canonHash(cp)
+	}
+	return store, db, ours, ourHash, order, canon
+}
+
+func (m *Manager) recordSavedCanon(out []*Agent, ours map[string]*Agent, canon map[string]string) {
+	m.mu.Lock()
+	if m.loadedCanon == nil {
+		m.loadedCanon = map[string]string{}
+	}
+	for _, a := range out {
+		if _, ok := ours[a.ID]; ok {
+			m.loadedCanon[a.ID] = canonHash(ours[a.ID])
+		}
+	}
+	for id := range canon {
+		if _, ok := ours[id]; !ok {
+			delete(m.loadedCanon, id)
+		}
+	}
+	m.mu.Unlock()
+}
+
 // saveNow 持锁写盘，供同步 Save 与异步 goSave 复用。
 // 异步协程走这里、不走 Save，避免在 saveWG 里等待自己造成死锁。
 //
-// 跨进程合并：加文件锁后读磁盘，只写入本进程改过（或新建）的会话，
-// 本进程删掉的会话从文件里去掉，其它进程写进去的会话原样保留。
+// 优先写入同目录的 sessions.db（按行事务、WAL）。只有 SQLite 不可用时
+// 才回退到整份 agents.json：加文件锁后读-合并-写，避免双写两份真相。
 func (m *Manager) saveNow() error {
-	m.mu.RLock()
-	store := m.store
-	m.mu.RUnlock()
+	m.saveMu.Lock()
+	defer m.saveMu.Unlock()
+
+	store, db, ours, ourHash, order, canon := m.snapshotForSave()
 	if store == "" {
 		return nil
 	}
 
-	m.saveMu.Lock()
-	defer m.saveMu.Unlock()
+	if db != nil && db.ready {
+		out, err := db.saveMerged(ours, order, canon, ourHash)
+		if err != nil {
+			return err
+		}
+		m.recordSavedCanon(out, ours, canon)
+		return nil
+	}
 
 	return withStoreLock(store, func() error {
 		disk, err := readStoreAgents(store)
 		if err != nil {
 			return err
 		}
-
-		m.mu.RLock()
-		order := append([]string(nil), m.order...)
-		live := make(map[string]*Agent, len(m.agents))
-		for id, a := range m.agents {
-			live[id] = a
-		}
-		canon := make(map[string]string, len(m.loadedCanon))
-		for id, h := range m.loadedCanon {
-			canon[id] = h
-		}
-		m.mu.RUnlock()
-
-		ours := make(map[string]*Agent, len(live))
-		ourHash := make(map[string]string, len(live))
-		for id, a := range live {
-			cp := a.persistCopy()
-			ours[id] = cp
-			ourHash[id] = canonHash(cp)
-		}
-
-		used := map[string]bool{}
-		var out []*Agent
-		for _, d := range disk {
-			if d.ID == "" {
-				continue
-			}
-			used[d.ID] = true
-			_, inMem := ours[d.ID]
-			_, wasOurs := canon[d.ID]
-			if !inMem && wasOurs {
-				// 本进程删掉了这个会话。
-				continue
-			}
-			if inMem {
-				if canon[d.ID] != ourHash[d.ID] || canon[d.ID] == "" {
-					out = append(out, ours[d.ID])
-					continue
-				}
-			}
-			out = append(out, d)
-		}
-		for _, id := range order {
-			if used[id] {
-				continue
-			}
-			if cp, ok := ours[id]; ok {
-				out = append(out, cp)
-			}
-		}
-
+		out := mergeStoreAgents(disk, ours, order, canon, ourHash)
 		buf, err := json.Marshal(out)
 		if err != nil {
 			return err
@@ -199,22 +235,7 @@ func (m *Manager) saveNow() error {
 		if err := writeFileAtomic(store, buf); err != nil {
 			return err
 		}
-
-		m.mu.Lock()
-		if m.loadedCanon == nil {
-			m.loadedCanon = map[string]string{}
-		}
-		for _, a := range out {
-			if _, ok := ours[a.ID]; ok {
-				m.loadedCanon[a.ID] = canonHash(ours[a.ID])
-			}
-		}
-		for id := range canon {
-			if _, ok := ours[id]; !ok {
-				delete(m.loadedCanon, id)
-			}
-		}
-		m.mu.Unlock()
+		m.recordSavedCanon(out, ours, canon)
 		return nil
 	})
 }

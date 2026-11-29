@@ -20,7 +20,8 @@ import (
 // 我们能做的是把会话上下文压成提示词、把 CLI 的流式事件翻成界面事件、
 // 在停止时杀掉整个进程组。工具列表、预算这些治理不在这一层，
 // 因为那些工具是 CLI 自带的，我们插不进去。
-func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, text, channelID, contextText string, blocks []llm.Block) {
+func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, in turnInput) {
+	channelID, blocks := in.ChannelID, in.Blocks
 	cfg := a.EffectiveLLM(m)
 	if cfg.Provider != llm.DoubaoCLIProvider || cfg.Model == "" {
 		m.finish(a, StatusError, "这个会话还没有选择豆包 CLI 模型")
@@ -48,19 +49,12 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, text, channelI
 
 	a.mu.Lock()
 	// 同 loop_backend：群回合不拼私聊历史，否则切到豆包 CLI 就复现串扰。
-	var history []llm.Message
-	if channelID == "" {
-		history = append([]llm.Message(nil), a.Messages...)
-	}
+	history := turnHistory(a.Messages, in)
 	role := a.Role
 	summary, covered := a.CtxSummary, a.CtxCovered
 	a.mu.Unlock()
-	if channelID != "" {
+	if in.ephemeral() {
 		summary, covered = "", 0
-		if contextText != "" {
-			history = append(history, llm.Message{Role: "system", Content: contextText})
-		}
-		history = append(history, llm.Message{Role: "user", Content: text, Timestamp: time.Now().Unix()})
 	}
 
 	// 会话之前在别的模型上自动压缩过的话，摘要和分界点照样认。
@@ -164,6 +158,9 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, text, channelI
 		return
 	}
 
+	if in.ephemeral() {
+		a.noteTurnReply(full.String())
+	}
 	if channelID != "" {
 		m.emit("agent.channel.reply", map[string]any{
 			"channelId": channelID,
@@ -171,6 +168,10 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, text, channelI
 			"agentName": a.Name,
 			"text":      full.String(),
 		})
+		a.setIdleOrQueued(m)
+		return
+	}
+	if in.FromFeishu {
 		a.setIdleOrQueued(m)
 		return
 	}

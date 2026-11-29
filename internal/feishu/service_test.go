@@ -43,12 +43,15 @@ func TestServiceReactsBeforeReply(t *testing.T) {
 }
 
 func TestServiceDispatchesPrivateText(t *testing.T) {
-	var gotAgent, gotText string
+	var gotAgent, gotText, gotContext string
+	var gotJoin bool
 	replies := map[string]string{}
 	s := New(Hooks{
 		Run: func(_ context.Context, req RunRequest) (string, error) {
 			gotAgent = req.AgentID
 			gotText = req.Text
+			gotContext = req.Context
+			gotJoin = req.Join
 			return "好", nil
 		},
 		Reply: func(_ context.Context, _, _, messageID, text string) (string, error) {
@@ -64,10 +67,12 @@ func TestServiceDispatchesPrivateText(t *testing.T) {
 	if gotAgent != "a1" || !strings.Contains(gotText, "你好") || strings.Contains(gotText, "来自飞书") {
 		t.Fatalf("agent=%s text=%s", gotAgent, gotText)
 	}
-	// 一条消息原则：本用例没挂 Working/Patch 钩子，进度卡与收尾都走 Reply 兜底，
-	// 答案「好」必须落进某条回复；不再是「已回复」占位卡 + 第二条答案的双发。
-	if !strings.Contains(gotText, "这台电脑") {
-		t.Fatalf("text=%s", gotText)
+	// Text 只是本轮这一句，不再把「这是从飞书来的一件任务」或房间套话写进去。
+	if strings.Contains(gotText, "这台电脑") || strings.Contains(gotText, "不用别人 @") {
+		t.Fatalf("text should be the current message only: %s", gotText)
+	}
+	if gotJoin {
+		t.Fatal("p2p join should be false")
 	}
 	foundAnswer := false
 	for _, text := range replies {
@@ -84,8 +89,20 @@ func TestServiceDispatchesPrivateText(t *testing.T) {
 		EventID: "quiet", ChatType: "group", ChatID: "oc_1", MsgType: "text",
 		Text: "别人在说话", MessageID: "om_quiet",
 	})
-	if !strings.Contains(gotText, "别人在说话") || !strings.Contains(gotText, "不用别人 @") {
+	if !strings.Contains(gotText, "别人在说话") {
 		t.Fatalf("没 @ 也该把这句交给会话：%s", gotText)
+	}
+	if strings.Contains(gotText, "不用别人 @") || strings.Contains(gotText, "来自飞书") {
+		t.Fatalf("指令套话不该写进 Text：%s", gotText)
+	}
+	if !gotJoin {
+		t.Fatal("默认主动接话的群，Join 应为 true")
+	}
+	if !strings.Contains(gotContext, "别人在说话") {
+		t.Fatalf("房间记录应作为 Context 交给这一轮：%s", gotContext)
+	}
+	if strings.Contains(gotContext, "不用别人 @") {
+		t.Fatalf("Context 只应是房间数据：%s", gotContext)
 	}
 	if rooms := s.Rooms(); len(rooms) != 1 || len(rooms[0].Messages) != 2 || rooms[0].Messages[0].Text != "别人在说话" || rooms[0].Messages[1].Text != "好" {
 		t.Fatalf("rooms=%+v", rooms)
@@ -95,8 +112,14 @@ func TestServiceDispatchesPrivateText(t *testing.T) {
 		Text: "群里说", MessageID: "om_2",
 		Mentions: []Who{{OpenID: "ou_bot", Bot: true, Name: "助手"}},
 	})
-	if !strings.Contains(gotText, "别人在说话") || !strings.Contains(gotText, "群里说") || !strings.Contains(gotText, "这台电脑") {
-		t.Fatalf("group text=%s", gotText)
+	if gotText != "群里说" {
+		t.Fatalf("group text=%s, want 当前这一句", gotText)
+	}
+	if !strings.Contains(gotContext, "别人在说话") || !strings.Contains(gotContext, "群里说") {
+		t.Fatalf("group context=%s", gotContext)
+	}
+	if strings.Contains(gotText, "这台电脑") || strings.Contains(gotContext, "不用别人 @") {
+		t.Fatalf("text=%s context=%s", gotText, gotContext)
 	}
 	// 一条消息原则：群聊答案也写回同一张卡，不再为提醒另发带 @ 的新消息；
 	// 这里走 Reply 兜底，答案仍要送达，且任何回复正文里都不该再拼 <at> 标签。

@@ -2,9 +2,7 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -198,30 +196,20 @@ func TestRoutePrefix(t *testing.T) {
 	}
 }
 
-// ⑤ 创建会话不把知识库写进首条 system；nil 知识库时也不崩。
+// ⑤ 新会话不把 leftover 系统提示或知识库写进历史。
 func TestKnowledgeInjection(t *testing.T) {
 	m := newTestManager(t)
 	m.SetKnowledge(&stubKnowledge{lines: []string{"约定: 用 Go 风格", "术语: agent=会话"}})
 	a := m.Create("a1", "", "后端专家")
-	if len(a.Messages) == 0 {
-		t.Fatal("no messages")
-	}
-	content := a.Messages[0].Content
-	if strings.Contains(content, "## 知识库") || strings.Contains(content, "约定: 用 Go 风格") {
-		t.Errorf("create should not inject knowledge: %q", content)
-	}
-	if strings.Contains(content, "后端专家") {
-		t.Errorf("system prompt still carries the bio: %q", content)
-	}
-	if !strings.Contains(content, "工具规则、工作目录和安全约束由应用持有") {
-		t.Errorf("system prompt = %q", content)
+	if len(a.Messages) != 0 {
+		t.Fatalf("new session should start with empty history, got %d messages: %+v", len(a.Messages), a.Messages)
 	}
 
 	m2 := newTestManager(t)
 	m2.SetKnowledge(nil)
 	b := m2.Create("a2", "", "后端专家")
-	if strings.Contains(b.Messages[0].Content, "知识库") {
-		t.Errorf("nil knowledge should not inject: %q", b.Messages[0].Content)
+	if len(b.Messages) != 0 {
+		t.Fatalf("nil knowledge new session should also have empty history, got %+v", b.Messages)
 	}
 }
 
@@ -299,7 +287,7 @@ func TestPromptAfterStopWorks(t *testing.T) {
 	deadline = time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		sn := a.Snapshot()
-		if sn.Status == StatusIdle && len(sn.Messages) >= 3 {
+		if sn.Status == StatusIdle && len(sn.Messages) >= 2 {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -440,7 +428,9 @@ func TestRenamePersistsAcrossSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := m.Create("a1", "甲", "前端")
-	sys := a.Snapshot().Messages[0].Content
+	if len(a.Snapshot().Messages) != 0 {
+		t.Fatalf("new session history = %+v, want empty", a.Snapshot().Messages)
+	}
 	if err := m.SetProfile(a.ID, "甲乙", "在修登录超时"); err != nil {
 		t.Fatal(err)
 	}
@@ -457,8 +447,8 @@ func TestRenamePersistsAcrossSave(t *testing.T) {
 	if sn.Name != "甲乙" || sn.Role != "在修登录超时" {
 		t.Fatalf("name=%q role=%q", sn.Name, sn.Role)
 	}
-	if strings.Contains(sn.Messages[0].Content, "在修登录超时") || sn.Messages[0].Content != sys {
-		t.Fatalf("system changed: %q", sn.Messages[0].Content)
+	if len(sn.Messages) != 0 {
+		t.Fatalf("profile change should not rewrite history: %+v", sn.Messages)
 	}
 }
 
@@ -472,12 +462,16 @@ func TestUniqueAgentIDSkipsTaken(t *testing.T) {
 	}
 }
 
-func TestTurnRewritesUnpinnedBio(t *testing.T) {
+func TestTurnProposesUnpinnedBio(t *testing.T) {
 	m := newTestManager(t)
 	a := m.Create("", "甲", "前端")
 	a.noteBio(m, "帮我看登录超时")
-	if got := a.Snapshot().Role; got != "帮我看登录超时" {
-		t.Fatalf("role = %q", got)
+	sn := a.Snapshot()
+	if sn.Role != "前端" {
+		t.Fatalf("role should stay %q, got %q", "前端", sn.Role)
+	}
+	if sn.Proposal != "帮我看登录超时" {
+		t.Fatalf("proposal=%q, want a suggestion that waits for yes", sn.Proposal)
 	}
 }
 
@@ -508,7 +502,7 @@ func TestPinnedBioStoresProposal(t *testing.T) {
 	}
 }
 
-// 并发 Save：saveMu + 原子 rename 之下，读者永远不该看到半截 JSON。
+// 并发 Save：事务 / 串行写之下，读者永远不该看到半截存档。
 func TestConcurrentSaveKeepsFileValid(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agents.json")
 	m := newTestManager(t)
@@ -532,13 +526,9 @@ func TestConcurrentSaveKeepsFileValid(t *testing.T) {
 	}
 	wg.Wait()
 
-	raw, err := os.ReadFile(path)
+	agents, err := ReadPersistedAgents(path)
 	if err != nil {
-		t.Fatal(err)
-	}
-	var agents []Agent
-	if err := json.Unmarshal(raw, &agents); err != nil {
-		t.Fatalf("file is not valid JSON after concurrent saves: %v\n%s", err, raw)
+		t.Fatalf("concurrent saves left unreadable store: %v", err)
 	}
 	if len(agents) != 6 {
 		t.Fatalf("agents = %d, want 6", len(agents))

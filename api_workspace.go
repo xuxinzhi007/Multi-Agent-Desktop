@@ -46,7 +46,8 @@ func (s *API) blocksFrom(req feishu.RunRequest) ([]llm.Block, string, error) {
 	return blocks, strings.Join(lines, "\n"), nil
 }
 
-// RunShell 执行 shell 命令。ctx 取消会杀掉整个进程组。
+// RunShell 执行 shell 命令。命令跑着时会推送 shell.output；
+// 到默认超时（或 ctx 取消）会杀掉整个进程组。
 // 同一条命令还在跑时不再开第二遍。
 func (s *API) RunShell(ctx context.Context, req ShellRequest) {
 	key := req.AgentID + "\n" + req.Command
@@ -74,7 +75,16 @@ func (s *API) RunShell(ctx context.Context, req ShellRequest) {
 			s.shellMu.Unlock()
 		}()
 		ShellStart.Emit(s.win, ShellEvent{AgentID: req.AgentID, Command: req.Command})
-		res := s.runner.RunIn(ctx, dir, req.Command)
+		res := s.runner.RunInStream(ctx, dir, req.Command, func(chunk string) {
+			if chunk == "" {
+				return
+			}
+			ShellOutput.Emit(s.win, ShellOutputEvent{
+				AgentID: req.AgentID,
+				Command: req.Command,
+				Chunk:   chunk,
+			})
+		})
 		ShellResult_.Emit(s.win, ShellResultEvent{
 			AgentID: req.AgentID,
 			Command: req.Command,

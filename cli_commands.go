@@ -254,6 +254,7 @@ func (m *cliModel) setPermissionMode(next approval.Mode) {
 	}
 	if c := m.mgr.Approvals(); c != nil {
 		c.SetMode(m.agentID, next)
+		c.ResolvePendingForMode(m.agentID, next)
 	}
 	m.mgr.SetPermissionMode(m.agentID, string(next))
 	m.invalidateBannerCache()
@@ -428,8 +429,24 @@ func (m *cliModel) cmdContext() string {
 		fmt.Fprintf(&b, "  发给模型    全部 %d 条原文（占到窗口约四分之三时会自动压缩较早的部分）\n", st.SentMessages)
 	}
 	fmt.Fprintf(&b, "  项目规范    %s\n", guide)
+	if st.InjectedNoteCount == 0 {
+		fmt.Fprintf(&b, "  本轮注入笔记  无（只注入本会话已挂上的笔记，不会带上全库或自动结论）\n")
+	} else {
+		fmt.Fprintf(&b, "  本轮注入笔记  %d 条：%s\n", st.InjectedNoteCount, strings.Join(st.InjectedNotes, "、"))
+	}
+	fmt.Fprintf(&b, "  会话日志    不自动注入提示；要用 memory_search 检索本会话记录（显式 all=true 才查其它会话）\n")
 	fmt.Fprintf(&b, "  已挂载能力  技能 %d 项（仅索引头，按需懒加载正文） · MCP 工具 %d 个 · 插件工具 %d 个\n",
 		st.SkillCount, st.MCPToolCount, st.PluginToolCnt)
+	if len(st.InjectedSkills) == 0 {
+		fmt.Fprintf(&b, "  本轮注入技能  无（系统提示只放已发现技能的名字和描述，正文用 read_skill 按需取）\n")
+	} else {
+		shown := st.InjectedSkills
+		suffix := ""
+		if st.SkillCount > len(shown) {
+			suffix = fmt.Sprintf("（另有 %d 项仅可通过 read_skill 按名读取）", st.SkillCount-len(shown))
+		}
+		fmt.Fprintf(&b, "  本轮注入技能  %d 项：%s%s\n", len(shown), strings.Join(shown, "、"), suffix)
+	}
 	if m.tokensIn+m.tokensOut > 0 {
 		fmt.Fprintf(&b, "  本会话实耗  输入 %s tok · 输出 %s tok\n",
 			formatCompactTokens(m.tokensIn), formatCompactTokens(m.tokensOut))
@@ -588,6 +605,9 @@ func (m *cliModel) cmdStatus() string {
 		}
 	}
 	fmt.Fprintf(&b, "  会话    %s\n", m.cmdSession())
+	if line := worktreeStatusLine(m.mgr, m.agentID, m.cwd); line != "" {
+		fmt.Fprintf(&b, "  工作树  %s\n", line)
+	}
 	fmt.Fprintf(&b, "  上下文  %d%% (%s / %s)\n",
 		m.ctxStats.Percent,
 		formatCompactTokens(m.ctxStats.EstimatedTok),
@@ -631,21 +651,12 @@ func (m *cliModel) cmdDiff(arg string) string {
 	if m.mgr == nil || m.agentID == "" {
 		return "还没有当前会话"
 	}
-	out, err := m.mgr.SessionFileDiff(m.agentID)
+	ch, err := m.mgr.SessionWorkspaceChanges(m.agentID)
 	if err != nil {
 		return err.Error()
 	}
-	if strings.TrimSpace(out) == "" {
-		return "本会话还没有文件工具改动（命令造成的改动不在这里，可用 Git 查看）。"
-	}
-	var b strings.Builder
-	b.WriteString("本会话改动\n")
-	b.WriteString(out)
-	if m.mgr.LastTurnUsedShell(m.agentID) {
-		b.WriteString("\n命令改的文件不在检查点里，请用 Git 找回。")
-	}
 	_ = arg
-	return strings.TrimRight(b.String(), "\n")
+	return agent.FormatWorkspaceChanges(ch)
 }
 
 func (m *cliModel) cmdReview(arg string) string {
@@ -702,18 +713,21 @@ func (m *cliModel) cmdSkills(arg string) (string, string) {
 
 	list := m.mgr.ListSkillsFor(m.cwd)
 	if len(list) == 0 {
-		return "未发现已安装技能。\n支持自动发现目录：\n  工作区: .cursor/skills/*/SKILL.md · .claude/skills/*/SKILL.md · .mad/skills/*/SKILL.md\n  全局:   ~/.agents/skills/*/SKILL.md · ~/.cursor/skills/*/SKILL.md · ~/.claude/skills/*/SKILL.md", ""
+		return skillDiscoveryHelp(m.externalSkillsOn()), ""
 	}
-	var ws, gl []skill.Skill
+	var ws, app, foreign []skill.Skill
 	for _, sk := range list {
-		if sk.Scope == "workspace" {
+		switch sk.Scope {
+		case skill.ScopeWorkspace:
 			ws = append(ws, sk)
-		} else {
-			gl = append(gl, sk)
+		case skill.ScopeForeign:
+			foreign = append(foreign, sk)
+		default:
+			app = append(app, sk)
 		}
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "已发现技能（共 %d 项 · 直接输入 `/<技能名> [任务说明]` 即可激活）\n", len(list))
+	fmt.Fprintf(&b, "已发现技能（共 %d 项 · `/skills <技能名>` 查看正文，`/<技能名> [任务说明]` 激活）\n", len(list))
 	renderGroup := func(title string, items []skill.Skill, limit int) {
 		if len(items) == 0 {
 			return
@@ -728,17 +742,22 @@ func (m *cliModel) cmdSkills(arg string) (string, string) {
 			if desc == "" {
 				desc = "（无描述）"
 			}
-			fmt.Fprintf(&b, "    /%-22s %s\n", sk.Name, clitui.FitWidth(desc, max(24, m.width-34)))
+			src := skill.SourceLabel(sk.Scope)
+			fmt.Fprintf(&b, "    /%-22s [%s] %s\n", sk.Name, src, clitui.FitWidth(desc, max(20, m.width-42)))
 		}
 	}
 	renderGroup("工作区技能", ws, 20)
-	renderGroup("全局与内置技能", gl, 24)
+	renderGroup("本应用技能", app, 24)
+	renderGroup("已选入的外部技能", foreign, 24)
+	fmt.Fprintf(&b, "\n%s", skillSourceFootnote(m.externalSkillsOn()))
 	return strings.TrimRight(b.String(), "\n"), ""
 }
 
+const skillBodyPreviewLines = 12
+
 func buildSkillActivationPrompt(sk skill.Skill, userExtra string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "请严格遵循以下技能规范《%s》执行任务：\n\n<skill name=%q>\n%s\n</skill>\n", sk.Name, sk.Name, strings.TrimSpace(sk.Body))
+	fmt.Fprintf(&b, "按以下技能说明《%s》执行任务：\n\n<skill name=%q>\n%s\n</skill>\n", sk.Name, sk.Name, strings.TrimSpace(sk.Body))
 	if strings.TrimSpace(userExtra) != "" {
 		fmt.Fprintf(&b, "\n当前任务与补充上下文：\n%s", strings.TrimSpace(userExtra))
 	} else {
@@ -749,51 +768,130 @@ func buildSkillActivationPrompt(sk skill.Skill, userExtra string) string {
 
 func skillActivationPayload(sk skill.Skill, userExtra string) (display, prompt string) {
 	prompt = buildSkillActivationPrompt(sk, userExtra)
-	return compactSkillDisplay(sk.Name, userExtra, sk.Description), prompt
+	return formatSkillUserDisplay(sk, userExtra, false), prompt
 }
 
-func compactSkillDisplay(name, userExtra, desc string) string {
+func formatSkillUserDisplay(sk skill.Skill, userExtra string, expand bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "使用技能 %s", strings.TrimSpace(name))
-	if d := strings.TrimSpace(firstLine(desc)); d != "" {
+	name := strings.TrimSpace(sk.Name)
+	fmt.Fprintf(&b, "使用技能 %s", name)
+	if src := skill.SourceLabel(sk.Scope); src != "" && sk.Scope != "" {
+		fmt.Fprintf(&b, " · %s", src)
+	}
+	if d := strings.TrimSpace(firstLine(sk.Description)); d != "" {
 		fmt.Fprintf(&b, " · %s", d)
 	}
 	extra := strings.TrimSpace(userExtra)
 	if extra != "" {
 		fmt.Fprintf(&b, "\n%s", extra)
-	} else {
-		b.WriteString("\n（技能正文已在后台交给模型，界面不展开全文）")
 	}
+	body := strings.TrimSpace(sk.Body)
+	if body == "" {
+		return b.String()
+	}
+	lines := strings.Split(body, "\n")
+	if !expand && len(lines) > skillBodyPreviewLines {
+		fmt.Fprintf(&b, "\n\n技能说明（共 %d 行，已展开前 %d 行；输入 /skills %s 查看全文）：\n%s\n…",
+			len(lines), skillBodyPreviewLines, name, strings.Join(lines[:skillBodyPreviewLines], "\n"))
+		return b.String()
+	}
+	fmt.Fprintf(&b, "\n\n技能说明：\n%s", body)
 	return b.String()
 }
 
+func formatSkillView(sk skill.Skill) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "技能 %s · %s\n", strings.TrimSpace(sk.Name), skill.SourceLabel(sk.Scope))
+	if d := strings.TrimSpace(sk.Description); d != "" {
+		fmt.Fprintf(&b, "%s\n", d)
+	}
+	if path := strings.TrimSpace(sk.Path); path != "" {
+		fmt.Fprintf(&b, "文件：%s\n", path)
+	}
+	body := strings.TrimSpace(sk.Body)
+	if body == "" {
+		b.WriteString("\n（没有正文）")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "\n%s", body)
+	return strings.TrimRight(b.String(), "\n")
+}
+
 func compactSkillUserText(raw string) (string, bool) {
-	if !strings.Contains(raw, "请严格遵循以下技能规范") && !strings.Contains(raw, "<skill name=") {
+	if !strings.Contains(raw, "<skill name=") {
 		return "", false
 	}
-	name := ""
-	if i := strings.Index(raw, "《"); i >= 0 {
-		if j := strings.Index(raw[i+len("《"):], "》"); j >= 0 {
-			name = raw[i+len("《") : i+len("《")+j]
-		}
-	}
-	if name == "" {
-		const prefix = `<skill name="`
-		if i := strings.Index(raw, prefix); i >= 0 {
-			rest := raw[i+len(prefix):]
-			if j := strings.Index(rest, `"`); j >= 0 {
-				name = rest[:j]
+	sk := skill.Skill{}
+	const prefix = `<skill name="`
+	if i := strings.Index(raw, prefix); i >= 0 {
+		rest := raw[i+len(prefix):]
+		if j := strings.Index(rest, `"`); j >= 0 {
+			sk.Name = rest[:j]
+			rest = rest[j+1:]
+			if k := strings.Index(rest, ">"); k >= 0 {
+				rest = rest[k+1:]
+			}
+			if end := strings.Index(rest, "</skill>"); end >= 0 {
+				sk.Body = strings.TrimSpace(rest[:end])
 			}
 		}
 	}
-	if strings.TrimSpace(name) == "" {
-		name = "技能"
+	if strings.TrimSpace(sk.Name) == "" {
+		if i := strings.Index(raw, "《"); i >= 0 {
+			if j := strings.Index(raw[i+len("《"):], "》"); j >= 0 {
+				sk.Name = raw[i+len("《") : i+len("《")+j]
+			}
+		}
+	}
+	if strings.TrimSpace(sk.Name) == "" {
+		sk.Name = "技能"
 	}
 	extra := ""
 	if i := strings.Index(raw, "当前任务与补充上下文："); i >= 0 {
 		extra = strings.TrimSpace(raw[i+len("当前任务与补充上下文："):])
 	}
-	return compactSkillDisplay(name, extra, ""), true
+	return formatSkillUserDisplay(sk, extra, false), true
+}
+
+func skillDiscoveryHelp(externalOn bool) string {
+	var b strings.Builder
+	b.WriteString("未发现已安装技能。\n默认扫描目录（工作区 + 本应用）：\n")
+	b.WriteString("  工作区: .mad/skills/*/SKILL.md · .cursor/skills/*/SKILL.md · .claude/skills/*/SKILL.md · .agents/skills/*/SKILL.md\n")
+	b.WriteString("  本应用: 应用数据目录/skills · ~/.multi-agent-desktop/skills\n")
+	b.WriteString(skillSourceFootnote(externalOn))
+	return b.String()
+}
+
+func skillSourceFootnote(externalOn bool) string {
+	if externalOn {
+		return "来源含已选入的外部全局目录（~/.cursor/skills、~/.claude/skills、~/.agents/skills）。设 MAD_DISABLE_EXTERNAL_SKILLS=1 可关闭。"
+	}
+	return "其他工具的全局目录（~/.cursor/skills、~/.claude/skills、~/.agents/skills）默认不扫描。若要纳入，在配置里打开 importExternalSkills，或设置 MAD_ENABLE_EXTERNAL_SKILLS=1。"
+}
+
+func mcpDiscoveryHelp(externalOn bool) string {
+	var b strings.Builder
+	b.WriteString("当前未连接任何 MCP Server。\n默认读取：工作区 .mcp.json（及 .cursor/mcp.json）、本应用配置、~/.multi-agent-desktop/mcp.json（及 ~/.multi-agent-desktop/bin/*-mcp）。\n")
+	if externalOn {
+		b.WriteString("已选入其他工具的全局配置（~/.cursor/mcp.json、~/.claude.json、~/bin/*-mcp）。设 MAD_DISABLE_EXTERNAL_MCP=1 可关闭。")
+	} else {
+		b.WriteString("其他工具的全局配置（~/.cursor/mcp.json、~/.claude.json、~/bin/*-mcp）默认不导入。若要纳入，在配置里打开 importExternalMCP，或设置 MAD_ENABLE_EXTERNAL_MCP=1。")
+	}
+	return b.String()
+}
+
+func (m *cliModel) externalSkillsOn() bool {
+	if m == nil || m.mgr == nil {
+		return false
+	}
+	return m.mgr.ExternalSkills()
+}
+
+func (m *cliModel) externalMCPOn() bool {
+	if m == nil || m.mgr == nil {
+		return false
+	}
+	return m.mgr.ExternalMCP()
 }
 
 func visibleUserTranscript(raw string) string {
@@ -831,7 +929,7 @@ func (m *cliModel) cmdMCP() string {
 	sts := m.mgr.MCP().Status()
 	bySrv := m.mgr.MCP().ToolsByServer()
 	if len(sts) == 0 {
-		return "当前未连接任何 MCP Server。\n支持自动发现配置：.mcp.json · .cursor/mcp.json · ~/.cursor/mcp.json · ~/bin/*-mcp"
+		return mcpDiscoveryHelp(m.externalMCPOn())
 	}
 	sort.Slice(sts, func(i, j int) bool { return sts[i].Name < sts[j].Name })
 	var b strings.Builder

@@ -115,6 +115,35 @@ func TestToolOutputPhaseAppendsLive(t *testing.T) {
 	}
 }
 
+func TestLiveToolCellShowsStreamingOutput(t *testing.T) {
+	m := &cliModel{width: 80, height: 24, theme: clitui.DefaultTheme(), agentID: "a1", liveIdx: -1, thinkIdx: -1}
+	m.cells = []transcriptCell{{
+		kind:   cellTool,
+		callID: "c1",
+		tool:   "bash",
+		title:  "echo",
+		output: "hello from a running command\nsecond line\n",
+	}}
+	view := m.renderToolCell(m.cells[0], 72)
+	if !strings.Contains(view, "hello from a running command") {
+		t.Fatalf("运行中的命令应显示已有输出：\n%s", view)
+	}
+	if strings.Contains(view, "exit") && strings.Contains(view, "共") {
+		t.Fatalf("未结束时不应使用结束后的摘要：\n%s", view)
+	}
+}
+
+func TestLiveOutputTailKeepsLastLines(t *testing.T) {
+	in := "a\nb\nc\nd\ne\n"
+	got := liveOutputTail(in, 3)
+	if got != "c\nd\ne" {
+		t.Fatalf("got %q", got)
+	}
+	if liveOutputTail("", 3) != "" {
+		t.Fatal("empty")
+	}
+}
+
 func TestDoubaoBannerNoLongerIgnoresPermissionMode(t *testing.T) {
 	cwd := testWorkDir(t)
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})

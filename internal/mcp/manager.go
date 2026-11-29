@@ -180,6 +180,24 @@ func (m *Manager) Tools() int {
 	return len(m.tools)
 }
 
+// SchemaTokens 按实际工具名、说明和参数表估算 MCP 工具在请求里占用的 token。
+// est 通常是 llm.EstTokens。没有就绪工具时返回 0。
+func (m *Manager) SchemaTokens(est func(string) int) int {
+	if m == nil || est == nil {
+		return 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	total := 0
+	for _, t := range m.tools {
+		if t == nil {
+			continue
+		}
+		total += est(t.Name() + "\n" + t.Description() + "\n" + string(t.Schema()))
+	}
+	return total
+}
+
 // Status 返回每个 server 的状态快照。
 func (m *Manager) Status() []ServerStatus {
 	if m == nil {

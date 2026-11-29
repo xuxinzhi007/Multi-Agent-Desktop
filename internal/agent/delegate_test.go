@@ -319,21 +319,17 @@ func TestDelegateReadModeCreatesNoSessionOrWorktree(t *testing.T) {
 	if got := len(m.List()); got != 1 {
 		t.Fatalf("read 子任务不该进会话名单，实际 %d 个", got)
 	}
-	// 不落 agents.json：落盘文件里也只有父会话。
+	// 不落常驻存档：落盘里也只有父会话。
 	m.waitSaves()
 	if err := m.Save(); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(storePath)
+	persisted, err := ReadPersistedAgents(storePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var persisted []Agent
-	if err := json.Unmarshal(data, &persisted); err != nil {
-		t.Fatal(err)
-	}
 	if len(persisted) != 1 || persisted[0].ID != parent.ID {
-		t.Fatalf("agents.json 里不该出现临时会话：%+v", persisted)
+		t.Fatalf("存档里不该出现临时会话：%+v", persisted)
 	}
 	// 不开工作树：仓库旁边没有 .mad-worktrees 目录。
 	if _, err := os.Stat(filepath.Join(filepath.Dir(repo), ".mad-worktrees")); !os.IsNotExist(err) {
@@ -345,7 +341,7 @@ func TestDelegateReadModeCreatesNoSessionOrWorktree(t *testing.T) {
 func TestDelegateIsolatedModeSpawnsSessionAndWorktree(t *testing.T) {
 	repo := gitRepo(t)
 	m := newTestManager(t)
-	parent := m.Create("", "主会话", "工程师")
+	parent := m.Create("", "lead", "工程师")
 	if err := m.SetAgentWorkDir(parent.ID, repo); err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +355,7 @@ func TestDelegateIsolatedModeSpawnsSessionAndWorktree(t *testing.T) {
 	})
 
 	res := callDelegate(t, m, parent.ID, "", delegateInput("isolated",
-		map[string]string{"name": "改handler", "role": "后端", "task": "修改这个 handler，补一个参数"},
+		map[string]string{"name": "patch-handler", "role": "后端", "task": "修改这个 handler，补一个参数"},
 	))
 	if res.Status != tool.StatusOK {
 		t.Fatalf("isolated 子任务失败：%s", res.Content)
@@ -431,7 +427,7 @@ func TestReadOnlyRegistryWithholdsWriteTools(t *testing.T) {
 		names[s.Name] = true
 	}
 
-	for _, want := range []string{"read_file", "grep", "glob", "web_fetch"} {
+	for _, want := range []string{"read_file", "grep", "glob", "web_fetch", "web_search"} {
 		if !names[want] {
 			t.Fatalf("只读白名单应当包含 %s：%v", want, names)
 		}
@@ -481,5 +477,53 @@ func TestReadModeCancelledWithParent(t *testing.T) {
 	// 直接跑临时运行：取消的 ctx 必须让它退出。
 	if _, err := m.runTransientRead(ctx, parent.Snapshot(), spawnTask{Task: "分析"}, "临时"); err == nil {
 		t.Fatal("取消 ctx 下临时运行应当报错")
+	}
+}
+
+// mode=all 时 SetAgentWorkDir 就会先建一份工作树；isolated 不得再 Add 一次变成 -2。
+func TestDelegateIsolatedDoesNotDoubleCreateWhenModeAll(t *testing.T) {
+	repo := gitRepo(t)
+	m := newTestManager(t)
+	m.SetWorktreeMode("all")
+	parent := m.Create("", "主会话", "工程师")
+	if err := m.SetAgentWorkDir(parent.ID, repo); err != nil {
+		t.Fatal(err)
+	}
+	withChildBackend(t, "mock")
+	t.Cleanup(func() {
+		for _, a := range m.List() {
+			if sn := a.Snapshot(); sn.Worktree != "" {
+				_ = m.DisableWorktree(context.Background(), a.ID)
+			}
+		}
+	})
+
+	res := callDelegate(t, m, parent.ID, "", delegateInput("isolated",
+		map[string]string{"name": "改handler", "role": "后端", "task": "修改这个 handler，补一个参数"},
+	))
+	if res.Status != tool.StatusOK {
+		t.Fatalf("isolated 子任务失败：%s", res.Content)
+	}
+
+	var child *Agent
+	for _, a := range m.List() {
+		if a.ID == parent.ID {
+			continue
+		}
+		child = a
+	}
+	if child == nil {
+		t.Fatal("没有建出 isolated 子会话")
+	}
+	sn := child.Snapshot()
+	if sn.Worktree == "" || sn.WorktreeBranch == "" {
+		t.Fatalf("isolated 子会话应当有工作树：%+v", sn)
+	}
+	if strings.Contains(sn.WorktreeBranch, "-2") {
+		t.Fatalf("不应因 SetAgentWorkDir 已经建过再 Add 出 -2：%+v", sn)
+	}
+	// 主仓 + 父会话（mode=all）+ 子会话 = 3。
+	if n := gitWorktreeCount(t, repo); n != 3 {
+		t.Fatalf("应当是主仓 + 父会话工作树 + 子会话工作树，实际 %d", n)
 	}
 }

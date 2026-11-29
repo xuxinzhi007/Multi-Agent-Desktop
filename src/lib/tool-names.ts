@@ -23,6 +23,10 @@ const LABELS: Record<string, string> = {
   TodoWrite: '列计划',
   WebFetch: '抓网页',
   WebSearch: '联网搜索',
+  web_search: '联网搜索',
+  web_fetch: '抓网页',
+  memory_search: '检索日志',
+  changeset: '改动摘要',
 }
 
 export function toolLabel(name: string): string {

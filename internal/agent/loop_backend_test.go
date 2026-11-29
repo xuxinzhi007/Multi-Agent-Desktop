@@ -267,3 +267,60 @@ func TestLoopBackendUnreachableProviderFails(t *testing.T) {
 	v := a.Snapshot()
 	t.Fatalf("连不上 provider 时应报错，实际卡在 %q (queueLen=%d)", v.Status, v.QueueLen)
 }
+
+func TestLoopSystemPromptDoesNotSendCompactionToNotes(t *testing.T) {
+	static := loopSystemPromptStatic(identity{Name: "后端", ID: "a1"})
+	for _, banned := range []string{"要细节用 list_notes", "先 list_notes 查", "不确定项目约定、术语或以前的结论时", "用 memory_search 还原", "从记忆里找回"} {
+		if strings.Contains(static, banned) {
+			t.Fatalf("static prompt still treats notes or memory as recovered chat: %q in\n%s", banned, static)
+		}
+	}
+	if !strings.Contains(static, "不要把知识库或会话日志当成被压缩掉的对话") {
+		t.Fatalf("static prompt should say notes and session log are not compacted history:\n%s", static)
+	}
+	if !strings.Contains(static, "memory_search 检索的是会话日志") || !strings.Contains(static, "默认只查当前会话") {
+		t.Fatalf("static prompt should describe memory_search as a current-session log:\n%s", static)
+	}
+	if strings.Count(static, "长期记忆") != 0 && !strings.Contains(static, "不是长期记忆") {
+		t.Fatalf("static prompt still describes memory as a second brain:\n%s", static)
+	}
+}
+
+type briefFeed struct{ lines []string }
+
+func (b *briefFeed) Publish(string, string, string, string, string, string) {}
+func (b *briefFeed) Recent(string, string, int) []string                    { return b.lines }
+
+func TestLoopSystemOmitsDomainBriefAndUnattachedNotes(t *testing.T) {
+	m := newTestManager(t)
+	dir := t.TempDir()
+	m.SetFeed(&briefFeed{lines: []string{"- 别人记下的接口约定"}})
+	kb := &memNotes{items: []map[string]any{
+		{"id": "keep", "title": "已挂约定", "body": "只应注入这一条", "source": "manual"},
+		{"id": "noise", "title": "全库噪音", "body": "不应出现", "source": "auto"},
+	}}
+	m.SetKnowledge(kb)
+	a := m.Create("a1", "后端", "后端开发，关注 API、数据和服务实现")
+	if err := m.SetAgentWorkDir(a.ID, dir); err != nil {
+		t.Fatal(err)
+	}
+
+	empty := loopSystemForTurn(m, a, dir, a.Role, "看一下接口", nil, false, false)
+	if strings.Contains(empty, "这个领域里其他人记下的结论") || strings.Contains(empty, "别人记下的接口约定") {
+		t.Fatalf("domain brief should not be injected:\n%s", empty)
+	}
+	if strings.Contains(empty, "全库噪音") || strings.Contains(empty, "已挂约定") {
+		t.Fatalf("unattached library must not appear when nothing is pinned:\n%s", empty)
+	}
+
+	if err := m.AttachNote(a.ID, "keep"); err != nil {
+		t.Fatal(err)
+	}
+	pinned := loopSystemForTurn(m, a, dir, a.Role, "看一下接口", a.Snapshot().Knowledge, false, false)
+	if !strings.Contains(pinned, "已挂约定") {
+		t.Fatalf("attached note should appear in the catalog:\n%s", pinned)
+	}
+	if strings.Contains(pinned, "全库噪音") || strings.Contains(pinned, "这个领域里其他人记下的结论") {
+		t.Fatalf("should still omit unattached notes and domain brief:\n%s", pinned)
+	}
+}

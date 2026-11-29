@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -186,4 +187,97 @@ func TestAskAgentEmitsSubtaskProgressEvents(t *testing.T) {
 	if !sawName || !sawTask {
 		t.Fatalf("batch_start 应带上子智能体名字和任务：%+v", evs)
 	}
+}
+
+func TestAskAgentDoesNotRecreateWorktreeWhenAlreadyIsolated(t *testing.T) {
+	repo := gitRepo(t)
+	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	parent := m.Create("a", "甲", "r")
+	child := m.create("b", "乙", "r", parent.ID)
+	child.mu.Lock()
+	child.Backend = "mock"
+	child.mu.Unlock()
+	if err := m.SetAgentWorkDir(parent.ID, repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetAgentWorkDir(child.ID, repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.EnableWorktree(context.Background(), child.ID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.DisableWorktree(context.Background(), child.ID) })
+	before := child.Snapshot()
+	if before.Worktree == "" {
+		t.Fatal("显式隔离应当已经建好工作树")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	res := (&askAgentTool{m: m, fromID: parent.ID}).Execute(ctx, []byte(`{"name":"乙","task":"看一下这段"}`))
+	if res.Status != tool.StatusOK {
+		t.Fatalf("status=%s content=%s", res.Status, res.Content)
+	}
+	after := child.Snapshot()
+	if after.Worktree != before.Worktree || after.WorktreeBranch != before.WorktreeBranch {
+		t.Fatalf("不该拆掉已有工作树再重建：before=%+v after=%+v", before, after)
+	}
+	if n := gitWorktreeCount(t, repo); n != 2 {
+		t.Fatalf("应当只有主仓 + 一份工作树，实际 %d", n)
+	}
+}
+
+func TestCreateAgentWithTaskKeepsSingleWorktreeWhenModeAll(t *testing.T) {
+	repo := gitRepo(t)
+	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	m.SetWorktreeMode("all")
+	parent := m.Create("a", "lead", "r")
+	if err := m.SetAgentWorkDir(parent.ID, repo); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for _, a := range m.List() {
+			if a.Snapshot().Worktree != "" {
+				_ = m.DisableWorktree(context.Background(), a.ID)
+			}
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res := (&createAgentTool{m: m, fromID: parent.ID}).Execute(ctx, []byte(`{"name":"helper","role":"审查","task":"看一下"}`))
+	if !strings.Contains(res.Content, "已创建") {
+		t.Fatalf("content=%s", res.Content)
+	}
+	child, err := m.FindByName("helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sn := child.Snapshot()
+	if sn.Worktree == "" || sn.WorktreeBranch == "" {
+		t.Fatalf("mode=all 应当给子会话建一份工作树：%+v", sn)
+	}
+	if sn.WorktreeBranch != "mad/helper" {
+		t.Fatalf("create_agent+task 应保留第一份工作树，不该建成 mad/helper-2：%+v", sn)
+	}
+	// 父会话在 mode=all 下也会有一份，再加上子会话，一共 3 份检出（含主仓）。
+	if n := gitWorktreeCount(t, repo); n != 3 {
+		t.Fatalf("应当是主仓 + 父会话工作树 + 子会话工作树，实际 %d", n)
+	}
+}
+
+func gitWorktreeCount(t *testing.T, repo string) int {
+	t.Helper()
+	cmd := exec.Command("git", "-C", repo, "worktree", "list", "--porcelain")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git worktree list: %v (%s)", err, out)
+	}
+	n := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "worktree ") {
+			n++
+		}
+	}
+	return n
 }

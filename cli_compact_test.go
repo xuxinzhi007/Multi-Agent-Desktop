@@ -13,6 +13,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/knowledge"
 	"multi-agent-desktop/internal/llm"
 )
 
@@ -303,5 +304,53 @@ func TestCLIContextExplainsWhatIsSent(t *testing.T) {
 	}
 	if m.ctxStats.Messages >= before {
 		t.Fatalf("压缩后状态栏的消息数没有更新：%d", m.ctxStats.Messages)
+	}
+}
+
+func TestCLIContextShowsInjectedNotes(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	kb := knowledge.NewMemoryStore()
+	note, err := kb.Upsert(knowledge.Note{ID: "keep", Title: "已挂约定", Body: "只应出现在 /context", Source: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kb.Upsert(knowledge.Note{ID: "noise", Title: "全库噪音", Body: "不应出现", Source: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.SetKnowledge(&knowledgeProvider{store: kb})
+	m := readyCLIModel(t, mgr, testWorkDir(t))
+	out := m.cmdContext()
+	if !strings.Contains(out, "本轮注入笔记") || !strings.Contains(out, "无") {
+		t.Fatalf("with no attachments /context should say none were injected:\n%s", out)
+	}
+	if strings.Contains(out, "已挂约定") || strings.Contains(out, "全库噪音") {
+		t.Fatalf("unattached notes should not appear:\n%s", out)
+	}
+	if err := mgr.AttachNote(m.agentID, note.ID); err != nil {
+		t.Fatal(err)
+	}
+	out = m.cmdContext()
+	if !strings.Contains(out, "本轮注入笔记") || !strings.Contains(out, "1 条") || !strings.Contains(out, "已挂约定") {
+		t.Fatalf("/context should list this turn's injected titles:\n%s", out)
+	}
+	if strings.Contains(out, "全库噪音") {
+		t.Fatalf("/context must not list unattached notes:\n%s", out)
+	}
+}
+
+func TestCLIContextShowsSessionLogNotInjected(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
+	out := m.cmdContext()
+	if !strings.Contains(out, "会话日志") || !strings.Contains(out, "不自动注入") {
+		t.Fatalf("/context should say the session log is not auto-injected:\n%s", out)
+	}
+	if !strings.Contains(out, "memory_search") || !strings.Contains(out, "本会话") {
+		t.Fatalf("/context should say memory_search defaults to this session:\n%s", out)
+	}
+	if strings.Contains(out, "长期记忆") || strings.Contains(out, "以前的结论") {
+		t.Fatalf("/context still describes memory as a second brain:\n%s", out)
 	}
 }

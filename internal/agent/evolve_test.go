@@ -7,7 +7,7 @@ import (
 	"multi-agent-desktop/internal/llm"
 )
 
-func TestEvolveRenamesWhenDomainShifts(t *testing.T) {
+func TestEvolveDoesNotRewriteIdentity(t *testing.T) {
 	var said string
 	m := NewManager(llm.Config{}, func(event string, data any) {
 		if event != "agent.message" {
@@ -27,24 +27,24 @@ func TestEvolveRenamesWhenDomainShifts(t *testing.T) {
 	}
 	evolveProfile(m, a, msgs)
 	sn := a.Snapshot()
-	if sn.Name != "后端 9" {
-		t.Fatalf("name=%q", sn.Name)
+	if sn.Name != "前端 9" {
+		t.Fatalf("name=%q, want unchanged", sn.Name)
 	}
-	if !strings.Contains(sn.Role, "后端") {
-		t.Fatalf("role=%q", sn.Role)
+	if !strings.Contains(sn.Role, "前端") {
+		t.Fatalf("role=%q, want unchanged frontend bio", sn.Role)
 	}
-	if !strings.Contains(said, "后端 9") || !strings.Contains(said, "前端 9") {
-		t.Fatalf("notice=%q", said)
+	if said != "" {
+		t.Fatalf("should not append a system-looking assistant message: %q", said)
 	}
-	if len(kb.items) != 1 {
-		t.Fatalf("notes=%v", kb.items)
+	if len(kb.items) != 0 {
+		t.Fatalf("should not write specialty notes: %v", kb.items)
 	}
-	if len(sn.Knowledge) != 1 {
-		t.Fatalf("knowledge=%v", sn.Knowledge)
+	if len(sn.Knowledge) != 0 {
+		t.Fatalf("should not auto-attach notes: %v", sn.Knowledge)
 	}
 }
 
-func TestEvolveKeepsCustomName(t *testing.T) {
+func TestEvolveKeepsCustomNameAndRole(t *testing.T) {
 	m := NewManager(llm.Config{}, func(string, any) {})
 	a := m.Create("a", "sna'", "通用开发助手")
 	msgs := []llm.Message{
@@ -57,12 +57,12 @@ func TestEvolveKeepsCustomName(t *testing.T) {
 	if sn.Name != "sna'" {
 		t.Fatalf("name=%q", sn.Name)
 	}
-	if !strings.Contains(sn.Role, "后端") {
-		t.Fatalf("role=%q", sn.Role)
+	if sn.Role != "通用开发助手" {
+		t.Fatalf("role=%q, want unchanged", sn.Role)
 	}
 }
 
-func TestEvolveWaitsForAPattern(t *testing.T) {
+func TestEvolveWaitsForAPatternStillDoesNotRewrite(t *testing.T) {
 	m := NewManager(llm.Config{}, func(string, any) {})
 	a := m.Create("a", "前端 5", "前端开发，关注界面")
 	evolveProfile(m, a, []llm.Message{

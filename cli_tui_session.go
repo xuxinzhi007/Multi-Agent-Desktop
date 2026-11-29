@@ -85,6 +85,7 @@ func (m *cliModel) cmdResume(arg string) string {
 	m.liveIdx = -1
 	m.thinkIdx = -1
 	m.approvals = m.approvals.Clear()
+	m.loadPendingApprovals()
 	note := ""
 	orig := target.EffectiveWorkDir(m.mgr)
 	if orig != "" && !validDir(orig) {
@@ -120,6 +121,13 @@ func (m *cliModel) cmdSession() string {
 	fmt.Fprintf(&b, "%s  (%s)\n主目录  %s\n", sn.Name, sn.ID, shortPath(a.EffectiveWorkDir(m.mgr)))
 	if extra := a.EffectiveExtraDirs(); len(extra) > 0 {
 		fmt.Fprintf(&b, "附加根  %s\n", strings.Join(extra, ", "))
+	}
+	if sn.Worktree != "" {
+		fmt.Fprintf(&b, "工作树  已隔离  %s（%s）；/worktree merge 合回，/worktree discard 丢弃\n", sn.WorktreeBranch, shortPath(sn.Worktree))
+	} else if n := len(isolatedChildren(m.mgr, sn.ID)); n > 0 {
+		fmt.Fprintf(&b, "工作树  本会话未隔离；有 %d 个已隔离的子会话，见 /worktree\n", n)
+	} else {
+		b.WriteString("工作树  未隔离，与仓库共用检出\n")
 	}
 	fmt.Fprintf(&b, "模型    %s\n审批    %s\n状态    %s", model, mode, sn.Status)
 	return b.String()

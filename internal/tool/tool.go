@@ -139,8 +139,9 @@ type Registry struct {
 	// ObservDir 是观察原文的目录（会话数据目录）。非空时，被截断的输出会先
 	// 原样落盘，模型之后能用 restore_observation 取回。空则退回「裁了就没了」。
 	ObservDir string
-	// Timeout 是单次工具执行的可选硬上限。0 表示不再额外加帽，
-	// 只跟父 ctx（用户取消 / 停止这一轮）走；长命令不会被默认秒数杀掉。
+	// Timeout 是单次工具执行的可选硬上限。0 表示注册表不再额外加帽，
+	// 只跟父 ctx（用户取消 / 停止这一轮）走。bash 自己另有默认命令超时，
+	// 见 proc.DefaultTimeout，不会因为这里是 0 就一直挂着。
 	Timeout time.Duration
 }
 
@@ -157,7 +158,8 @@ type seenEntry struct {
 
 const (
 	DefaultMaxResultBytes = 8 << 10 // 8KB
-	// DefaultTimeout 留给想显式加帽的调用方。注册表默认不再套这个上限。
+	// DefaultTimeout 与命令默认超时（proc.DefaultTimeout）同值，
+	// 留给想给注册表显式加帽的调用方。注册表本身默认不再套这个上限。
 	DefaultTimeout = 120 * time.Second
 	// repeatLimit 是同一调用允许连续出现的次数。超过即拦截。
 	repeatLimit = 3

@@ -101,3 +101,81 @@ func (m *Manager) disableWorktreeQuiet(id string) {
 	defer cancel()
 	_ = m.DisableWorktree(ctx, id)
 }
+
+// MergeWorktree 把这个会话的隔离工作树合回主仓当前分支。
+// 成功后删除工作树目录和 mad/ 分支，会话回到原来的共享目录。
+// 冲突或任一侧不干净时失败，主仓保持合并前状态，隔离也不解除。
+func (m *Manager) MergeWorktree(ctx context.Context, id string) (worktree.MergeResult, error) {
+	info, ok := m.WorktreeInfo(id)
+	if !ok {
+		return worktree.MergeResult{}, fmt.Errorf("这个会话没有隔离工作树，无需合回")
+	}
+	res, err := worktree.Merge(ctx, info.Path)
+	if err != nil {
+		return res, err
+	}
+	cleanErr := worktree.CleanupMerged(ctx, info)
+	if unbindErr := m.unbindWorktree(id); unbindErr != nil && cleanErr == nil {
+		cleanErr = unbindErr
+	}
+	if cleanErr != nil {
+		return res, fmt.Errorf("已把 %s 合进 %s，但清理工作树失败：%w", res.Branch, res.Into, cleanErr)
+	}
+	return res, nil
+}
+
+// DiscardWorktree 丢掉这个会话的隔离工作树：删除目录和 mad/ 分支。
+// 未合回的提交与未提交改动都会丢失；主仓不受影响。会话回到原来的共享目录。
+func (m *Manager) DiscardWorktree(ctx context.Context, id string) error {
+	info, ok := m.WorktreeInfo(id)
+	if !ok {
+		return fmt.Errorf("这个会话没有隔离工作树")
+	}
+	discardErr := worktree.Discard(ctx, info)
+	unbindErr := m.unbindWorktree(id)
+	if discardErr != nil {
+		if unbindErr != nil {
+			return fmt.Errorf("%w；会话也未能回到原目录：%v", discardErr, unbindErr)
+		}
+		return discardErr
+	}
+	return unbindErr
+}
+
+// WorktreeStatus 返回会话隔离工作树的状况。没有隔离时 ok 为 false。
+func (m *Manager) WorktreeStatus(ctx context.Context, id string) (worktree.Status, bool, error) {
+	info, ok := m.WorktreeInfo(id)
+	if !ok {
+		return worktree.Status{}, false, nil
+	}
+	st, err := worktree.Inspect(ctx, info.Path)
+	if err != nil {
+		// 目录可能已被手动删掉，仍把已记录的身份交回去。
+		st = worktree.Status{Repo: info.Repo, Path: info.Path, Branch: info.Branch}
+		return st, true, err
+	}
+	return st, true, nil
+}
+
+// unbindWorktree 只清会话上的工作树字段并回到原目录，不再碰磁盘。
+// 合回/丢弃已经负责删目录和分支；这里只改绑定，避免再跑一次 Remove 留下半截状态。
+func (m *Manager) unbindWorktree(id string) error {
+	a, ok := m.Get(id)
+	if !ok {
+		return fmt.Errorf("agent %s not found", id)
+	}
+	a.mu.Lock()
+	from := a.WorktreeFrom
+	if from == "" {
+		from = a.WorktreeRepo
+	}
+	a.WorkDir = from
+	a.Worktree = ""
+	a.WorktreeBranch = ""
+	a.WorktreeRepo = ""
+	a.WorktreeFrom = ""
+	a.mu.Unlock()
+	m.emit("agent.config", a.viewMap())
+	m.goSave()
+	return nil
+}

@@ -83,14 +83,15 @@ func TestBashNonZeroExitIsResultNotError(t *testing.T) {
 // 超时必须杀掉整组进程 —— 否则 sh -c 派生的子进程会继续持有管道，
 // 上层永远等不到结束。这就是「停止按钮没反应」的根因。
 func TestBashTimeoutKillsProcessGroup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("进程组语义不同")
-	}
 	b := &Bash{WorkDir: tmpDir(t), Timeout: 300 * time.Millisecond}
 
 	start := time.Now()
-	// 子进程 sleep 30 秒；如果只 kill 直接子进程，这里会挂住
-	res := invoke(t, b, `{"command":"sleep 30 & sleep 30"}`)
+	// 子进程再睡 30 秒；如果只 kill 直接子进程，这里会挂住。
+	cmd := "sleep 30 & sleep 30"
+	if runtime.GOOS == "windows" {
+		cmd = "Start-Process -NoNewWindow powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 30'; Start-Sleep -Seconds 30"
+	}
+	res := invoke(t, b, commandJSON(t, cmd))
 	elapsed := time.Since(start)
 
 	if res.Status != tool.StatusTimeout {
@@ -102,11 +103,12 @@ func TestBashTimeoutKillsProcessGroup(t *testing.T) {
 }
 
 func TestBashTimeoutIsNotExitMinusOne(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("进程组语义不同")
-	}
 	b := &Bash{WorkDir: tmpDir(t), Timeout: 300 * time.Millisecond}
-	res := invoke(t, b, `{"command":"sleep 30"}`)
+	cmd := "sleep 30"
+	if runtime.GOOS == "windows" {
+		cmd = "Start-Sleep -Seconds 30"
+	}
+	res := invoke(t, b, commandJSON(t, cmd))
 	if res.Status != tool.StatusTimeout {
 		t.Fatalf("status = %q", res.Status)
 	}
@@ -248,8 +250,8 @@ func TestRegisterAllBuiltin(t *testing.T) {
 	r := tool.NewRegistry()
 	Register(r, tmpDir(t))
 	specs := r.Specs()
-	if len(specs) != 13 {
-		t.Fatalf("got %d tools, want 13", len(specs))
+	if len(specs) != 14 {
+		t.Fatalf("got %d tools, want 14", len(specs))
 	}
 	names := map[string]bool{}
 	for _, s := range specs {
@@ -265,6 +267,7 @@ func TestRegisterAllBuiltin(t *testing.T) {
 		// 上下文预算：折叠掉的工具输出从这里按 call_id 取回
 		"restore_observation",
 		"web_fetch",
+		"web_search",
 	} {
 		if !names[want] {
 			t.Fatalf("missing tool %q", want)
@@ -315,14 +318,15 @@ func TestRegistryIntegrationInvalidArgs(t *testing.T) {
 }
 
 func TestBashCancelIsStoppedNotTimeout(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("进程组语义不同")
-	}
 	b := &Bash{WorkDir: tmpDir(t), Timeout: 30 * time.Second}
 	ctx, cancel := context.WithCancel(context.Background())
+	cmd := "sleep 30"
+	if runtime.GOOS == "windows" {
+		cmd = "Start-Sleep -Seconds 30"
+	}
 	done := make(chan tool.Result, 1)
 	go func() {
-		done <- b.Execute(ctx, json.RawMessage(`{"command":"sleep 30"}`))
+		done <- b.Execute(ctx, json.RawMessage(commandJSON(t, cmd)))
 	}()
 	time.Sleep(200 * time.Millisecond)
 	cancel()
@@ -332,5 +336,44 @@ func TestBashCancelIsStoppedNotTimeout(t *testing.T) {
 	}
 	if !strings.Contains(res.Content, "已停止") || strings.Contains(res.Content, "超时") {
 		t.Fatalf("content = %q", res.Content)
+	}
+}
+
+func TestBashMarksWroteCodeWhenItEditsGoFile(t *testing.T) {
+	dir := tmpDir(t)
+	runGit(t, dir, "init", "-q")
+	runGit(t, dir, "config", "user.email", "t@example.com")
+	runGit(t, dir, "config", "user.name", "t")
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644)
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-qm", "init")
+
+	b := &Bash{WorkDir: dir}
+	// 只读命令不应标脏。
+	res := invoke(t, b, commandJSON(t, "echo hello"))
+	if res.Meta.WroteCode {
+		t.Fatalf("echo 不应标 WroteCode：%+v", res.Meta)
+	}
+
+	writeCmd := `printf 'package main\n\nvar X = 1\n' > main.go`
+	if runtime.GOOS == "windows" {
+		writeCmd = "Set-Content -Path main.go -Value \"package main`nvar X = 1`n\" -NoNewline"
+	}
+	res = invoke(t, b, commandJSON(t, writeCmd))
+	if res.Status != tool.StatusOK {
+		t.Fatalf("write status=%s content=%s", res.Status, res.Content)
+	}
+	if !res.Meta.WroteCode {
+		t.Fatalf("shell 改了 .go 文件应标 WroteCode")
+	}
+
+	// 对已经脏的文件再改一次，也要能看出来（不能只比路径集合）。
+	writeCmd = `printf 'package main\n\nvar X = 2\n' > main.go`
+	if runtime.GOOS == "windows" {
+		writeCmd = "Set-Content -Path main.go -Value \"package main`nvar X = 2`n\" -NoNewline"
+	}
+	res = invoke(t, b, commandJSON(t, writeCmd))
+	if !res.Meta.WroteCode {
+		t.Fatalf("对已脏的代码文件再写入也应标 WroteCode")
 	}
 }

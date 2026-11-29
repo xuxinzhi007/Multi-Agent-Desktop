@@ -20,6 +20,8 @@ type ApprovalReq struct {
 	AgentName string
 	// AgentFrom 是给用户看的申请方，例如「当前会话」或「子智能体「data-workflow 阅读」」。
 	AgentFrom string
+	// Why 说明为什么现在要问。
+	Why string
 }
 
 type ApprovalChoice struct {
@@ -54,6 +56,24 @@ func (a ApprovalBar) Current() (ApprovalReq, bool) {
 		return ApprovalReq{}, false
 	}
 	return a.queue[0], true
+}
+
+func (a ApprovalBar) Queue() []ApprovalReq {
+	out := make([]ApprovalReq, len(a.queue))
+	copy(out, a.queue)
+	return out
+}
+
+func (a ApprovalBar) Has(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, q := range a.queue {
+		if q.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (a ApprovalBar) Enqueue(req ApprovalReq) ApprovalBar {
@@ -94,12 +114,16 @@ func (a ApprovalBar) Clear() ApprovalBar {
 }
 
 func (a ApprovalBar) options() []ApprovalChoice {
-	return []ApprovalChoice{
+	opts := []ApprovalChoice{
 		{Allow: true, Remember: false, Label: "y 允许本次"},
 		{Allow: true, Remember: true, Label: "a 本会话记住"},
-		{Allow: true, Project: true, Label: "p 本项目总是允许"},
-		{Allow: false, Remember: false, Label: "n 拒绝"},
 	}
+	// 没有工作区根时写入项目清单会是空操作，这时不要摆出「本项目总是允许」。
+	if len(a.queue) > 0 && strings.TrimSpace(a.queue[0].Root) != "" {
+		opts = append(opts, ApprovalChoice{Allow: true, Project: true, Label: "p 本项目总是允许"})
+	}
+	opts = append(opts, ApprovalChoice{Allow: false, Remember: false, Label: "n 拒绝"})
+	return opts
 }
 
 func (a ApprovalBar) HandleKey(msg tea.KeyMsg) (ApprovalBar, *ApprovalChoice, bool) {
@@ -129,19 +153,17 @@ func (a ApprovalBar) HandleKey(msg tea.KeyMsg) (ApprovalBar, *ApprovalChoice, bo
 		c := opts[a.cursor]
 		return a, &c, true
 	case tea.KeyRunes:
-		switch strings.ToLower(strings.TrimSpace(string(msg.Runes))) {
-		case "y", "1":
-			c := opts[0]
-			return a, &c, true
-		case "a", "2":
-			c := opts[1]
-			return a, &c, true
-		case "p", "3":
-			c := opts[2]
-			return a, &c, true
-		case "n", "4":
-			c := opts[3]
-			return a, &c, true
+		key := strings.ToLower(strings.TrimSpace(string(msg.Runes)))
+		for i, opt := range opts {
+			num := fmt.Sprintf("%d", i+1)
+			letter := ""
+			if fields := strings.Fields(opt.Label); len(fields) > 0 {
+				letter = strings.ToLower(fields[0])
+			}
+			if key == num || (letter != "" && key == letter) {
+				c := opt
+				return a, &c, true
+			}
 		}
 	}
 	return a, nil, true
@@ -184,6 +206,9 @@ func (a ApprovalBar) View() string {
 	body = append(body, a.theme.Warn.Render(FitWidth(head, innerW)))
 	if who := approvalRequesterLabel(cur); who != "" {
 		body = append(body, a.theme.Accent.Render(FitWidth("   申请方："+who, innerW)))
+	}
+	if why := strings.TrimSpace(cur.Why); why != "" {
+		body = append(body, a.theme.Muted.Render(FitWidth("   "+why, innerW)))
 	}
 	if detail := strings.TrimSpace(cur.Detail); detail != "" {
 		for i, ln := range strings.Split(detail, "\n") {

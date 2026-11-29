@@ -181,14 +181,20 @@ func (m *Manager) noteWriteCheckpoint(a *Agent, toolName string, paths []string)
 	}
 }
 
-// SessionFileDiff 是本会话文件工具改过的内容对比（相对第一次改之前的原文）。
+// SessionFileChange 是本会话文件工具改过的一个文件（相对第一次改之前）。
+type SessionFileChange struct {
+	Path string
+	Diff string
+}
+
+// SessionFileChanges 列出本会话文件工具改过、且现在仍与检查点不同的文件。
 // 不依赖 git，没有仓库也能看。
-func (m *Manager) SessionFileDiff(id string) (string, error) {
+func (m *Manager) SessionFileChanges(id string) ([]SessionFileChange, error) {
 	if m == nil {
-		return "", fmt.Errorf("没有会话内核")
+		return nil, fmt.Errorf("没有会话内核")
 	}
 	if _, ok := m.Get(id); !ok {
-		return "", fmt.Errorf("会话不存在")
+		return nil, fmt.Errorf("会话不存在")
 	}
 	m.cpsMu.Lock()
 	cp := m.cps[id]
@@ -200,7 +206,7 @@ func (m *Manager) SessionFileDiff(id string) (string, error) {
 	}
 	m.cpsMu.Unlock()
 	if len(files) == 0 {
-		return "", nil
+		return nil, nil
 	}
 	// 稳定顺序
 	for i := 0; i < len(files); i++ {
@@ -210,8 +216,7 @@ func (m *Manager) SessionFileDiff(id string) (string, error) {
 			}
 		}
 	}
-	var b strings.Builder
-	wrote := 0
+	var out []SessionFileChange
 	for _, o := range files {
 		var now []byte
 		exist := false
@@ -238,14 +243,27 @@ func (m *Manager) SessionFileDiff(id string) (string, error) {
 		if strings.TrimSpace(body) == "" {
 			continue
 		}
-		if wrote > 0 {
+		out = append(out, SessionFileChange{Path: name, Diff: body})
+	}
+	return out, nil
+}
+
+// SessionFileDiff 是本会话文件工具改过的内容对比（相对第一次改之前的原文）。
+// 不依赖 git，没有仓库也能看。供 CLI /diff 与检查器共用同一份检查点数据。
+func (m *Manager) SessionFileDiff(id string) (string, error) {
+	files, err := m.SessionFileChanges(id)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for i, f := range files {
+		if i > 0 {
 			b.WriteByte('\n')
 		}
-		b.WriteString(body)
-		if !strings.HasSuffix(body, "\n") {
+		b.WriteString(f.Diff)
+		if !strings.HasSuffix(f.Diff, "\n") {
 			b.WriteByte('\n')
 		}
-		wrote++
 	}
 	return b.String(), nil
 }

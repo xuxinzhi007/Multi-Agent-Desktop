@@ -145,6 +145,15 @@ export interface AgentView {
   ctxCovered?: number;
 }
 
+/** ApprovalDone 是一张审批卡已经有结果。 */
+export interface ApprovalDone {
+  id: string;
+  allow: boolean;
+  remember?: boolean;
+  project?: boolean;
+  reason?: string;
+}
+
 /** ApprovalView 是一张等待用户决定的写操作卡片。 */
 export interface ApprovalView {
   id: string;
@@ -159,6 +168,12 @@ export interface ApprovalView {
   root?: string;
   /** Sig 是 bash 的命令族签名；文件工具为空。 */
   sig?: string;
+  /** Why 说明为什么现在要问（当前权限档 + 这次为什么不能自动放行）。 */
+  why?: string;
+  /** RootAgentID / RootAgentName 是申请方所属的根会话；子会话申请时与 AgentID 不同。 */
+  rootAgentId?: string;
+  rootAgentName?: string;
+  parentId?: string;
 }
 
 export interface Block {
@@ -374,6 +389,10 @@ export interface GatewayApprovalView {
   detail: string;
   diff?: string;
   createdAt: number;
+  why?: string;
+  rootAgentId?: string;
+  rootAgentName?: string;
+  parentId?: string;
 }
 
 /** GatewayBindingView 是外部渠道会话与本地 Agent 绑定的前端视图。 */
@@ -452,7 +471,7 @@ export interface Media {
   name?: string;
 }
 
-/** MemoryItemView 是合并检索后的单条记忆视图。 */
+/** MemoryItemView 是合并检索后的单条日志视图。 */
 export interface MemoryItemView {
   id: number;
   /** message | note | fact */
@@ -475,7 +494,7 @@ export interface MemoryNoteView {
   updatedAt: number;
 }
 
-/** MemoryStatusView 是记忆库状态卡的数据视图。 */
+/** MemoryStatusView 是会话日志库状态卡的数据视图。 */
 export interface MemoryStatusView {
   available: boolean;
   path: string;
@@ -503,6 +522,8 @@ export interface MessageEvent {
   message: Message;
   tokensIn?: number;
   tokensOut?: number;
+  /** Aside 表示这是主任务还在跑时对旁问的单独回答，不能当成这一轮已经结束。 */
+  aside?: boolean;
 }
 
 /**
@@ -632,6 +653,7 @@ export interface Result {
   stderr: string;
   exitCode: number;
   timedOut?: boolean;
+  canceled?: boolean;
 }
 
 export interface Room {
@@ -657,10 +679,51 @@ export interface ServerStatus {
   startedAt?: number;
 }
 
+/** SessionChangeFile 是检查器「改动」页里的一个文件。 */
+export interface SessionChangeFile {
+  path: string;
+  source: string;
+  status: string;
+  staged?: boolean;
+  untracked?: boolean;
+  binary?: boolean;
+  add?: number;
+  del?: number;
+  diff?: string;
+  truncated?: boolean;
+}
+
+/**
+ * SessionChangesView 是某个会话当前工作区的改动快照。
+ * 与 CLI /diff 共用 Manager.SessionWorkspaceChanges：git 未提交改动看会话自己的检出，
+ * 本会话文件工具检查点补上未出现在 git 列表里的文件。
+ */
+export interface SessionChangesView {
+  agentId: string;
+  workDir: string;
+  branch?: string;
+  isGit: boolean;
+  isolated: boolean;
+  worktree?: string;
+  worktreeBranch?: string;
+  sharedCheckout: boolean;
+  shellWarn: boolean;
+  noWorkDir: boolean;
+  emptyReason?: string;
+  files: SessionChangeFile[];
+}
+
 /** ShellEvent 是命令开始。 */
 export interface ShellEvent {
   agentId: string;
   command: string;
+}
+
+/** ShellOutputEvent 是命令还在跑时的一段 stdout/stderr。 */
+export interface ShellOutputEvent {
+  agentId: string;
+  command: string;
+  chunk: string;
 }
 
 /** ShellRequest 是一次 shell 执行。 */
@@ -682,6 +745,9 @@ export interface SkillView {
   name: string;
   description: string;
   body?: string;
+  scope?: string;
+  source?: string;
+  path?: string;
   updatedAt: number;
 }
 
@@ -691,6 +757,13 @@ export interface StatusEvent {
   status: string;
   /** Busy 非空时，这个会话正在该群里回答。 */
   busy?: string;
+}
+
+/** SteerEvent 是用户在一轮还在跑时插话后立刻可见的回应：停下、接管或旁边先答一句。 */
+export interface SteerEvent {
+  id: string;
+  intent: string;
+  text: string;
 }
 
 /** SupervisorRequest 是新建「自动拆任务」会话的参数。 */
@@ -739,6 +812,18 @@ export interface WorkDirEvent {
   dir: string;
 }
 
+/** WorktreeOpResult 是合回或丢弃一次隔离工作树的结果。 */
+export interface WorktreeOpResult {
+  agent: AgentView;
+  action: string;
+  message: string;
+  merged?: boolean;
+  fastForward?: boolean;
+  branch?: string;
+  into?: string;
+  conflicts?: string[];
+}
+
 // ---- Services ----
 
 /**
@@ -767,7 +852,7 @@ export const API = {
   agentMessagesBefore(id: string, before: number, limit: number): Promise<Message[]> {
     return call("API.AgentMessagesBefore", id, before, limit);
   },
-  /** AgentPermission 返回这个会话的权限模式：ask / auto / readonly。 */
+  /** AgentPermission 返回这个会话的权限模式：ask / auto / full / readonly / plan。 */
   agentPermission(agentID: string): Promise<string> {
     return call("API.AgentPermission", agentID);
   },
@@ -782,8 +867,15 @@ export const API = {
     return call("API.AgentStates");
   },
   /**
-   * AttachNoteToAgent 把一条笔记作为 system message 注入指定会话，
-   * 后续对话会把它作为上下文。返回更新后的会话视图。
+   * ApplyProjectApproval 允许本次，并写入「本项目总是允许」（project-allow.json）。
+   * 没有工作区根时，审批中心仍会放行这一次，但不会写入项目清单。
+   */
+  applyProjectApproval(id: string): Promise<void> {
+    return call("API.ApplyProjectApproval", id);
+  },
+  /**
+   * AttachNoteToAgent 把一条笔记挂到指定会话。之后各轮的系统提示只带已挂上的目录。
+   * 返回更新后的会话视图。
    */
   attachNoteToAgent(noteId: string, agentId: string): Promise<AgentView> {
     return call("API.AttachNoteToAgent", noteId, agentId);
@@ -832,7 +924,11 @@ export const API = {
   createSupervisor(req: SupervisorRequest): Promise<AgentView> {
     return call("API.CreateSupervisor", req);
   },
-  /** DecideApproval 是审批卡上的那一下。remember 表示本会话对这个工具以后放行。 */
+  /**
+   * DecideApproval 是审批卡上的那一下。remember 表示本会话对这个工具以后放行。
+   * 「本会话允许」的落盘由审批中心按段交给 Manager.RememberTool，这里不再
+   * 用卡片上的拼接签名另记一份，避免复合命令重启后对不上。
+   */
   decideApproval(id: string, allow: boolean, remember: boolean): Promise<void> {
     return call("API.DecideApproval", id, allow, remember);
   },
@@ -866,6 +962,13 @@ export const API = {
    */
   diagnose(): Promise<Diagnostics> {
     return call("API.Diagnose");
+  },
+  /**
+   * DiscardAgentWorktree 丢掉这个会话的隔离工作树和 mad/ 分支。
+   * 未合回的提交与未提交改动都会丢失；主仓不受影响。
+   */
+  discardAgentWorktree(agentId: string): Promise<WorktreeOpResult> {
+    return call("API.DiscardAgentWorktree", agentId);
   },
   /**
    * FeishuMedia 下载一条消息里的图片，返回可以直接放进 img 的 data URL。
@@ -1001,9 +1104,12 @@ export const API = {
   listProviderEndpoints(): Promise<ProviderEndpoint[]> {
     return call("API.ListProviderEndpoints");
   },
-  /** ListSkills 返回全部技能（不含正文）和它们所在的目录。 */
-  listSkills(): Promise<SkillView[]> {
-    return call("API.ListSkills");
+  /**
+   * ListSkills 返回当前工作区可见的全部技能（不含正文），并标明来源。
+   * agentID 非空时按该会话的工作目录扫描；否则用应用默认工作目录。
+   */
+  listSkills(agentID: string): Promise<SkillView[]> {
+    return call("API.ListSkills", agentID);
   },
   /** LoginQoder 用 Qoder 自己的浏览器授权。本机已经登录过就直接用，否则打开浏览器等用户确认。 */
   loginQoder(): Promise<ProviderEndpoint> {
@@ -1030,11 +1136,11 @@ export const API = {
   memoryNotes(limit: number): Promise<MemoryNoteView[]> {
     return call("API.MemoryNotes", limit);
   },
-  /** MemoryRecent 返回最近的记忆，空查询走合并检索的最近记录。 */
+  /** MemoryRecent 返回最近的日志条目，供记忆页浏览。 */
   memoryRecent(limit: number): Promise<MemoryItemView[]> {
     return call("API.MemoryRecent", limit);
   },
-  /** MemorySearch 跨事件 / 笔记 / 事实检索记忆；agentID 非空时只过滤事件归属。 */
+  /** MemorySearch 供记忆页检索会话日志（事件，以及此库里已有的笔记/事实行）；agentID 非空时只过滤事件归属。空 query 返回最近记录，供页面浏览，不是模型工具的默认行为。 */
   memorySearch(query: string, agentID: string, limit: number): Promise<MemoryItemView[]> {
     return call("API.MemorySearch", query, agentID, limit);
   },
@@ -1045,6 +1151,14 @@ export const API = {
   /** MemoryUpsertNote 新增或覆盖一条记忆笔记；同 (source, title) 复用同一行。 */
   memoryUpsertNote(title: string, body: string, tags: string): Promise<number> {
     return call("API.MemoryUpsertNote", title, body, tags);
+  },
+  /**
+   * MergeAgentWorktree 把这个会话的隔离工作树合回主仓当前分支。
+   * 成功后删除工作树和 mad/ 分支，会话回到原来的共享目录。
+   * 冲突或工作区不干净时失败，主仓保持合并前状态。
+   */
+  mergeAgentWorktree(agentId: string): Promise<WorktreeOpResult> {
+    return call("API.MergeAgentWorktree", agentId);
   },
   /** OpenFeishuScopes 打开飞书开通页，一次带上还缺的全部权限，并向管理员补一次申请。 */
   openFeishuScopes(id: string): Promise<FeishuScopeView> {
@@ -1109,9 +1223,9 @@ export const API = {
   queryNotes(q: Query): Promise<Note[]> {
     return call("API.QueryNotes", q);
   },
-  /** ReadSkill 取一条技能的全文。 */
-  readSkill(id: string): Promise<SkillView> {
-    return call("API.ReadSkill", id);
+  /** ReadSkill 取一条技能的全文。优先按当前会话工作区的发现规则读取。 */
+  readSkill(id: string, agentID: string): Promise<SkillView> {
+    return call("API.ReadSkill", id, agentID);
   },
   /** RecentAudit 返回最近的副作用操作记录（只读）。 */
   recentAudit(limit: number): Promise<Entry[]> {
@@ -1126,7 +1240,8 @@ export const API = {
     return call("API.RouteAgent", fromId, toId, text);
   },
   /**
-   * RunShell 执行 shell 命令。ctx 取消会杀掉整个进程组。
+   * RunShell 执行 shell 命令。命令跑着时会推送 shell.output；
+   * 到默认超时（或 ctx 取消）会杀掉整个进程组。
    * 同一条命令还在跑时不再开第二遍。
    */
   runShell(req: ShellRequest): Promise<void> {
@@ -1155,6 +1270,10 @@ export const API = {
   sendToChannel(channelId: string, fromId: string, fromName: string, text: string): Promise<void> {
     return call("API.SendToChannel", channelId, fromId, fromName, text);
   },
+  /** SessionChanges 返回当前会话工作区的真实改动，供检查器「改动」页使用。 */
+  sessionChanges(agentID: string): Promise<SessionChangesView> {
+    return call("API.SessionChanges", agentID);
+  },
   /**
    * SetAgentExtraDirs 换这个会话主目录之外声明的工作区根。
    *
@@ -1175,11 +1294,13 @@ export const API = {
    *
    * 	ask      谨慎模式：每次写操作都问
    * 	auto     默认档：工作区根内的文件编辑自动放行；bash 与其他写操作仍走审批
+   * 	full     全部放开：写文件和命令都不再询问（危险）；不是 auto
    * 	readonly 只读，写操作直接拒绝
+   * 	plan     计划模式：可阅读并给出计划，写文件与会改环境的命令直接拒绝
    *
    * 工作目录是工具层的硬边界，任何一档都放不开它；
    * shellguard 对危险命令的拦截也不受模式影响。
-   * 模式落在会话上（agents.json），重启后还是你选的那一档。
+   * 模式落在会话上（sessions.db），重启后还是你选的那一档。
    * 之前只存在审批中心的内存 map 里，用户选了自动，下次打开又变回每次问。
    */
   setAgentPermission(agentID: string, mode: string): Promise<string> {
@@ -1308,7 +1429,9 @@ export const events = {
   agentReasoning: event<AgentReasoningEvent>("agent.reasoning"),
   agentLoop: event<AgentLoopEvent>("agent.loop"),
   agentStopped: event<AgentStoppedEvent>("agent.stopped"),
+  agentSteer: event<SteerEvent>("agent.steer"),
   shellStart: event<ShellEvent>("shell.start"),
+  shellOutput: event<ShellOutputEvent>("shell.output"),
   shellResult: event<ShellResultEvent>("shell.result"),
   llmConfig: event<Config>("llm.config"),
   workdir: event<WorkDirEvent>("workdir"),
@@ -1326,5 +1449,5 @@ export const events = {
    * 保证界面刷新/重开后不会漏掉正在等的那一张。
    */
   toolApproval: event<ApprovalView>("tool.approval"),
-  toolApprovalDone: event<string>("tool.approval.done"),
+  toolApprovalDone: event<ApprovalDone>("tool.approval.done"),
 } as const;

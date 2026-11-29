@@ -85,7 +85,7 @@ func (m *Manager) LLMConfigFor(id string) llm.Config {
 }
 
 // SetAgentLLM 设置会话级模型配置（不影响其他会话）。
-// TODO(secrets): LLMCfg 含 API Key，目前明文落盘到 agents.json，后续迁移到 mygo.Secrets。
+// TODO(secrets): LLMCfg 含 API Key，目前明文落在 sessions.db 的会话载荷里，后续迁移到 mygo.Secrets。
 func (m *Manager) SetAgentLLM(id string, cfg llm.Config) error {
 	a, ok := m.Get(id)
 	if !ok {

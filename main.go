@@ -32,10 +32,12 @@ import (
 	"multi-agent-desktop/internal/mcp"
 	"multi-agent-desktop/internal/memory"
 	"multi-agent-desktop/internal/plugin"
+	"multi-agent-desktop/internal/proc"
 	"multi-agent-desktop/internal/pty"
 	"multi-agent-desktop/internal/scheduler"
 	"multi-agent-desktop/internal/skill"
 	"multi-agent-desktop/internal/tool"
+	"multi-agent-desktop/internal/tool/builtin"
 	"multi-agent-desktop/internal/workdir"
 )
 
@@ -144,7 +146,9 @@ var (
 	AgentReasoning = mygo.NewEvent[AgentReasoningEvent]("agent.reasoning")
 	AgentLoop      = mygo.NewEvent[AgentLoopEvent]("agent.loop")
 	AgentStopped   = mygo.NewEvent[AgentStoppedEvent]("agent.stopped")
+	AgentSteer     = mygo.NewEvent[SteerEvent]("agent.steer")
 	ShellStart     = mygo.NewEvent[ShellEvent]("shell.start")
+	ShellOutput    = mygo.NewEvent[ShellOutputEvent]("shell.output")
 	ShellResult_   = mygo.NewEvent[ShellResultEvent]("shell.result")
 	LLMConfigEvt   = mygo.NewEvent[LLMConfig]("llm.config")
 	WorkDirEvt     = mygo.NewEvent[WorkDirEvent]("workdir")
@@ -161,7 +165,7 @@ var (
 	// 写操作审批：卡片出现、卡片结束。后端还会用 ListApprovals 补状态，
 	// 保证界面刷新/重开后不会漏掉正在等的那一张。
 	ToolApproval     = mygo.NewEvent[ApprovalView]("tool.approval")
-	ToolApprovalDone = mygo.NewEvent[string]("tool.approval.done")
+	ToolApprovalDone = mygo.NewEvent[ApprovalDone]("tool.approval.done")
 )
 
 // ApprovalView 是一张等待用户决定的写操作卡片。
@@ -178,6 +182,21 @@ type ApprovalView struct {
 	Root string `json:"root,omitempty"`
 	// Sig 是 bash 的命令族签名；文件工具为空。
 	Sig string `json:"sig,omitempty"`
+	// Why 说明为什么现在要问（当前权限档 + 这次为什么不能自动放行）。
+	Why string `json:"why,omitempty"`
+	// RootAgentID / RootAgentName 是申请方所属的根会话；子会话申请时与 AgentID 不同。
+	RootAgentID   string `json:"rootAgentId,omitempty"`
+	RootAgentName string `json:"rootAgentName,omitempty"`
+	ParentID      string `json:"parentId,omitempty"`
+}
+
+// ApprovalDone 是一张审批卡已经有结果。
+type ApprovalDone struct {
+	ID       string `json:"id"`
+	Allow    bool   `json:"allow"`
+	Remember bool   `json:"remember,omitempty"`
+	Project  bool   `json:"project,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 func toApprovalView(v approval.View) ApprovalView {
@@ -185,6 +204,8 @@ func toApprovalView(v approval.View) ApprovalView {
 		ID: v.ID, AgentID: v.AgentID, AgentName: v.AgentName,
 		Tool: v.Tool, Title: v.Title, Detail: v.Detail, Diff: v.Diff,
 		CreatedAt: v.CreatedAt, Root: v.Root, Sig: v.Sig,
+		Why: v.Why, RootAgentID: v.RootAgentID, RootAgentName: v.RootAgentName,
+		ParentID: v.ParentID,
 	}
 }
 
@@ -250,6 +271,13 @@ type AgentStoppedEvent struct {
 	Used   int    `json:"used"`
 }
 
+// SteerEvent 是用户在一轮还在跑时插话后立刻可见的回应：停下、接管或旁边先答一句。
+type SteerEvent struct {
+	ID     string `json:"id"`
+	Intent string `json:"intent"`
+	Text   string `json:"text"`
+}
+
 // DeltaEvent 是流式输出片段。
 type DeltaEvent struct {
 	ID        string `json:"id"`
@@ -263,6 +291,8 @@ type MessageEvent struct {
 	Message   llm.Message `json:"message"`
 	TokensIn  int         `json:"tokensIn,omitempty"`
 	TokensOut int         `json:"tokensOut,omitempty"`
+	// Aside 表示这是主任务还在跑时对旁问的单独回答，不能当成这一轮已经结束。
+	Aside bool `json:"aside,omitempty"`
 }
 
 // ErrorEvent 是错误。
@@ -275,6 +305,13 @@ type ErrorEvent struct {
 type ShellEvent struct {
 	AgentID string `json:"agentId"`
 	Command string `json:"command"`
+}
+
+// ShellOutputEvent 是命令还在跑时的一段 stdout/stderr。
+type ShellOutputEvent struct {
+	AgentID string `json:"agentId"`
+	Command string `json:"command"`
+	Chunk   string `json:"chunk"`
 }
 
 // ShellResultEvent 是命令结果。
@@ -340,6 +377,18 @@ type AgentView struct {
 	// CtxCovered 是已经压缩成摘要的更早消息条数。这些消息还在对话里，
 	// 只是不再原样发给模型。0 表示没压过。
 	CtxCovered int `json:"ctxCovered,omitempty"`
+}
+
+// WorktreeOpResult 是合回或丢弃一次隔离工作树的结果。
+type WorktreeOpResult struct {
+	Agent       AgentView `json:"agent"`
+	Action      string    `json:"action"`
+	Message     string    `json:"message"`
+	Merged      bool      `json:"merged,omitempty"`
+	FastForward bool      `json:"fastForward,omitempty"`
+	Branch      string    `json:"branch,omitempty"`
+	Into        string    `json:"into,omitempty"`
+	Conflicts   []string  `json:"conflicts,omitempty"`
 }
 
 func toAgentView(a *agent.Agent) AgentView {
@@ -1186,15 +1235,19 @@ func toApprovalEvent(data any) (ApprovalView, bool) {
 			return ApprovalView{}, false
 		}
 		out := ApprovalView{
-			ID:        id,
-			AgentID:   str(v["agentId"]),
-			AgentName: str(v["agentName"]),
-			Tool:      str(v["tool"]),
-			Title:     str(v["title"]),
-			Detail:    str(v["detail"]),
-			Diff:      str(v["diff"]),
-			Root:      str(v["root"]),
-			Sig:       str(v["sig"]),
+			ID:            id,
+			AgentID:       str(v["agentId"]),
+			AgentName:     str(v["agentName"]),
+			Tool:          str(v["tool"]),
+			Title:         str(v["title"]),
+			Detail:        str(v["detail"]),
+			Diff:          str(v["diff"]),
+			Root:          str(v["root"]),
+			Sig:           str(v["sig"]),
+			Why:           str(v["why"]),
+			RootAgentID:   str(v["rootAgentId"]),
+			RootAgentName: str(v["rootAgentName"]),
+			ParentID:      str(v["parentId"]),
 		}
 		out.CreatedAt, _ = v["createdAt"].(int64)
 		return out, true
@@ -1202,12 +1255,45 @@ func toApprovalEvent(data any) (ApprovalView, bool) {
 	return ApprovalView{}, false
 }
 
+func toApprovalDone(data any) (ApprovalDone, bool) {
+	switch v := data.(type) {
+	case approval.Done:
+		return ApprovalDone{ID: v.ID, Allow: v.Allow, Remember: v.Remember, Project: v.Project, Reason: v.Reason}, v.ID != ""
+	case ApprovalDone:
+		return v, v.ID != ""
+	case map[string]any:
+		id, _ := v["id"].(string)
+		if id == "" {
+			return ApprovalDone{}, false
+		}
+		out := ApprovalDone{ID: id, Reason: str(v["reason"])}
+		out.Allow = asBool(v["allow"])
+		out.Remember = asBool(v["remember"])
+		out.Project = asBool(v["project"])
+		return out, true
+	}
+	return ApprovalDone{}, false
+}
+
 func approvalDoneID(data any) (string, bool) {
-	if m, ok := data.(map[string]any); ok {
-		id, _ := m["id"].(string)
-		return id, id != ""
+	if d, ok := toApprovalDone(data); ok {
+		return d.ID, true
+	}
+	if s, ok := data.(string); ok && s != "" {
+		return s, true
 	}
 	return "", false
+}
+
+func asBool(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		return t == "true" || t == "1"
+	default:
+		return false
+	}
 }
 
 func str(v any) string {
@@ -1305,6 +1391,21 @@ func toAgentStopped(data any) (AgentStoppedEvent, bool) {
 	return AgentStoppedEvent{ID: id, Reason: reason, Iter: iter, Used: used}, true
 }
 
+func toAgentSteer(data any) (SteerEvent, bool) {
+	m, ok := data.(map[string]any)
+	if !ok {
+		log.Printf("emit: agent.steer: unexpected payload type %T", data)
+		return SteerEvent{}, false
+	}
+	id, _ := m["id"].(string)
+	intent, _ := m["intent"].(string)
+	text, _ := m["text"].(string)
+	if id == "" || text == "" {
+		return SteerEvent{}, false
+	}
+	return SteerEvent{ID: id, Intent: intent, Text: text}, true
+}
+
 func toAgentMessage(data any) (MessageEvent, bool) {
 	m, ok := data.(map[string]any)
 	if !ok {
@@ -1322,6 +1423,9 @@ func toAgentMessage(data any) (MessageEvent, bool) {
 	}
 	if to, ok := m["tokensOut"].(int); ok {
 		evt.TokensOut = to
+	}
+	if aside, ok := m["aside"].(bool); ok {
+		evt.Aside = aside
 	}
 	return evt, true
 }
@@ -1515,6 +1619,10 @@ func emitToWindow(win *mygo.Window, mgr *agent.Manager, chMgr *channel.Manager, 
 			if v, ok := toAgentStopped(data); ok {
 				AgentStopped.Emit(win, v)
 			}
+		case "agent.steer":
+			if v, ok := toAgentSteer(data); ok {
+				AgentSteer.Emit(win, v)
+			}
 		case "knowledge.changed":
 			if n, ok := noteFromEvent(data); ok {
 				KnowledgeChanged.Emit(win, n)
@@ -1524,8 +1632,8 @@ func emitToWindow(win *mygo.Window, mgr *agent.Manager, chMgr *channel.Manager, 
 				ToolApproval.Emit(win, v)
 			}
 		case "tool.approval.done":
-			if id, ok := approvalDoneID(data); ok {
-				ToolApprovalDone.Emit(win, id)
+			if v, ok := toApprovalDone(data); ok {
+				ToolApprovalDone.Emit(win, v)
 			}
 		case "agent.channel.reply":
 			if v, ok := toAgentChannelReply(data); ok {
@@ -1578,8 +1686,27 @@ func main() {
 		}
 		if api != nil && api.bot != nil && event == "tool.approval" {
 			if v, ok := toApprovalEvent(data); ok {
+				detail := v.Detail
+				if who := strings.TrimSpace(v.AgentName); who != "" {
+					prefix := "申请方：" + who
+					if v.RootAgentName != "" && v.RootAgentID != "" && v.RootAgentID != v.AgentID {
+						prefix += "（属于主会话 " + v.RootAgentName + "）"
+					}
+					if detail != "" {
+						detail = prefix + "\n" + detail
+					} else {
+						detail = prefix
+					}
+				}
+				if w := strings.TrimSpace(v.Why); w != "" {
+					if detail != "" {
+						detail = w + "\n\n" + detail
+					} else {
+						detail = w
+					}
+				}
 				api.bot.Ask(feishu.Ask{
-					ID: v.ID, AgentID: v.AgentID, Tool: v.Tool, Title: v.Title, Detail: v.Detail,
+					ID: v.ID, AgentID: v.AgentID, Tool: v.Tool, Title: v.Title, Detail: detail,
 				})
 			}
 		}
@@ -1607,7 +1734,7 @@ func main() {
 	dataDir := mustDataDir()
 	_ = os.MkdirAll(dataDir, 0o755)
 
-	// 跨会话记忆：单文件 SQLite，生命周期跟随桌面。打不开只降级，不阻断启动。
+	// 会话事件日志：单文件 SQLite，生命周期跟随桌面。打不开只降级，不阻断启动。
 	if ms, memErr := memory.Open(filepath.Join(dataDir, "memory.db")); memErr != nil {
 		log.Printf("memory: open failed: %v", memErr)
 	} else {
@@ -1616,13 +1743,16 @@ func main() {
 	}
 
 	// 应用级设置（含 API Key）：独立配置文件，0600 权限，
-	// 与 agents.json 的历史分离，避免每次对话都重写凭据。
+	// 与 sessions.db 的会话历史分离，避免每次对话都重写凭据。
 	settings, err := config.Open(filepath.Join(dataDir, config.FileName))
 	if err != nil {
 		log.Printf("load settings: %v", err)
 		settings, _ = config.Open("") // 降级为内存配置，应用仍可启动
 	}
+
 	effective := config.ApplyEnv(settings.Get())
+	builtin.SetSearch(builtin.SearchSettings{Provider: effective.Search.Provider, APIKey: effective.Search.APIKey})
+	proc.SetDefaultTimeout(time.Duration(effective.CommandTimeoutMs) * time.Millisecond)
 	if effective.LLM.Provider == "mock" {
 		effective.LLM = llm.Config{}
 		_ = settings.SetLLM(effective.LLM)
@@ -1719,7 +1849,7 @@ func main() {
 		mcpMgr := mcp.NewManager()
 		mgr.SetMCP(mcpMgr)
 		initWD, _ := os.Getwd()
-		mcpServers := discoverEcosystemMCPServers(initWD, toMCPServers(effective.MCP.Servers))
+		mcpServers := discoverEcosystemMCPServers(initWD, toMCPServers(effective.MCP.Servers), effective.ImportExternalMCP)
 		if len(mcpServers) > 0 {
 			markDone := mcpMgr.BeginStart()
 			go func() {
@@ -1753,7 +1883,8 @@ func main() {
 		skillStore = sk
 		mgr.SetSkills(sk)
 	}
-	mgr.SetExternalSkills(true)
+	mgr.SetExternalSkills(effective.ImportExternalSkills)
+	mgr.SetExternalMCP(effective.ImportExternalMCP)
 	mgr.SetPluginTools(func(workDir, agentID string) []tool.Tool {
 		pm := plugin.NewManager()
 		_ = pm.Load(plugin.DefaultGlobalDir(), plugin.WorkspacePluginDir(workDir))
@@ -1810,6 +1941,10 @@ func main() {
 		stop()
 		shutdownRuntime(api, mgr, gwHost.Load())
 		if err != nil && !errors.Is(err, context.Canceled) {
+			var exitErr *cliExitError
+			if errors.As(err, &exitErr) {
+				os.Exit(exitErr.ExitCode())
+			}
 			log.Fatal(err)
 		}
 		return
@@ -1981,7 +2116,7 @@ func (k *knowledgeProvider) SaveNote(title, body string, tags []string) (map[str
 	if k == nil || k.store == nil {
 		return nil, fmt.Errorf("知识库未初始化")
 	}
-	saved, err := k.store.Upsert(knowledge.Note{Title: title, Body: body, Tags: tags, Source: "auto"})
+	saved, err := k.store.Upsert(knowledge.Note{Title: title, Body: body, Tags: tags, Source: "manual"})
 	if err != nil {
 		return nil, err
 	}
@@ -2019,42 +2154,40 @@ func noteFromEvent(data any) (knowledge.Note, bool) {
 	return n, true
 }
 
-// View 只返回可用知识的目录（标题 + 标签），不返回正文。
-//
-// 以前这里把命中的笔记正文整段拼进 system prompt，最多 1600 字符，
-// 每轮都带。结果是：模型每轮先读一遍旧结论，真正要处理的对话被挤掉。
-// 现在按 pi 的 skills 形状：提示里只列「有什么」，正文由 agent
-// 自己用 list_notes <query> 取。budget 参数保留是为了接口稳定，
-// 目录本身很短，不再按字符预算裁剪。
+// View 只返回本会话已挂上的笔记目录（标题 + 来源 + 标签），不返回正文，也不倾倒全库。
+// 没有挂上任何笔记时返回空。budget 参数保留是为了接口稳定，目录本身很短，不再按字符预算裁剪。
 func (k *knowledgeProvider) View(agentID, role string, knowledgeIDs []string, recentText string, budget int) (string, []string) {
-	if k == nil || k.store == nil {
+	if k == nil || k.store == nil || len(knowledgeIDs) == 0 {
 		return "", nil
 	}
-	notes := k.store.Query(knowledge.Query{})
-	if len(notes) == 0 {
+	want := make(map[string]struct{}, len(knowledgeIDs))
+	order := make([]string, 0, len(knowledgeIDs))
+	seenWant := map[string]bool{}
+	for _, id := range knowledgeIDs {
+		if id == "" || seenWant[id] {
+			continue
+		}
+		seenWant[id] = true
+		want[id] = struct{}{}
+		order = append(order, id)
+	}
+	if len(order) == 0 {
 		return "", nil
 	}
-	// 显式挂在这个会话上的排在前面。没挂也不能整体返回空：
-	// 全局笔记和角色相关的笔记同样该被看见，只是去目录里查。
+	index := map[string]knowledge.Note{}
+	for _, n := range k.store.Query(knowledge.Query{}) {
+		if _, ok := want[n.ID]; ok {
+			index[n.ID] = n
+		}
+	}
 	var picked []knowledge.Note
-	seen := make(map[string]bool, len(notes))
-	if len(knowledgeIDs) > 0 {
-		want := make(map[string]struct{}, len(knowledgeIDs))
-		for _, id := range knowledgeIDs {
-			want[id] = struct{}{}
-		}
-		for _, n := range notes {
-			if _, ok := want[n.ID]; ok && !seen[n.ID] {
-				picked = append(picked, n)
-				seen[n.ID] = true
-			}
+	for _, id := range order {
+		if n, ok := index[id]; ok {
+			picked = append(picked, n)
 		}
 	}
-	for _, n := range notes {
-		if !seen[n.ID] {
-			picked = append(picked, n)
-			seen[n.ID] = true
-		}
+	if len(picked) == 0 {
+		return "", nil
 	}
 	const catalogLimit = 20
 	ids := make([]string, 0, len(picked))
@@ -2073,6 +2206,9 @@ type SkillView struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Body        string `json:"body,omitempty"`
+	Scope       string `json:"scope,omitempty"`
+	Source      string `json:"source,omitempty"`
+	Path        string `json:"path,omitempty"`
 	UpdatedAt   int64  `json:"updatedAt"`
 }
 
@@ -2140,7 +2276,7 @@ func toMCPServers(in []config.MCPServer) []mcp.ServerConfig {
 	return out
 }
 
-func discoverEcosystemMCPServers(cwd string, base []mcp.ServerConfig) []mcp.ServerConfig {
+func discoverEcosystemMCPServers(cwd string, base []mcp.ServerConfig, includeForeign bool) []mcp.ServerConfig {
 	out := make([]mcp.ServerConfig, 0, len(base)+4)
 	seenName := make(map[string]bool)
 	seenBin := make(map[string]bool)
@@ -2171,10 +2307,6 @@ func discoverEcosystemMCPServers(cwd string, base []mcp.ServerConfig) []mcp.Serv
 		register(s)
 	}
 
-	if os.Getenv("MAD_DISABLE_EXTERNAL_MCP") == "1" {
-		return out
-	}
-
 	home := mustHome()
 	var jsonFiles []string
 	if strings.TrimSpace(cwd) != "" {
@@ -2183,11 +2315,13 @@ func discoverEcosystemMCPServers(cwd string, base []mcp.ServerConfig) []mcp.Serv
 			filepath.Join(cwd, ".cursor", "mcp.json"),
 		)
 	}
-	jsonFiles = append(jsonFiles,
-		filepath.Join(home, ".multi-agent-desktop", "mcp.json"),
-		filepath.Join(home, ".cursor", "mcp.json"),
-		filepath.Join(home, ".claude.json"),
-	)
+	jsonFiles = append(jsonFiles, filepath.Join(home, ".multi-agent-desktop", "mcp.json"))
+	if includeForeign {
+		jsonFiles = append(jsonFiles,
+			filepath.Join(home, ".cursor", "mcp.json"),
+			filepath.Join(home, ".claude.json"),
+		)
+	}
 
 	for _, jf := range jsonFiles {
 		raw, err := os.ReadFile(jf)
@@ -2220,10 +2354,11 @@ func discoverEcosystemMCPServers(cwd string, base []mcp.ServerConfig) []mcp.Serv
 		}
 	}
 
-	for _, binDir := range []string{
-		filepath.Join(home, ".multi-agent-desktop", "bin"),
-		filepath.Join(home, "bin"),
-	} {
+	binDirs := []string{filepath.Join(home, ".multi-agent-desktop", "bin")}
+	if includeForeign {
+		binDirs = append(binDirs, filepath.Join(home, "bin"))
+	}
+	for _, binDir := range binDirs {
 		ents, err := os.ReadDir(binDir)
 		if err != nil {
 			continue

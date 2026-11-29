@@ -302,3 +302,110 @@ func TestEnqueueWithoutSteerChannelDoesNotPanic(t *testing.T) {
 		t.Fatal("未跑 loop 时 steerCh 应为 nil")
 	}
 }
+
+type fixedAsideModel struct{ text string }
+
+func (m *fixedAsideModel) Turn(context.Context, []llm.Message, []tool.Spec) (llm.Turn, error) {
+	return llm.Turn{Text: m.text}, nil
+}
+
+// 停止短语不能再折进这一轮当新的提示，循环应立刻结束。
+func TestE2ESteerStopDoesNotContinueLoop(t *testing.T) {
+	slowStarted := make(chan struct{})
+	model := &e2eScriptModel{turns: []llm.Turn{
+		{Calls: []tool.Call{{ID: "c1", Name: "slow", Input: json.RawMessage(`{"a":"x"}`)}}},
+		{Text: "不该再出现"},
+	}}
+	m, a := newSteerE2E(t, model,
+		&e2eTool{name: "slow", d: 5 * time.Second, content: "slow-out", started: slowStarted},
+	)
+
+	if err := m.Prompt(context.Background(), PromptRequest{AgentID: a.ID, Text: "跑起来"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("慢工具没有启动")
+	}
+	if err := m.Prompt(context.Background(), PromptRequest{AgentID: a.ID, Text: "停止"}); err != nil {
+		t.Fatal(err)
+	}
+	waitForE2E(t, 3*time.Second, func() bool { return a.Snapshot().Status == StatusIdle })
+
+	model.mu.Lock()
+	n := len(model.seen)
+	model.mu.Unlock()
+	if n >= 2 {
+		t.Fatalf("停止后不应再问模型，调用次数 = %d", n)
+	}
+	for _, msg := range a.Snapshot().Messages {
+		if msg.Role == "user" && msg.Content == "停止" {
+			t.Fatal("停止短语被折进了主循环历史")
+		}
+		if msg.Role == "assistant" && msg.Content == "不该再出现" {
+			t.Fatal("停止后循环仍给出了下一轮回复")
+		}
+	}
+}
+
+// 旁问不应取消正在跑的工具，并应给出单独的回答。
+func TestE2ESteerAsideDoesNotCancelInFlightTools(t *testing.T) {
+	slowStarted := make(chan struct{})
+	slowDone := make(chan struct{})
+	model := &e2eScriptModel{turns: []llm.Turn{
+		{Calls: []tool.Call{{ID: "c1", Name: "slow", Input: json.RawMessage(`{"a":"x"}`)}}},
+		{Text: "主任务做完了"},
+	}}
+	m, a := newSteerE2E(t, model,
+		&e2eTool{name: "slow", d: 400 * time.Millisecond, content: "slow-out", started: slowStarted, done: slowDone},
+	)
+	m.testAside = &fixedAsideModel{text: "现在还在跑那个慢工具。"}
+
+	if err := m.Prompt(context.Background(), PromptRequest{AgentID: a.ID, Text: "跑起来"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("慢工具没有启动")
+	}
+	if err := m.Prompt(context.Background(), PromptRequest{AgentID: a.ID, Text: "现在在干什么？"}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-slowDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("旁问把正在跑的工具取消了")
+	}
+
+	waitForE2E(t, 3*time.Second, func() bool {
+		for _, msg := range a.Snapshot().Messages {
+			if msg.Role == "assistant" && strings.Contains(msg.Content, "现在还在跑那个慢工具") {
+				return true
+			}
+		}
+		return false
+	})
+	waitForE2E(t, 3*time.Second, func() bool { return a.Snapshot().Status == StatusIdle })
+
+	var sawToolOK, sawAside, sawMain bool
+	for _, msg := range a.Snapshot().Messages {
+		if strings.Contains(msg.Content, "slow-out") {
+			sawToolOK = true
+		}
+		if strings.Contains(msg.Content, "现在还在跑那个慢工具") {
+			sawAside = true
+		}
+		if msg.Role == "assistant" && msg.Content == "主任务做完了" {
+			sawMain = true
+		}
+		if strings.Contains(msg.Content, string(loop.StatusCancelled)) {
+			t.Fatalf("旁问不应把工具标成 cancelled: %q", msg.Content)
+		}
+	}
+	if !sawToolOK || !sawAside || !sawMain {
+		t.Fatalf("缺结果: tool=%v aside=%v main=%v\n%+v", sawToolOK, sawAside, sawMain, a.Snapshot().Messages)
+	}
+}

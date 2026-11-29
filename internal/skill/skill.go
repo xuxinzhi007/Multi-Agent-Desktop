@@ -23,7 +23,7 @@ type Skill struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Body        string `json:"body,omitempty"`
-	Scope       string `json:"scope,omitempty"` // "workspace" | "app" | "global"
+	Scope       string `json:"scope,omitempty"` // "workspace" | "app" | "foreign"
 	Path        string `json:"path,omitempty"`
 	UpdatedAt   int64  `json:"updatedAt"`
 }
@@ -141,8 +141,30 @@ func (s *Store) Delete(id string) error {
 	return err
 }
 
-// DefaultGlobalSkillDirs 返回当前用户机器上的标准开放技能目录列表（按优先级排序）。
-func DefaultGlobalSkillDirs() []string {
+const (
+	// ScopeWorkspace 是当前工作区里的技能（含项目内 .cursor / .claude / .agents / .mad 目录）。
+	ScopeWorkspace = "workspace"
+	// ScopeApp 是本应用自己的技能库：应用数据目录，以及 ~/.multi-agent-desktop/skills。
+	ScopeApp = "app"
+	// ScopeForeign 是用户显式选入的其他工具全局目录，或 MAD_SKILL_DIRS 追加的目录。
+	ScopeForeign = "foreign"
+)
+
+// SourceLabel 把内部 scope 译成界面上的来源标签。
+func SourceLabel(scope string) string {
+	switch scope {
+	case ScopeWorkspace:
+		return "工作区"
+	case ScopeForeign:
+		return "外部"
+	default:
+		return "本应用"
+	}
+}
+
+// OwnedGlobalSkillDirs 是本应用自己的全局技能目录，加上用户通过 MAD_SKILL_DIRS 显式追加的目录。
+// 默认就会扫描这些路径；它们不是其他产品的静默导入。
+func OwnedGlobalSkillDirs() []string {
 	var out []string
 	if env := strings.TrimSpace(os.Getenv("MAD_SKILL_DIRS")); env != "" {
 		for _, p := range filepath.SplitList(env) {
@@ -151,17 +173,44 @@ func DefaultGlobalSkillDirs() []string {
 			}
 		}
 	}
+	if mad := madHomeSkillDir(); mad != "" {
+		out = append(out, mad)
+	}
+	return out
+}
+
+// ForeignGlobalSkillDirs 是其他工具的全局技能目录。默认不扫描，需显式选入。
+func ForeignGlobalSkillDirs() []string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return out
+		return nil
 	}
-	out = append(out,
-		filepath.Join(home, ".multi-agent-desktop", "skills"),
+	return []string{
 		filepath.Join(home, ".agents", "skills"),
 		filepath.Join(home, ".cursor", "skills"),
 		filepath.Join(home, ".claude", "skills"),
-	)
-	return out
+	}
+}
+
+// DefaultGlobalSkillDirs 默认只含本应用全局目录与 MAD_SKILL_DIRS，不含其他工具的全局目录。
+func DefaultGlobalSkillDirs() []string {
+	return OwnedGlobalSkillDirs()
+}
+
+func madHomeSkillDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".multi-agent-desktop", "skills")
+}
+
+// ScopeForGlobalDir 区分本应用全局目录和其他被选入的全局目录。
+func ScopeForGlobalDir(dir string) string {
+	if mad := madHomeSkillDir(); mad != "" && filepath.Clean(dir) == filepath.Clean(mad) {
+		return ScopeApp
+	}
+	return ScopeForeign
 }
 
 // WorkspaceSkillDirs 返回指定项目工作区内的标准技能目录列表。
@@ -214,7 +263,7 @@ func DiscoverSkills(workDir string, primary interface{ List() []Skill }, globalD
 		add(appItems)
 	}
 	for _, dir := range globalDirs {
-		add(scanSkillDir(dir, "global"))
+		add(scanSkillDir(dir, ScopeForGlobalDir(dir)))
 	}
 	return out
 }
@@ -253,9 +302,10 @@ func ReadDiscoveredSkill(idOrName, workDir string, primary interface {
 	}
 	// 3. 全局技能目录
 	for _, dir := range globalDirs {
-		for _, sk := range scanSkillDir(dir, "global") {
+		scope := ScopeForGlobalDir(dir)
+		for _, sk := range scanSkillDir(dir, scope) {
 			if strings.EqualFold(sk.Name, want) || strings.EqualFold(sk.ID, want) {
-				if full, ok := readSkillFileFull(sk.Path, sk.ID, "global"); ok {
+				if full, ok := readSkillFileFull(sk.Path, sk.ID, scope); ok {
 					return full, true
 				}
 			}

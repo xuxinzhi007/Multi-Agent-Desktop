@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/tool"
+	"multi-agent-desktop/internal/worktree"
 )
 
 // askAgentTool 让当前会话在进程里问另一个会话，并等它的文字回复。
@@ -112,6 +114,9 @@ func (t *askAgentTool) Execute(ctx context.Context, raw json.RawMessage) tool.Re
 
 // adoptCallerDir 让协助方改用发起方的仓库。
 // 不改的话，对方会按自己以前绑的目录找文件，任务里的路径对不上。
+//
+// 如果对方已经在同一仓库的独立工作树里，不要再调 SetAgentWorkDir：
+// 那会拆掉现有工作树再按 uniqueSlug 建一份 -2，留下孤儿分支。
 func (t *askAgentTool) adoptCallerDir(target *Agent) {
 	from, ok := t.m.Get(t.fromID)
 	if !ok {
@@ -121,10 +126,55 @@ func (t *askAgentTool) adoptCallerDir(target *Agent) {
 	if dir == "" || dir == target.EffectiveWorkDir(t.m) {
 		return
 	}
+	if isolatedToSameRepo(target, dir) {
+		return
+	}
 	if err := t.m.SetAgentWorkDir(target.ID, dir); err != nil {
 		return
 	}
 	t.m.Emit("agent.config", target.viewMap())
+}
+
+// isolatedToSameRepo 报告 target 是否已经隔离在 dir 所属的同一仓库里。
+func isolatedToSameRepo(target *Agent, dir string) bool {
+	if target == nil || dir == "" {
+		return false
+	}
+	sn := target.Snapshot()
+	if sn.Worktree == "" {
+		return false
+	}
+	if sameWorkDir(dir, sn.Worktree) || sameWorkDir(dir, sn.WorktreeFrom) || sameWorkDir(dir, sn.WorktreeRepo) {
+		return true
+	}
+	root, err := worktree.Root(context.Background(), dir)
+	if err != nil {
+		return false
+	}
+	if sn.WorktreeRepo != "" && sameWorkDir(root, sn.WorktreeRepo) {
+		return true
+	}
+	if other, err := worktree.Root(context.Background(), sn.Worktree); err == nil {
+		return sameWorkDir(root, other)
+	}
+	return false
+}
+
+func sameWorkDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	norm := func(p string) string {
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		return strings.TrimRight(filepath.Clean(p), string(filepath.Separator))
+	}
+	na, nb := norm(a), norm(b)
+	if na == nb {
+		return true
+	}
+	return strings.EqualFold(na, nb)
 }
 
 // lastAssistantTextSince 只在本轮新增的消息里找最后一条 assistant 文本。

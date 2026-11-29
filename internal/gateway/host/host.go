@@ -313,14 +313,19 @@ func (a *approvalAdapter) Pending() []gateway.ApprovalView {
 	out := make([]gateway.ApprovalView, 0, len(views))
 	for _, v := range views {
 		out = append(out, gateway.ApprovalView{
-			ID:        v.ID,
-			AgentID:   v.AgentID,
-			AgentName: v.AgentName,
-			Tool:      v.Tool,
-			Title:     v.Title,
-			Detail:    v.Detail,
-			Diff:      v.Diff,
-			CreatedAt: v.CreatedAt,
+			ID:            v.ID,
+			AgentID:       v.AgentID,
+			AgentName:     v.AgentName,
+			Tool:          v.Tool,
+			Title:         v.Title,
+			Detail:        v.Detail,
+			Diff:          v.Diff,
+			CreatedAt:     v.CreatedAt,
+			Why:           v.Why,
+			RootAgentID:   v.RootAgentID,
+			RootAgentName: v.RootAgentName,
+			ParentID:      v.ParentID,
+			Root:          v.Root,
 		})
 	}
 	return out

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { AgentView, ApprovalView } from '../mygo'
+import { toastInfo } from './Toast'
 
 /**
  * 写操作审批卡。
@@ -16,7 +17,7 @@ export default function ApprovalModal({
 }: {
   items: ApprovalView[]
   agents?: AgentView[]
-  onDecide: (id: string, allow: boolean, remember: boolean) => Promise<void>
+  onDecide: (id: string, allow: boolean, remember: boolean, project?: boolean) => Promise<void>
   /** 顶部待审批数点击后打开队列；默认打开，保留「审批到达即弹窗」的现有行为 */
   open?: boolean
 }) {
@@ -24,17 +25,21 @@ export default function ApprovalModal({
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
 
-  // 沿 parentId 上溯≤3 层判子会话并取根名。后端 ApprovalView 补 RootAgentID
-  // 之前的显示近似：让用户看出是主还是子会话在申请（总纲 §3.5）。
   const requester = agents?.find((a) => a.id === item?.agentId)
-  const isSub = !!requester?.parentId
-  let rootName = requester?.name || item?.agentName || item?.agentId || ''
-  if (requester) {
+  // 优先用后端填好的根会话；没有时再沿 parentId 上溯，兼容旧事件。
+  let isSub = !!(item?.parentId || (item?.rootAgentId && item.rootAgentId !== item.agentId) || requester?.parentId)
+  let rootName = item?.rootAgentName || requester?.name || item?.agentName || item?.agentId || ''
+  if (!item?.rootAgentId && requester) {
     let cur: AgentView | undefined = requester
     for (let i = 0; i < 3 && cur?.parentId; i++) {
       cur = agents?.find((a) => a.id === cur!.parentId)
     }
-    if (cur && cur.id !== requester.id) rootName = cur.name
+    if (cur && cur.id !== requester.id) {
+      isSub = true
+      rootName = cur.name
+    }
+  } else if (item?.rootAgentName) {
+    rootName = item.rootAgentName
   }
 
   useEffect(() => {
@@ -44,11 +49,15 @@ export default function ApprovalModal({
 
   if (!open || !item) return null
 
-  const decide = async (allow: boolean, remember: boolean) => {
+  const canProject = !!item.root
+  const rememberLabel = isSub ? '本子会话允许' : '本会话允许'
+
+  const decide = async (allow: boolean, remember: boolean, project = false) => {
     setBusy(true)
     setErr('')
     try {
-      await onDecide(item.id, allow, remember)
+      await onDecide(item.id, allow, remember, project)
+      toastInfo(describeDecision(allow, remember, project, item))
     } catch (e) {
       setErr(e instanceof Error && e.message ? e.message : '审批没有送达后端，请重试')
     } finally {
@@ -57,113 +66,62 @@ export default function ApprovalModal({
   }
 
   return (
-    <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 200,
-        display: 'grid',
-        placeItems: 'center',
-        padding: 24,
-        background: 'rgba(0,0,0,0.55)',
-        backdropFilter: 'blur(6px)',
-        WebkitBackdropFilter: 'blur(6px)',
-      }}
-      role="dialog"
-      aria-modal="true"
-      aria-label="写操作审批"
-    >
-      <div
-        style={{
-          width: 640,
-          maxWidth: '94vw',
-          maxHeight: '86vh',
-          display: 'flex',
-          flexDirection: 'column',
-          background: 'var(--bg-elevated)',
-          border: '1px solid var(--border-default)',
-          borderRadius: 'var(--radius-xl)',
-          boxShadow: 'var(--shadow-lg)',
-          overflow: 'hidden',
-        }}
-      >
-        <div style={{ padding: '16px 20px', borderBottom: '1px solid var(--border-subtle)' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontSize: 'var(--text-md)', fontWeight: 600 }}>需要你的批准</span>
+    <div className="c-approval-dialog" role="dialog" aria-modal="true" aria-label="写操作审批">
+      <div className="c-approval-dialog__panel">
+        <div className="c-approval-dialog__head">
+          <div className="c-approval-dialog__head-row">
+            <span className="c-approval-dialog__title">需要你的批准</span>
             <span className="c-badge c-badge--warning" style={{ fontSize: 'var(--text-xs)' }}>
               {item.tool}
             </span>
             {items.length > 1 && (
-              <span style={{ marginLeft: 'auto', fontSize: 'var(--text-xs)', color: 'var(--text-tertiary)' }}>
-                还有 {items.length - 1} 个在排队
-              </span>
+              <span className="c-approval-dialog__queue">还有 {items.length - 1} 个在排队</span>
             )}
           </div>
-          <div style={{ marginTop: 4, fontSize: 'var(--text-xs)', color: 'var(--text-tertiary)' }}>
+          <div className="c-approval-dialog__who">
             {isSub ? (
               <>
-                <span className="c-badge c-badge--warning" style={{ fontSize: 'var(--text-xs)', marginRight: 6 }}>子会话</span>
+                <span className="c-badge c-badge--warning">子会话</span>
                 {item.agentName || item.agentId} 申请 · 属于主会话 {rootName}
               </>
             ) : (
               <>{item.agentName || item.agentId} 想执行一次写操作</>
             )}
           </div>
+          {item.why && <div className="c-approval-dialog__why">{item.why}</div>}
         </div>
 
-        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '16px 20px' }}>
-          <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}>{item.title || item.tool}</div>
-          {item.detail && (
-            <pre
-              className="mono"
-              style={{
-                margin: '8px 0 0',
-                padding: 10,
-                background: 'var(--bg-surface)',
-                border: '1px solid var(--border-subtle)',
-                borderRadius: 'var(--radius-sm)',
-                fontSize: 'var(--text-xs)',
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-                maxHeight: 160,
-                overflowY: 'auto',
-              }}
-            >
-              {item.detail}
-            </pre>
-          )}
+        <div className="c-approval-dialog__body">
+          <div className="c-approval-dialog__op">{item.title || item.tool}</div>
+          {item.detail && <pre className="mono c-approval-dialog__pre">{item.detail}</pre>}
 
           {item.diff ? (
-            <div style={{ marginTop: 12 }}>
-              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)', marginBottom: 6 }}>
-                改动预览
-              </div>
+            <div>
+              <div className="c-approval-dialog__diff-label">改动预览</div>
               <DiffView diff={item.diff} />
             </div>
           ) : (
-            <div style={{ marginTop: 12, fontSize: 'var(--text-xs)', color: 'var(--text-tertiary)' }}>
-              {item.tool === 'bash' ? '这条命令没有文件 diff，执行结果会写进审计日志。' : '这次操作没有可显示的 diff。'}
+            <div className="c-approval-dialog__hint">
+              {item.tool === 'bash'
+                ? '这条命令没有文件 diff，执行结果会写进审计日志。'
+                : '这次操作没有可显示的 diff。'}
             </div>
           )}
 
           {err && (
-            <div role="alert" style={{ marginTop: 12, fontSize: 'var(--text-xs)', color: 'var(--danger)' }}>
+            <div role="alert" className="c-approval-dialog__error">
               {err}
             </div>
           )}
         </div>
 
-        <div
-          style={{
-            display: 'flex',
-            gap: 10,
-            padding: '14px 20px',
-            borderTop: '1px solid var(--border-subtle)',
-            alignItems: 'center',
-          }}
-        >
-          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-tertiary)', flex: 1, lineHeight: 1.5 }}>
-            允许一次只放行这一次；{isSub ? '本子会话允许' : '本会话允许'}只对「{item.tool}」生效，删除该会话后失效。
+        <div className="c-approval-dialog__foot">
+          <span className="c-approval-dialog__note">
+            允许一次只放行这一次；{rememberLabel}只对「{item.tool}
+            」生效，删除该会话后失效。
+            {canProject
+              ? '本项目总是允许会写入这个工作区的放行清单，换会话也还在。'
+              : ''}
           </span>
           <button
             type="button"
@@ -187,47 +145,42 @@ export default function ApprovalModal({
             disabled={busy}
             onClick={() => void decide(true, true)}
           >
-            {busy ? '提交中…' : isSub ? '本子会话允许' : '本会话允许'}
+            {busy ? '提交中…' : rememberLabel}
           </button>
+          {canProject && (
+            <button
+              type="button"
+              className="c-btn c-btn--secondary c-btn--sm"
+              disabled={busy}
+              onClick={() => void decide(true, false, true)}
+            >
+              本项目总是允许
+            </button>
+          )}
         </div>
       </div>
     </div>
   )
 }
 
+function describeDecision(allow: boolean, remember: boolean, project: boolean, item: ApprovalView) {
+  const what = [item.tool, item.title].filter(Boolean).join(' ')
+  if (!allow) return `已拒绝 · ${what}`
+  if (project) return `已允许，本项目总是允许 · ${what}`
+  if (remember) return `已允许并记住（本会话） · ${what}`
+  return `已允许一次 · ${what}`
+}
+
 function DiffView({ diff }: { diff: string }) {
   const lines = diff.split('\n').slice(0, 400)
   return (
-    <pre
-      className="mono"
-      style={{
-        margin: 0,
-        padding: 10,
-        background: 'var(--bg-surface)',
-        border: '1px solid var(--border-subtle)',
-        borderRadius: 'var(--radius-sm)',
-        fontSize: 'var(--text-xs)',
-        lineHeight: 1.55,
-        maxHeight: 320,
-        overflow: 'auto',
-        whiteSpace: 'pre',
-      }}
-    >
+    <pre className="mono c-approval-dialog__diff">
       {lines.map((line, i) => {
         const add = line.startsWith('+') && !line.startsWith('+++')
         const del = line.startsWith('-') && !line.startsWith('---')
+        const cls = add ? 'c-approval-dialog__diff-add' : del ? 'c-approval-dialog__diff-del' : undefined
         return (
-          <div
-            key={`${i}:${line.slice(0, 12)}`}
-            style={{
-              color: add ? 'var(--success)' : del ? 'var(--danger)' : 'var(--text-secondary)',
-              background: add
-                ? 'color-mix(in srgb, var(--success) 8%, transparent)'
-                : del
-                  ? 'color-mix(in srgb, var(--danger) 8%, transparent)'
-                  : undefined,
-            }}
-          >
+          <div key={`${i}:${line.slice(0, 12)}`} className={cls}>
             {line || ' '}
           </div>
         )

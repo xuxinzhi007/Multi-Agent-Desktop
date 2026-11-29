@@ -3,6 +3,7 @@ import {
   API,
   events,
   type AgentView as Agent,
+  type ApprovalDone,
   type ApprovalView,
   type Channel,
   type ChannelMessage,
@@ -11,8 +12,10 @@ import {
   type Note,
   type Room,
   type ShellEvent,
+  type ShellOutputEvent,
   type ShellResultEvent,
 } from '../mygo'
+import { toastInfo } from '../components/Toast'
 import { linkParents } from './agent-tree'
 import { bodyOf, sortAgentMessages, sortChannelMessages } from './message'
 import type { ToolCall } from '../components/Inspector'
@@ -22,7 +25,8 @@ export type ShellLog = {
   id: string
   command: string
   at: number
-  result?: { stdout: string; stderr: string; exitCode: number; timedOut?: boolean }
+  output?: string
+  result?: { stdout: string; stderr: string; exitCode: number; timedOut?: boolean; canceled?: boolean }
 }
 
 /** 出错时该 agent 已有的消息条数。红条属于这一截之前的历史，不跟最新一句走。 */
@@ -130,6 +134,7 @@ export function useBackend() {
   const [state, setState] = useState<State>(EMPTY)
   const openedRef = useRef('')
   const pageGen = useRef(0)
+  const localApprovalIds = useRef(new Set<string>())
 
   useEffect(() => {
     let alive = true
@@ -408,8 +413,27 @@ export function useBackend() {
       }
       setState((s) => applyAgentStatus(s, id, status, busy))
     })
-    sub(events.agentMessage, ({ id, message, tokensIn, tokensOut }) => {
-      if (message.role === 'assistant') {
+    sub(events.agentSteer, ({ id, text }) => {
+      if (!id || !text) return
+      setState((s) => ({
+        ...s,
+        agents: s.agents.map((a) => {
+          if (a.id !== id) return a
+          const list = a.messages ?? []
+          const last = list[list.length - 1]
+          if (last?.role === 'system' && last.content === text) return a
+          return {
+            ...a,
+            messages: sortAgentMessages([
+              ...list,
+              { role: 'system', content: text, timestamp: Math.floor(Date.now() / 1000) },
+            ]),
+          }
+        }),
+      }))
+    })
+    sub(events.agentMessage, ({ id, message, tokensIn, tokensOut, aside }) => {
+      if (message.role === 'assistant' && !aside) {
         dropDeltas(id)
         dropReason(id)
       }
@@ -450,9 +474,9 @@ export function useBackend() {
             }
             return { ...a, last: spoken, messages: sortAgentMessages([...list, message]) }
           }),
-          streaming: message.role === 'assistant' ? omit(s.streaming, id) : s.streaming,
-          channelStreaming: message.role === 'assistant' ? omit(s.channelStreaming, id) : s.channelStreaming,
-          reasoning: message.role === 'assistant' ? omit(s.reasoning, id) : s.reasoning,
+          streaming: message.role === 'assistant' && !aside ? omit(s.streaming, id) : s.streaming,
+          channelStreaming: message.role === 'assistant' && !aside ? omit(s.channelStreaming, id) : s.channelStreaming,
+          reasoning: message.role === 'assistant' && !aside ? omit(s.reasoning, id) : s.reasoning,
           tokenUsage: newTokenUsage,
           // 后端回推了消息说明确实在处理，清掉 pending
           pending: omit(s.pending, id),
@@ -665,6 +689,29 @@ export function useBackend() {
         }
       }),
     )
+    sub(events.shellOutput, (e: ShellOutputEvent) =>
+      setState((s) => {
+        if (!e.chunk) return s
+        const apply = (logs: ShellLog[]) => {
+          const next = [...logs]
+          for (let i = next.length - 1; i >= 0; i--) {
+            if (next[i].command === e.command && !next[i].result) {
+              next[i] = { ...next[i], output: (next[i].output || '') + e.chunk }
+              break
+            }
+          }
+          return next
+        }
+        return {
+          ...s,
+          shell: apply(s.shell),
+          shellByAgent: {
+            ...s.shellByAgent,
+            [e.agentId]: apply(s.shellByAgent[e.agentId] ?? []),
+          },
+        }
+      }),
+    )
     sub(events.shellResult, (e: ShellResultEvent) =>
       setState((s) => {
         const apply = (logs: ShellLog[]) => {
@@ -761,9 +808,18 @@ export function useBackend() {
           : { ...s, approvals: [...s.approvals, v] },
       ),
     )
-    sub(events.toolApprovalDone, (id) =>
-      setState((s) => ({ ...s, approvals: s.approvals.filter((x) => x.id !== id) })),
-    )
+    sub(events.toolApprovalDone, (done: ApprovalDone) => {
+      const id = done?.id
+      if (!id) return
+      const local = localApprovalIds.current.delete(id)
+      setState((s) => {
+        const hit = s.approvals.find((x) => x.id === id)
+        if (hit && !local) {
+          toastInfo(describeApprovalDone(done, hit))
+        }
+        return { ...s, approvals: s.approvals.filter((x) => x.id !== id) }
+      })
+    })
 
     // 写意图：落盘前广播"谁要改哪个文件"。
     // 同一 agent 对同一文件的重复意图只留最后一条，避免刷屏；最多留 12 条。
@@ -1134,15 +1190,23 @@ export function useBackend() {
 
   // 决定送达后端后先收卡，界面立刻有反馈；后端随后发的 done 是幂等的。
   // 送达失败时不收卡，错误留在卡片上，用户能重试。
-  const decideApproval = useCallback(async (id: string, allow: boolean, remember: boolean) => {
+  const decideApproval = useCallback(async (id: string, allow: boolean, remember: boolean, project?: boolean) => {
+    localApprovalIds.current.add(id)
     try {
-      await API.decideApproval(id, allow, remember)
+      if (project) {
+        await API.applyProjectApproval(id)
+      } else {
+        await API.decideApproval(id, allow, remember)
+      }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e)
       // 「已失效或已完成」是幂等信号：这张卡已经被别的端（桌面/飞书）处理掉了。
       // 继续把它留在界面上只会让人反复点一张死卡，所以也按已收卡处理，再把原因抛出去。
       if (/失效|已完成|not found/i.test(msg)) {
         setState((s) => ({ ...s, approvals: s.approvals.filter((x) => x.id !== id) }))
+      }
+      if (!/失效|已完成|not found/i.test(msg)) {
+        localApprovalIds.current.delete(id)
       }
       throw e
     }
@@ -1168,3 +1232,14 @@ function omit<T extends Record<string, unknown>>(obj: T, key: string): T {
   delete out[key]
   return out
 }
+
+function describeApprovalDone(done: ApprovalDone, item: ApprovalView) {
+  const what = [item.tool, item.title].filter(Boolean).join(' ')
+  if (!done.allow) {
+    return done.reason ? `已拒绝（${done.reason}） · ${what}` : `已拒绝 · ${what}`
+  }
+  if (done.project) return `已允许，本项目总是允许 · ${what}`
+  if (done.remember) return `已允许并记住（本会话） · ${what}`
+  return `已允许 · ${what}`
+}
+

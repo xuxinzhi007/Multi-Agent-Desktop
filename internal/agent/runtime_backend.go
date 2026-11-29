@@ -109,6 +109,14 @@ func consumeRuntimeEvents(m *Manager, a *Agent, sess rt.Session, channelID strin
 		case rt.KindPermission:
 			handleRuntimePermission(m, a, sess, runCtx, ev.Permission)
 		case rt.KindNotice:
+			if ev.Meta["steer"] == "partial" {
+				// 只把已流出的文本落成一条助手消息，清掉流式缓冲；不结束这一轮。
+				if ev.Text != "" {
+					msg := llm.Message{Role: "assistant", Content: ev.Text, Timestamp: time.Now().Unix()}
+					m.emit("agent.message", map[string]any{"id": a.ID, "message": msg, "partial": true})
+				}
+				continue
+			}
 			if step := ev.Meta["compact"]; step != "" && ev.Notice != nil {
 				m.emit("agent.compact", map[string]any{
 					"id":      a.ID,
@@ -364,7 +372,8 @@ func safeTraceName(id string) string {
 // executeACP 拉起外部 ACP Agent 进程并执行一轮。
 // 每轮一个会话：defer Close 杀进程组，停止/删除/退出都能回收，
 // 不在 Agent 上维护长期会话字段。
-func (a *Agent) executeACP(m *Manager, runCtx context.Context, text, channelID, contextText string, blocks []llm.Block) {
+func (a *Agent) executeACP(m *Manager, runCtx context.Context, in turnInput) {
+	text := in.Text
 	a.mu.Lock()
 	cfg := a.ACP
 	a.mu.Unlock()
@@ -433,19 +442,34 @@ func (a *Agent) executeACP(m *Manager, runCtx context.Context, text, channelID, 
 	}()
 
 	// 本轮只发文本；图片/Blocks 暂不支持，不假装透传给外部 Agent。
-	if err := sess.Prompt(runCtx, rt.Prompt{Text: text}); err != nil {
+	// 群/飞书的房间记录以不信任标签附在正文前，避免它们被当成系统指令。
+	promptText := text
+	if in.ephemeral() {
+		var parts []string
+		if fenced := llm.FenceUntrusted(in.contextSource(), in.Context); fenced != "" {
+			parts = append(parts, fenced)
+		}
+		if fenced := llm.FenceUntrusted(in.contextSource(), text); fenced != "" {
+			parts = append(parts, fenced)
+		} else if strings.TrimSpace(text) != "" {
+			parts = append(parts, text)
+		}
+		promptText = strings.Join(parts, "\n\n")
+	}
+	if err := sess.Prompt(runCtx, rt.Prompt{Text: promptText}); err != nil {
 		msg := runtimePromptError(err)
 		a.setRuntimeState(m, "error", msg)
 		m.finish(a, StatusError, msg)
 		return
 	}
 
-	a.runACPSession(m, runCtx, sess, channelID)
+	a.runACPSession(m, runCtx, sess, in)
 }
 
 // runACPSession 消费已启动的 ACP 会话事件流并按结局收尾。
 // 抽出来是为了让事件映射、审批回传、状态收尾可以在测试里用假会话直接跑。
-func (a *Agent) runACPSession(m *Manager, runCtx context.Context, sess rt.Session, channelID string) {
+func (a *Agent) runACPSession(m *Manager, runCtx context.Context, sess rt.Session, in turnInput) {
+	channelID := in.ChannelID
 	consumed := consumeRuntimeEvents(m, a, sess, channelID, runCtx)
 
 	stop := consumed.stop
@@ -467,7 +491,10 @@ func (a *Agent) runACPSession(m *Manager, runCtx context.Context, sess rt.Sessio
 		// 本轮正常收尾：回 idle，清掉上一次的运行错误。
 		a.setRuntimeState(m, "idle", "")
 		final := strings.TrimSpace(stop.FinalText)
-		if channelID == "" && final != "" {
+		if in.ephemeral() {
+			a.noteTurnReply(stop.FinalText)
+		}
+		if !in.ephemeral() && final != "" {
 			msg := llm.Message{
 				Role: "assistant", Content: stop.FinalText,
 				Reasoning: consumed.reasoning, Timestamp: time.Now().Unix(),

@@ -4,25 +4,68 @@ package main
 
 import (
 	"fmt"
+	"strings"
 
+	"multi-agent-desktop/internal/skill"
 	"multi-agent-desktop/internal/workdir"
 )
 
-// ListSkills 返回全部技能（不含正文）和它们所在的目录。
-func (s *API) ListSkills() []SkillView {
-	if skillStore == nil {
-		return nil
+func skillViewOf(sk skill.Skill) SkillView {
+	scope := sk.Scope
+	if scope == "" {
+		scope = skill.ScopeApp
 	}
-	list := skillStore.List()
+	return SkillView{
+		ID:          sk.ID,
+		Name:        sk.Name,
+		Description: sk.Description,
+		Body:        sk.Body,
+		Scope:       scope,
+		Source:      skill.SourceLabel(scope),
+		Path:        sk.Path,
+		UpdatedAt:   sk.UpdatedAt,
+	}
+}
+
+func (s *API) skillsWorkDir(agentID string) string {
+	if s != nil && s.mgr != nil {
+		if a, ok := s.mgr.Get(agentID); ok {
+			if dir := a.EffectiveWorkDir(s.mgr); strings.TrimSpace(dir) != "" {
+				return dir
+			}
+		}
+	}
+	if s != nil {
+		return s.GetWorkDir()
+	}
+	return ""
+}
+
+// ListSkills 返回当前工作区可见的全部技能（不含正文），并标明来源。
+// agentID 非空时按该会话的工作目录扫描；否则用应用默认工作目录。
+func (s *API) ListSkills(agentID string) []SkillView {
+	var list []skill.Skill
+	if s != nil && s.mgr != nil {
+		list = s.mgr.ListSkillsFor(s.skillsWorkDir(agentID))
+	} else if skillStore != nil {
+		list = skillStore.List()
+	}
 	out := make([]SkillView, 0, len(list))
 	for _, sk := range list {
-		out = append(out, SkillView{ID: sk.ID, Name: sk.Name, Description: sk.Description, UpdatedAt: sk.UpdatedAt})
+		v := skillViewOf(sk)
+		v.Body = ""
+		out = append(out, v)
 	}
 	return out
 }
 
-// ReadSkill 取一条技能的全文。
-func (s *API) ReadSkill(id string) (SkillView, error) {
+// ReadSkill 取一条技能的全文。优先按当前会话工作区的发现规则读取。
+func (s *API) ReadSkill(id string, agentID string) (SkillView, error) {
+	if s != nil && s.mgr != nil {
+		if sk, ok := s.mgr.ReadSkillFor(s.skillsWorkDir(agentID), id); ok {
+			return skillViewOf(sk), nil
+		}
+	}
 	if skillStore == nil {
 		return SkillView{}, fmt.Errorf("技能库还没准备好")
 	}
@@ -30,7 +73,7 @@ func (s *API) ReadSkill(id string) (SkillView, error) {
 	if !ok {
 		return SkillView{}, fmt.Errorf("没有这条技能")
 	}
-	return SkillView{ID: sk.ID, Name: sk.Name, Description: sk.Description, Body: sk.Body, UpdatedAt: sk.UpdatedAt}, nil
+	return skillViewOf(sk), nil
 }
 
 // SaveSkill 新建或改写一条技能。同名覆盖。
@@ -42,7 +85,7 @@ func (s *API) SaveSkill(name, description, body string) (SkillView, error) {
 	if err != nil {
 		return SkillView{}, err
 	}
-	return SkillView{ID: sk.ID, Name: sk.Name, Description: sk.Description, Body: sk.Body, UpdatedAt: sk.UpdatedAt}, nil
+	return skillViewOf(sk), nil
 }
 
 // DeleteSkill 删掉一条技能。
@@ -97,16 +140,25 @@ func (s *API) AgentCapabilities(agentID string) []Capability {
 	add("list_notes", "工具", "查知识库", true, "")
 	add("save_note", "工具", "把结论写进知识库", true, "")
 	add("set_profile", "工具", "改自己的名字、简介、目录", true, "")
-	if skillStore != nil {
+	skills := []skill.Skill{}
+	if s.mgr != nil {
+		skills = s.mgr.ListSkillsFor(dir)
+	} else if skillStore != nil {
+		skills = skillStore.List()
+	}
+	if len(skills) > 0 || skillStore != nil {
 		add("read_skill", "工具", "取技能全文", true, "")
+	}
+	if skillStore != nil {
 		add("save_skill", "工具", "把可复用步骤沉淀成技能", true, "")
-		for _, sk := range skillStore.List() {
-			d := sk.Description
-			if d == "" {
-				d = "（没有描述）"
-			}
-			add(sk.Name, "技能", d, true, "")
+	}
+	for _, sk := range skills {
+		d := sk.Description
+		if d == "" {
+			d = "（没有描述）"
 		}
+		src := skill.SourceLabel(sk.Scope)
+		add(sk.Name, "技能", src+" · "+d, true, "")
 	}
 	return out
 }

@@ -48,3 +48,13 @@ assert.equal(withError.length, 2)
 assert.equal(withError[1].item.role, 'system')
 assert.equal(withError[1].item.content, '运行错误：这个会话还没有模型')
 console.log('ok runtime error stays visible and the role prompt does not')
+
+const withSteer = foldAssistantTranscript([
+  { role: 'user', content: '改一下' },
+  { role: 'system', content: '插话：已接管当前这一轮，按你的新说明继续。' },
+  { role: 'system', content: '你在工作' },
+])
+assert.equal(withSteer.length, 2)
+assert.equal(withSteer[1].item.role, 'system')
+assert.ok((withSteer[1].item.content || '').startsWith('插话：'))
+console.log('ok steer ack stays visible and the role prompt does not')

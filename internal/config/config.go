@@ -1,9 +1,9 @@
 // Package config 持久化应用级设置（模型、目录）。
 //
-// 为什么单独一个文件，不跟 agents.json 放一起：
-//  1. agents.json 里有全部对话历史，会持续变大；配置是小的、需要频繁读写
-//  2. 配置文件含 API Key，需要单独收紧到 0600，而历史文件不需要
-//  3. 用户在「设置」里改 provider 不应触发整份历史的重新序列化
+// 为什么单独一个文件，不跟会话历史放一起：
+//  1. 会话历史（sessions.db，由 agents.json 迁入）会持续变大；配置是小的、需要频繁读写
+//  2. 配置文件含 API Key，需要单独收紧到 0600；sessions.db 里也可能有会话级 Key，同样是 0600
+//  3. 用户在「设置」里改 provider 不应触发整份历史的重新写入
 //
 // 布局参考主流 agent 工具（Claude Code 的 ~/.claude/settings.json、
 // Codex 的 ~/.codex/config.toml）：一个明确路径下的 JSON，人可读可手改。
@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -38,9 +39,33 @@ type Settings struct {
 	FeishuBots []FeishuBot `json:"feishuBots,omitempty"`
 	// Worktree 控制"新会话默认使用独立 git 工作树"。
 	Worktree Worktree `json:"worktree,omitempty"`
+	// Search 是网上搜索（web_search）的可选配置。未配置时工具会用无需 Key 的
+	// DuckDuckGo，或在设置了 BRAVE_SEARCH_API_KEY / TAVILY_API_KEY 时改用对应服务。
+	Search Search `json:"search,omitempty"`
+	// CommandTimeoutMs 是 bash 和手动执行命令的默认墙钟上限，单位毫秒。
+	// 0 或省略表示 120000（2 分钟）。单次 bash 调用的 timeout_ms 可以再覆盖。
+	// 环境变量 MAD_COMMAND_TIMEOUT_MS 会覆盖这里的值。
+	CommandTimeoutMs int `json:"commandTimeoutMs,omitempty"`
 	// MCP 是外部 MCP Server。它们的工具在本应用之外执行：一律走审批、
 	// 不参与写入版本校验，失败只影响自己，不影响应用启动。
 	MCP MCP `json:"mcp,omitempty"`
+	// ImportExternalSkills 为真时，额外扫描其他工具的全局技能目录
+	// （~/.cursor/skills、~/.claude/skills、~/.agents/skills）。默认关闭。
+	// 环境变量 MAD_ENABLE_EXTERNAL_SKILLS=1 打开，MAD_DISABLE_EXTERNAL_SKILLS=1 关闭。
+	ImportExternalSkills bool `json:"importExternalSkills,omitempty"`
+	// ImportExternalMCP 为真时，额外导入其他工具的全局 MCP 配置
+	// （~/.cursor/mcp.json、~/.claude.json、~/bin/*-mcp）。默认关闭。
+	// 环境变量 MAD_ENABLE_EXTERNAL_MCP=1 打开，MAD_DISABLE_EXTERNAL_MCP=1 关闭。
+	ImportExternalMCP bool `json:"importExternalMCP,omitempty"`
+}
+
+// Search 是 web_search 工具的服务配置。
+//
+// Provider 可选 brave、tavily、duckduckgo。空值时按已有 Key 推断，
+// 都没有则用 duckduckgo（无需 Key，结果可能较简，且依赖其公开页面）。
+type Search struct {
+	Provider string `json:"provider,omitempty"`
+	APIKey   string `json:"apiKey,omitempty"`
 }
 
 // MCP 是外部工具接入配置。
@@ -61,14 +86,16 @@ type MCPServer struct {
 
 // Worktree 是工作树隔离设置。
 //
-// 三态而不是布尔，因为"父会话"和"子会话"需要不同默认：
-//   - children（默认）：只有委派出来的子会话隔离。父会话共享检出，
-//     这样用户自己的窗口看到的还是他选的那个目录；
-//   - all：新会话一律隔离（适合多个窗口同时改同一仓库）；
-//   - off：全关，只靠写安全的版本校验兜底。
+// 三态：
+//   - children（默认）：不自动建工作树。子会话（create_agent、飞书助手等）
+//     共用父会话当前的检出；只有显式请求隔离时才开工作树
+//     （delegate isolated、Supervisor、EnableWorktree / 文件夹弹层）。
+//   - all：选目录时新会话一律自动隔离（适合多个窗口同时改同一仓库）。
+//   - off：不自动隔离，效果与默认相同；显式隔离仍然可用。
 //
 // 为什么默认不是 all：父会话被隔离后目录会变成 .mad-worktrees 里的另一份，
-// 用户会以为"我选的目录不见了"；而子会话本来就是后台干活，隔离不打扰人。
+// 用户会以为"我选的目录不见了"。子会话同样默认不隔离，避免只读或去读
+// 另一个目录的任务也给当前仓库建出一份多余工作树。
 type Worktree struct {
 	Mode string `json:"mode,omitempty"`
 }
@@ -79,7 +106,7 @@ const (
 	WorktreeModeOff      = "off"
 )
 
-// ModeOrDefault 返回实际生效的模式：空值按 children，非法值也按 children。
+// ModeOrDefault 返回实际生效的模式：空值按 children（不自动隔离），非法值也按 children。
 func (w Worktree) ModeOrDefault() string {
 	switch w.Mode {
 	case WorktreeModeAll, WorktreeModeOff, WorktreeModeChildren:
@@ -464,5 +491,63 @@ func ApplyEnv(st Settings) Settings {
 	if v := os.Getenv("MAD_WORK_DIR"); v != "" {
 		st.WorkDir = v
 	}
+	if v := os.Getenv("MAD_SEARCH_PROVIDER"); v != "" {
+		st.Search.Provider = v
+	}
+	if v := os.Getenv("MAD_SEARCH_API_KEY"); v != "" {
+		st.Search.APIKey = v
+	}
+	if v := os.Getenv("MAD_COMMAND_TIMEOUT_MS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			st.CommandTimeoutMs = n
+		}
+	}
+	st.ImportExternalSkills = applyExternalToggle(st.ImportExternalSkills, "MAD_ENABLE_EXTERNAL_SKILLS", "MAD_DISABLE_EXTERNAL_SKILLS")
+	st.ImportExternalMCP = applyExternalToggle(st.ImportExternalMCP, "MAD_ENABLE_EXTERNAL_MCP", "MAD_DISABLE_EXTERNAL_MCP")
+	if st.Search.APIKey == "" {
+		if v := os.Getenv("BRAVE_SEARCH_API_KEY"); v != "" {
+			st.Search.APIKey = v
+			if st.Search.Provider == "" {
+				st.Search.Provider = "brave"
+			}
+		} else if v := os.Getenv("BRAVE_API_KEY"); v != "" {
+			st.Search.APIKey = v
+			if st.Search.Provider == "" {
+				st.Search.Provider = "brave"
+			}
+		} else if v := os.Getenv("TAVILY_API_KEY"); v != "" {
+			st.Search.APIKey = v
+			if st.Search.Provider == "" {
+				st.Search.Provider = "tavily"
+			}
+		}
+	}
 	return st
+}
+
+// applyExternalToggle 解析「默认关、显式选入」的开关。
+// disable=1 优先关闭；否则 enable 有值时覆盖；都没有则保留配置文件里的值。
+func applyExternalToggle(current bool, enableEnv, disableEnv string) bool {
+	if on, ok := envFlag(disableEnv); ok && on {
+		return false
+	}
+	if on, ok := envFlag(enableEnv); ok {
+		return on
+	}
+	return current
+}
+
+func envFlag(name string) (bool, bool) {
+	v, ok := os.LookupEnv(name)
+	if !ok || strings.TrimSpace(v) == "" {
+		return false, false
+	}
+	switch strings.TrimSpace(strings.ToLower(v)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	default:
+		return false, true
+	}
 }

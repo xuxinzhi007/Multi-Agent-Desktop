@@ -46,7 +46,7 @@ type Props = {
   /** 本会话执行过的命令，直接渲染在对话流里 */
   shellLogs?: ShellLog[]
   /** 这一轮已经发生的工具步骤。思考中靠它显示在读什么、跑了什么。 */
-  steps?: { tool: string; target: string; status: 'running' | 'ok' | 'error' | 'waiting' | 'cancelled'; detail?: string; path?: string; diff?: string }[]
+  steps?: { tool: string; target: string; status: 'running' | 'ok' | 'error' | 'waiting' | 'cancelled'; detail?: string; path?: string; diff?: string; output?: string }[]
   /** 模型这一轮的思考文本，还没写进消息时先显示在这里。 */
   reasoning?: string
   /** 这一轮请求的等待计时。first 是到首个推理或正文的毫秒。 */
@@ -1058,6 +1058,8 @@ function WorkDirChip({
   const [draft, setDraft] = useState('')
   const [wtBusy, setWtBusy] = useState(false)
   const [wtErr, setWtErr] = useState('')
+  const [wtMsg, setWtMsg] = useState('')
+  const [confirmDiscard, setConfirmDiscard] = useState(false)
   const effective = agent.workDir
 
   // 独立工作树：开/关都只影响这个会话。
@@ -1065,11 +1067,47 @@ function WorkDirChip({
   const toggleWorktree = async () => {
     setWtBusy(true)
     setWtErr('')
+    setWtMsg('')
     try {
       await API.setAgentWorktree(agent.id, !agent.worktree)
-      setOpen(false)
+      setConfirmDiscard(false)
+      if (agent.worktree) {
+        setWtMsg('已解除隔离并删除工作树目录，mad/ 分支仍保留，可用 git 自行合回。')
+      } else {
+        setOpen(false)
+      }
     } catch (e) {
       setWtErr(e instanceof Error && e.message ? e.message : '操作失败，稍后再试')
+    } finally {
+      setWtBusy(false)
+    }
+  }
+
+  const mergeWorktree = async () => {
+    setWtBusy(true)
+    setWtErr('')
+    setWtMsg('')
+    try {
+      const res = await API.mergeAgentWorktree(agent.id)
+      setConfirmDiscard(false)
+      setWtMsg(res.message || '已合回主干，并删除隔离工作树和分支。')
+    } catch (e) {
+      setWtErr(e instanceof Error && e.message ? e.message : '合回失败')
+    } finally {
+      setWtBusy(false)
+    }
+  }
+
+  const discardWorktree = async () => {
+    setWtBusy(true)
+    setWtErr('')
+    setWtMsg('')
+    try {
+      const res = await API.discardAgentWorktree(agent.id)
+      setConfirmDiscard(false)
+      setWtMsg(res.message || '已丢弃隔离工作树。')
+    } catch (e) {
+      setWtErr(e instanceof Error && e.message ? e.message : '丢弃失败')
     } finally {
       setWtBusy(false)
     }
@@ -1078,6 +1116,9 @@ function WorkDirChip({
   // 切换会话时收起，避免弹层残留在新会话上
   useEffect(() => {
     setOpen(false)
+    setConfirmDiscard(false)
+    setWtErr('')
+    setWtMsg('')
   }, [agent.id])
 
   useEffect(() => {
@@ -1146,8 +1187,8 @@ function WorkDirChip({
                 <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' }}>独立 git worktree</div>
                 <div style={hintStyle}>
                   {agent.worktree
-                    ? `分支 ${agent.worktreeBranch}，改动只落在这份检出里。关闭后下一轮回到原目录。`
-                    : '开启后立即建好工作树并切过去；正在跑的那一轮不受影响，下一轮生效。'}
+                    ? `分支 ${agent.worktreeBranch}，改动只落在这份检出里。合回会把已提交的改动并入主仓当前分支，成功后删除工作树和分支；丢弃会删除工作树和分支，未合回的改动会丢失。`
+                    : '默认不自动隔离。开启后立即建好独立工作树并切过去；正在跑的那一轮不受影响，下一轮生效。'}
                 </div>
                 {agent.worktree && (
                   <div
@@ -1157,19 +1198,84 @@ function WorkDirChip({
                     {agent.worktree}
                   </div>
                 )}
+                {wtMsg && (
+                  <div style={{ fontSize: 'var(--text-xs)', color: 'var(--success)', marginTop: 4 }}>{wtMsg}</div>
+                )}
                 {wtErr && (
                   <div style={{ fontSize: 'var(--text-xs)', color: 'var(--danger)', marginTop: 4 }}>{wtErr}</div>
                 )}
+                {confirmDiscard && (
+                  <div style={{ fontSize: 'var(--text-xs)', color: 'var(--danger)', marginTop: 6, lineHeight: 1.5 }}>
+                    确定丢弃？未合回的提交和未提交改动都会删除，主仓不受影响。
+                  </div>
+                )}
               </div>
-              <button
-                type="button"
-                className="c-btn c-btn--ghost c-btn--sm"
-                disabled={wtBusy || !effective}
-                onClick={() => void toggleWorktree()}
-              >
-                {wtBusy ? '处理中…' : agent.worktree ? '关闭' : '开启'}
-              </button>
+              {!agent.worktree ? (
+                <button
+                  type="button"
+                  className="c-btn c-btn--ghost c-btn--sm"
+                  disabled={wtBusy || !effective}
+                  onClick={() => void toggleWorktree()}
+                >
+                  {wtBusy ? '处理中…' : '开启'}
+                </button>
+              ) : null}
             </div>
+
+            {agent.worktree && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10 }}>
+                <button
+                  type="button"
+                  className="c-btn c-btn--primary c-btn--sm"
+                  disabled={wtBusy}
+                  onClick={() => void mergeWorktree()}
+                >
+                  {wtBusy ? '处理中…' : '合回主干'}
+                </button>
+                {confirmDiscard ? (
+                  <>
+                    <button
+                      type="button"
+                      className="c-btn c-btn--danger c-btn--sm"
+                      disabled={wtBusy}
+                      onClick={() => void discardWorktree()}
+                    >
+                      确定丢弃
+                    </button>
+                    <button
+                      type="button"
+                      className="c-btn c-btn--ghost c-btn--sm"
+                      disabled={wtBusy}
+                      onClick={() => setConfirmDiscard(false)}
+                    >
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="c-btn c-btn--danger c-btn--sm"
+                    disabled={wtBusy}
+                    onClick={() => {
+                      setWtErr('')
+                      setWtMsg('')
+                      setConfirmDiscard(true)
+                    }}
+                  >
+                    丢弃
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="c-btn c-btn--ghost c-btn--sm"
+                  disabled={wtBusy}
+                  title="删除工作树目录，但保留 mad/ 分支，以后可用 git 自行合回"
+                  onClick={() => void toggleWorktree()}
+                >
+                  仅解绑
+                </button>
+              </div>
+            )}
 
             <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
               <button
@@ -1688,8 +1794,9 @@ function ShellGroupRow({ group }: { group: ShellGroup }) {
       </div>
     )
   }
-  const timedOut = !!group.timedOut || (group.exitCode !== undefined && group.exitCode < 0)
-  const ok = !timedOut && (group.exitCode === undefined || group.exitCode === 0)
+  const timedOut = !!group.timedOut
+  const canceled = !!group.canceled
+  const ok = !timedOut && !canceled && (group.exitCode === undefined || group.exitCode === 0)
   return (
     <div className="shell-card__row" style={{ padding: '8px 12px' }}>
       <div
@@ -1713,7 +1820,10 @@ function ShellGroupRow({ group }: { group: ShellGroup }) {
         {timedOut && (
           <span style={{ marginLeft: 'auto', flexShrink: 0, color: 'var(--warning)' }}>超时</span>
         )}
-        {!timedOut && group.exitCode !== undefined && (
+        {canceled && !timedOut && (
+          <span style={{ marginLeft: 'auto', flexShrink: 0, color: 'var(--warning)' }}>已停止</span>
+        )}
+        {!timedOut && !canceled && group.exitCode !== undefined && (
           <span style={{ marginLeft: 'auto', flexShrink: 0, color: ok ? 'var(--success)' : 'var(--danger)' }}>
             exit {group.exitCode}
           </span>
@@ -1906,6 +2016,14 @@ function BubbleImpl({
   onRoute,
   onOpenKnowledge,
 }: BubbleProps) {
+  if (m.role === 'system' && (m.content || '').startsWith('插话：')) {
+    return (
+      <div className="c-msg c-msg--steer fade-up" data-msg-row="steer">
+        {(m.content || '').slice('插话：'.length)}
+      </div>
+    )
+  }
+
   if (m.role === 'system' && (m.content || '').startsWith('运行错误：')) {
     return (
       <div

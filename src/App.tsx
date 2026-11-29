@@ -112,6 +112,10 @@ export default function App() {
     () => (active?.kind === 'feishu' ? (s.feishuRooms.find((r) => r.id === active.id) ?? null) : null),
     [s.feishuRooms, active],
   )
+  const injectedNotes = useMemo(() => {
+    const ids = new Set(activeAgent?.knowledge ?? [])
+    return s.notes.filter((n) => ids.has(n.id))
+  }, [s.notes, activeAgent?.knowledge])
   const streaming = activeAgent ? s.streaming[activeAgent.id] ?? '' : ''
   const err = activeAgent ? s.errors[activeAgent.id] : undefined
 
@@ -385,13 +389,15 @@ export default function App() {
           tab={tab}
           onTab={setTab}
           tools={s.tools}
+          agentId={activeAgent?.id ?? null}
           onClose={() => setInspectorOpen(false)}
           caps={{ node: <CapabilityPanel agentId={activeAgent?.id ?? null} /> }}
           knowledge={{
-            count: s.notes.length,
+            count: injectedNotes.length,
             node: (
               <KnowledgePanel
                 notes={s.notes}
+                injected={injectedNotes}
                 agents={s.agents}
                 onUpsert={(n) => s.send('note.upsert', n)}
                 onDelete={(id) => s.send('note.delete', { id })}

@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -95,5 +97,59 @@ func TestListAgents(t *testing.T) {
 	res := (&listAgentsTool{m: m}).Execute(context.Background(), nil)
 	if res.Status != tool.StatusOK || !strings.Contains(res.Content, "甲") || !strings.Contains(res.Content, "乙") {
 		t.Fatalf("%s %s", res.Status, res.Content)
+	}
+}
+
+func TestCreateAgentDoesNotCreateWorktree(t *testing.T) {
+	repo := gitRepo(t)
+	m := NewManager(llm.Config{}, func(string, any) {})
+	a := m.Create("a", "甲", "主")
+	if err := m.SetAgentWorkDir(a.ID, repo); err != nil {
+		t.Fatal(err)
+	}
+
+	res := (&createAgentTool{m: m, fromID: a.ID}).Execute(context.Background(), []byte(`{"name":"帮手","role":"审查"}`))
+	if res.Status != tool.StatusOK {
+		t.Fatalf("status=%s content=%s", res.Status, res.Content)
+	}
+	b, err := m.FindByName("帮手")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSharesCheckout(t, repo, b)
+}
+
+func TestCreateAgentWithTaskDoesNotCreateWorktree(t *testing.T) {
+	repo := gitRepo(t)
+	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	a := m.Create("a", "甲", "r")
+	if err := m.SetAgentWorkDir(a.ID, repo); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res := (&createAgentTool{m: m, fromID: a.ID}).Execute(ctx, []byte(`{"name":"帮手","role":"审查","task":"看一下"}`))
+	if !strings.Contains(res.Content, "已创建") {
+		t.Fatalf("content=%s", res.Content)
+	}
+	b, err := m.FindByName("帮手")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSharesCheckout(t, repo, b)
+}
+
+func assertSharesCheckout(t *testing.T, repo string, a *Agent) {
+	t.Helper()
+	sn := a.Snapshot()
+	if sn.Worktree != "" || sn.WorktreeBranch != "" {
+		t.Fatalf("普通 create_agent 不该自动建工作树：%+v", sn)
+	}
+	if sn.WorkDir != repo {
+		t.Fatalf("WorkDir=%q, want 父会话检出 %q", sn.WorkDir, repo)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(repo), ".mad-worktrees")); !os.IsNotExist(err) {
+		t.Fatalf("不该出现 .mad-worktrees：%v", err)
 	}
 }

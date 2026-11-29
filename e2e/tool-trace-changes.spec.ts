@@ -88,7 +88,27 @@ test('只有写盘工具进改动清单，读取与搜索不算', async ({ page 
 })
 
 test('点击对话里的文件名直接打开检查器改动页', async ({ page }) => {
-  await openChat(page)
+  await mockRuntime(page, {
+    agents: [AGENT],
+    channels: [],
+    notes: [],
+    sessionChanges: {
+      workDir: '/tmp/e2e-project',
+      branch: 'main',
+      isGit: true,
+      files: [{
+        path: 'internal/agent/doubao_backend.go',
+        source: 'git',
+        status: 'modified',
+        add: 1,
+        del: 1,
+        diff: '@@ -3 +3 @@\n-旧实现\n+新实现',
+      }],
+    },
+  })
+  await page.goto('/')
+  await page.waitForSelector('.c-shell')
+  await page.getByRole('button', { name: '会话 后端', exact: true }).click()
   await emit(page, 'agent.tool', {
     id: 'a1', callId: 'write-1', tool: 'edit_file', phase: 'end', status: 'ok',
     path: 'internal/agent/doubao_backend.go', diff: '@@ -3 +3 @@\n-旧实现\n+新实现',

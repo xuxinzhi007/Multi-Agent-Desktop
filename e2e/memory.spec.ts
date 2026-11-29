@@ -45,7 +45,7 @@ async function openMemory(page: Page, memory: MemoryMock) {
   return page.locator('[data-testid="memory-page"]')
 }
 
-test('已接入：状态计数 / 最近记忆 / 笔记全部渲染', async ({ page }) => {
+test('已接入：状态计数 / 最近日志 / 笔记全部渲染', async ({ page }) => {
   const mem = await openMemory(page, { mode: 'ok', recent: RECENT, notes: NOTES, search: SEARCH })
 
   await expect(mem.getByText('已接入')).toBeVisible()
@@ -67,7 +67,7 @@ test('已接入：状态计数 / 最近记忆 / 笔记全部渲染', async ({ pa
 test('搜索命中：带上关键词与 limit 调 MemorySearch，结果上屏', async ({ page, callLog }) => {
   const mem = await openMemory(page, { mode: 'ok', recent: RECENT, notes: NOTES, search: SEARCH })
 
-  await mem.getByPlaceholder('搜索记忆内容（关键词）…').fill('索引')
+  await mem.getByPlaceholder('搜索日志内容（关键词）…').fill('索引')
   await mem.getByRole('button', { name: '搜索' }).click()
 
   await expect(mem.getByText('慢 SQL 排查：先看 EXPLAIN 的索引命中')).toBeVisible()
@@ -81,17 +81,17 @@ test('搜索命中：带上关键词与 limit 调 MemorySearch，结果上屏', 
 test('搜索空态：无命中时明确提示，不编造结果', async ({ page }) => {
   const mem = await openMemory(page, { mode: 'ok', recent: RECENT, notes: NOTES, search: SEARCH })
 
-  await mem.getByPlaceholder('搜索记忆内容（关键词）…').fill('不存在的关键词 xyz')
+  await mem.getByPlaceholder('搜索日志内容（关键词）…').fill('不存在的关键词 xyz')
   await mem.getByRole('button', { name: '搜索' }).click()
 
-  await expect(mem.getByText('没有找到相关记忆。')).toBeVisible()
+  await expect(mem.getByText('没有找到相关日志。')).toBeVisible()
 })
 
 test('按 Agent 过滤：下拉选中后 MemorySearch 带上 agentId', async ({ page, callLog }) => {
   const mem = await openMemory(page, { mode: 'ok', recent: RECENT, notes: NOTES, search: SEARCH })
 
-  await mem.getByPlaceholder('搜索记忆内容（关键词）…').fill('SQL')
-  await mem.getByRole('button', { name: '全部 Agent' }).click()
+  await mem.getByPlaceholder('搜索日志内容（关键词）…').fill('SQL')
+  await mem.getByRole('button', { name: '全部会话' }).click()
   await mem.getByRole('option', { name: '前端' }).click()
   await mem.getByRole('button', { name: '搜索' }).click()
 
@@ -145,7 +145,7 @@ test('笔记保存失败：后端错误原文上屏', async ({ page }) => {
 test('未启用：disabled 时展示未接入空态，保留跳知识库入口', async ({ page }) => {
   const mem = await openMemory(page, { mode: 'disabled' })
 
-  await expect(mem.getByText('记忆后端尚未接入')).toBeVisible()
+  await expect(mem.getByText('会话日志尚未接入')).toBeVisible()
   await expect(mem.getByRole('button', { name: '打开知识库' })).toBeVisible()
   await expect(mem.getByText('事件 3')).toHaveCount(0)
 })

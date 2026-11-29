@@ -20,6 +20,7 @@ func (f *failingVerify) Writes() bool        { return false }
 func (f *failingVerify) Schema() json.RawMessage {
 	return json.RawMessage(`{"type":"object","properties":{}}`)
 }
+
 // verifyCall 必须带空参数：tc() 默认塞 {"a":"x"}，会被 schema 校验拦下，
 // 那样测的就变成"参数错误"，而不是"验证失败"。
 func verifyCall() tool.Call {
@@ -113,5 +114,157 @@ func TestVerifyFailsResetAfterGreen(t *testing.T) {
 	}
 	if st.Phase == PhaseDone {
 		t.Fatalf("模型一直在重复调用，不该正常收尾：%s", st.Phase)
+	}
+}
+
+type stubBashTool struct{ wrote bool }
+
+func (*stubBashTool) Name() string        { return "bash" }
+func (*stubBashTool) Description() string { return "bash" }
+func (*stubBashTool) Writes() bool        { return true }
+func (*stubBashTool) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}}}`)
+}
+func (s *stubBashTool) Execute(context.Context, json.RawMessage) tool.Result {
+	res := tool.OK("ok")
+	res.Meta.WroteCode = s.wrote
+	return res
+}
+
+func bashCall() tool.Call {
+	return tool.Call{ID: "b1", Name: "bash", Input: json.RawMessage(`{"command":"sed -i s/a/b/ main.go"}`)}
+}
+
+func editCall(path string) tool.Call {
+	return tool.Call{ID: "e1", Name: "edit_file", Input: json.RawMessage(`{"path":"` + path + `"}`)}
+}
+
+// 改了代码却从不调用 verify：不能进入完成态。口头收尾会被反复拦下，满三次交给人。
+func TestCannotFinishWithoutPassingVerify(t *testing.T) {
+	v := &scriptedVerify{red: 0}
+	reg := tool.NewRegistry()
+	reg.Register(&stubEditCodeTool{})
+	reg.Register(v)
+
+	m := &scriptedModel{turns: []llm.Turn{
+		{Calls: []tool.Call{editCall("main.go")}},
+		{Text: "改好了，做完了。"},
+	}}
+	r, _ := newRunner(m, reg)
+	st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
+	if st.Phase == PhaseDone {
+		t.Fatalf("未跑 verify 却完成了：phase=%s text=%q", st.Phase, st.FinalText)
+	}
+	if st.Phase != PhaseFailed || !strings.Contains(st.StopReason, "尚未通过 verify") {
+		t.Fatalf("应在多次未验证收尾后交人：phase=%s reason=%q", st.Phase, st.StopReason)
+	}
+	if v.exe.Load() != 0 {
+		t.Fatalf("本用例不应真正跑到 verify，实际 %d 次", v.exe.Load())
+	}
+}
+
+// 失败的 verify 不能清 dirty：之后再口头收尾仍不算完成。
+func TestCannotFinishAfterFailedVerify(t *testing.T) {
+	v := &scriptedVerify{red: 99}
+	reg := tool.NewRegistry()
+	reg.Register(&stubEditCodeTool{})
+	reg.Register(v)
+
+	m := &scriptedModel{turns: []llm.Turn{
+		{Calls: []tool.Call{editCall("main.go")}},
+		{Calls: []tool.Call{verifyCall()}},
+		{Text: "虽然红了，但改好了。"},
+	}}
+	r, _ := newRunner(m, reg)
+	st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
+	if st.Phase == PhaseDone {
+		t.Fatalf("verify 失败后口头收尾不应完成：text=%q", st.FinalText)
+	}
+	// 可能先因 verify 连红三次停下，也可能因多次未通过就收尾停下；两种都表示没放行。
+	if st.Phase != PhaseFailed {
+		t.Fatalf("phase=%s reason=%q，应失败而不是完成", st.Phase, st.StopReason)
+	}
+}
+
+// 通过的 verify 之后允许正常收尾。
+func TestPassingVerifyAllowsDone(t *testing.T) {
+	v := &scriptedVerify{red: 0}
+	reg := tool.NewRegistry()
+	reg.Register(&stubEditCodeTool{})
+	reg.Register(v)
+
+	m := &scriptedModel{turns: []llm.Turn{
+		{Calls: []tool.Call{editCall("main.go")}},
+		{Calls: []tool.Call{verifyCall()}},
+		{Text: "verify 通过，做完了。"},
+	}}
+	r, _ := newRunner(m, reg)
+	st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
+	if st.Phase != PhaseDone {
+		t.Fatalf("通过 verify 后应完成：phase=%s reason=%q", st.Phase, st.StopReason)
+	}
+	if v.exe.Load() != 1 {
+		t.Fatalf("verify 次数 = %d，期望 1", v.exe.Load())
+	}
+	if !strings.Contains(st.FinalText, "做完了") {
+		t.Fatalf("finalText = %q", st.FinalText)
+	}
+}
+
+// 一次拦截不够：第一次口头收尾被拦后，第二次仍不能完成。
+func TestSecondVerbalFinishAfterNudgeStillBlocked(t *testing.T) {
+	v := &scriptedVerify{red: 0}
+	reg := tool.NewRegistry()
+	reg.Register(&stubEditCodeTool{})
+	reg.Register(v)
+
+	m := &scriptedModel{turns: []llm.Turn{
+		{Calls: []tool.Call{editCall("pkg/a.go")}},
+		{Text: "做完了。"},
+		{Text: "还是做完了。"},
+	}}
+	r, _ := newRunner(m, reg)
+	st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
+	if st.Phase == PhaseDone {
+		t.Fatalf("第二次口头收尾被放行了：text=%q", st.FinalText)
+	}
+	if v.exe.Load() != 0 {
+		t.Fatalf("不应跑到 verify，实际 %d", v.exe.Load())
+	}
+}
+
+// bash / sed 改了代码文件时，也要过 verify，不能只认 write_file / edit_file。
+func TestBashWroteCodeRequiresVerifyBeforeDone(t *testing.T) {
+	v := &scriptedVerify{red: 0}
+	reg := tool.NewRegistry()
+	reg.Register(&stubBashTool{wrote: true})
+	reg.Register(v)
+
+	m := &scriptedModel{turns: []llm.Turn{
+		{Calls: []tool.Call{bashCall()}},
+		{Text: "用 sed 改好了。"},
+	}}
+	r, _ := newRunner(m, reg)
+	st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
+	if st.Phase == PhaseDone {
+		t.Fatalf("bash 改代码后未 verify 就完成了：text=%q", st.FinalText)
+	}
+
+	// 对照：bash 没改代码文件时，口头收尾可以直接完成。
+	v2 := &scriptedVerify{red: 0}
+	reg2 := tool.NewRegistry()
+	reg2.Register(&stubBashTool{wrote: false})
+	reg2.Register(v2)
+	m2 := &scriptedModel{turns: []llm.Turn{
+		{Calls: []tool.Call{bashCall()}},
+		{Text: "只是跑了测试。"},
+	}}
+	r2, _ := newRunner(m2, reg2)
+	st2 := r2.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "跑一下"}}})
+	if st2.Phase != PhaseDone {
+		t.Fatalf("bash 未改代码时应允许完成：phase=%s reason=%q", st2.Phase, st2.StopReason)
+	}
+	if v2.exe.Load() != 0 {
+		t.Fatalf("未改代码不应被要求 verify，实际 %d", v2.exe.Load())
 	}
 }

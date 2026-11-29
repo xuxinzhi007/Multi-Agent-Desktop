@@ -42,7 +42,8 @@ var supervisorPlanner = planWithModel
 //
 // 只有拆解这一步是 Supervisor 独有的（模型先给出子任务列表）。
 // 建子会话、开工作树、并行跑、收汇总都走 runSpawn，和 delegate 工具同一套。
-func (a *Agent) executeSupervisor(m *Manager, runCtx context.Context, text, channelID, contextText string, blocks []llm.Block) {
+func (a *Agent) executeSupervisor(m *Manager, runCtx context.Context, in turnInput) {
+	text, channelID := in.Text, in.ChannelID
 	if channelID != "" {
 		m.finish(a, StatusError, "Supervisor 只在单聊里使用")
 		return
@@ -103,6 +104,11 @@ func (a *Agent) executeSupervisor(m *Manager, runCtx context.Context, text, chan
 		summary = note + "\n\n" + summary
 	}
 
+	if in.FromFeishu {
+		a.noteTurnReply(summary)
+		a.setIdleOrQueued(m)
+		return
+	}
 	msg := llm.Message{Role: "assistant", Content: summary, Timestamp: time.Now().Unix()}
 	a.mu.Lock()
 	a.Messages = append(a.Messages, msg)

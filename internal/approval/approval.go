@@ -36,7 +36,39 @@ type View struct {
 	// Sig 是 bash 的命令族签名（如 "go test"）；文件工具为空。
 	// 签名解析不出时为空，这条调用不入记忆。
 	Sig string `json:"sig,omitempty"`
+	// Why 用一句话说清为什么现在要问：当前档位，以及这次为什么不能自动放行。
+	Why string `json:"why,omitempty"`
+	// RootAgentID / RootAgentName 是这张卡所属的根会话。子会话申请时，
+	// AgentID 仍是申请方，根会话用来标明「属于谁」。
+	RootAgentID   string `json:"rootAgentId,omitempty"`
+	RootAgentName string `json:"rootAgentName,omitempty"`
+	// ParentID 是申请方的直接父会话；根会话为空。
+	ParentID string `json:"parentId,omitempty"`
 }
+
+// Done 是一张卡已经有结果时发给界面的收尾事件。
+// 任一侧（桌面、终端、飞书）决定后都会发，另一侧用它收起按钮并展示结果。
+type Done struct {
+	ID       string `json:"id"`
+	Allow    bool   `json:"allow"`
+	Remember bool   `json:"remember,omitempty"`
+	Project  bool   `json:"project,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// Identity 是申请方在会话树里的位置，由 Manager 在挂卡时补上。
+type Identity struct {
+	RootID   string
+	RootName string
+	ParentID string
+}
+
+// SessionPersister 把「本会话允许」落到会话存档。只在用户勾选记住时调用，
+// 恢复存档走 AllowTool，不会再进这里。
+type SessionPersister func(agentID, toolName, rootKey, sig string)
+
+// IdentityLookup 按申请方会话查出根会话和父会话。查找失败时各字段可为空。
+type IdentityLookup func(agentID string) Identity
 
 // Mode 是这个会话的权限模式。
 //
@@ -121,15 +153,18 @@ type Center struct {
 	modes map[string]Mode
 	// roots 是每个会话能碰的目录集合（主目录 + 附加目录，绝对路径）。
 	// 由 Manager 在选目录 / 恢复存档时同步过来；auto 档靠它判断文件是否在工作区内。
-	roots    map[string]workdir.Roots
-	projects *ProjectStore
-	timeout  time.Duration
-	seq      atomic.Uint64
+	roots     map[string]workdir.Roots
+	projects  *ProjectStore
+	timeout   time.Duration
+	seq       atomic.Uint64
+	lookup    IdentityLookup
+	persister SessionPersister
 }
 
 type waiter struct {
-	view View
-	ch   chan decision
+	view   View
+	autoOK bool
+	ch     chan decision
 }
 
 type decision struct {
@@ -198,6 +233,53 @@ func (c *Center) rootsOf(agentID string) workdir.Roots {
 	defer c.mu.Unlock()
 	out := append(workdir.Roots(nil), c.roots[agentID]...)
 	return out
+}
+
+// SetIdentityLookup 挂上会话树查询。Approve 建卡时用来填写根会话和父会话。
+func (c *Center) SetIdentityLookup(fn IdentityLookup) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.lookup = fn
+	c.mu.Unlock()
+}
+
+// SetSessionPersister 挂上「本会话允许」的落盘函数。用户勾选记住时，
+// 按段（bash）或按工具调用；与 project-allow.json 是两套清单，不要混用。
+func (c *Center) SetSessionPersister(fn SessionPersister) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.persister = fn
+	c.mu.Unlock()
+}
+
+func (c *Center) identityOf(agentID string) Identity {
+	if c == nil {
+		return Identity{}
+	}
+	c.mu.Lock()
+	fn := c.lookup
+	c.mu.Unlock()
+	if fn == nil || agentID == "" {
+		return Identity{}
+	}
+	return fn(agentID)
+}
+
+func (c *Center) persistSession(agentID, toolName, rootKey, sig string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	fn := c.persister
+	c.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	fn(agentID, toolName, rootKey, sig)
 }
 
 // SetMode 改一个会话的权限模式。
@@ -301,22 +383,34 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 		return true, ""
 	}
 	id := fmt.Sprintf("ap-%d-%d", time.Now().UnixNano(), c.seq.Add(1))
+	ident := c.identityOf(agentID)
+	rootID, rootName := ident.RootID, ident.RootName
+	if rootID == "" {
+		rootID = agentID
+	}
+	if rootName == "" && rootID == agentID {
+		rootName = agentName
+	}
 	view := View{
-		ID:        id,
-		AgentID:   agentID,
-		AgentName: agentName,
-		Tool:      call.Name,
-		Title:     call.Preview.Title,
-		Detail:    call.Preview.Detail,
-		Diff:      call.Preview.Diff,
-		CreatedAt: time.Now().Unix(),
-		Root:      rootKey,
-		Sig:       sig,
+		ID:            id,
+		AgentID:       agentID,
+		AgentName:     agentName,
+		Tool:          call.Name,
+		Title:         call.Preview.Title,
+		Detail:        call.Preview.Detail,
+		Diff:          call.Preview.Diff,
+		CreatedAt:     time.Now().Unix(),
+		Root:          rootKey,
+		Sig:           sig,
+		Why:           approvalWhy(mode, call),
+		RootAgentID:   rootID,
+		RootAgentName: rootName,
+		ParentID:      ident.ParentID,
 	}
 	if view.Title == "" {
 		view.Title = call.Name
 	}
-	w := &waiter{view: view, ch: make(chan decision, 1)}
+	w := &waiter{view: view, autoOK: c.autoAllow(agentID, call), ch: make(chan decision, 1)}
 
 	c.mu.Lock()
 	c.pending[id] = w
@@ -324,7 +418,12 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 	c.mu.Unlock()
 	c.emitEvent("tool.approval", view)
 
-	defer c.drop(id)
+	failReason := ""
+	defer func() {
+		if c.dropIfPending(id) {
+			c.emitDone(Done{ID: id, Allow: false, Reason: failReason})
+		}
+	}()
 
 	// 等待上限跟会话生命周期对齐：ctx 带 deadline（长会话/看门狗）时以
 	// 剩余时间为准，没有 deadline 才用默认上限。注意这只是等待时长的边界，
@@ -347,6 +446,7 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 					for _, sigs := range rememberableSignatures(bashSigs) {
 						if d.remember {
 							c.remember(agentID, call.Name, rootKey, sigs)
+							c.persistSession(agentID, call.Name, rootKey, sigs)
 						}
 						if d.project {
 							_ = c.rememberProject(rootKey, call.Name, sigs)
@@ -356,6 +456,7 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 			} else {
 				if d.remember {
 					c.remember(agentID, call.Name, rootKey, sig)
+					c.persistSession(agentID, call.Name, rootKey, sig)
 				}
 				if d.project {
 					_ = c.rememberProject(rootKey, call.Name, sig)
@@ -364,9 +465,11 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 		}
 		return d.allow, d.reason
 	case <-ctx.Done():
-		return false, "这一轮已停止，审批取消"
+		failReason = "这一轮已停止，审批取消"
+		return false, failReason
 	case <-time.After(wait):
-		return false, "等待审批超时"
+		failReason = "等待审批超时"
+		return false, failReason
 	}
 }
 
@@ -530,8 +633,46 @@ func (c *Center) Apply(id string, d decision) error {
 	case w.ch <- d:
 	default:
 	}
-	c.emitEvent("tool.approval.done", map[string]any{"id": id})
+	c.emitDone(Done{ID: id, Allow: d.allow, Remember: d.remember, Project: d.project, Reason: d.reason})
 	return nil
+}
+
+// ResolvePendingForMode 按刚切到的档位收口还挂着的卡。
+// ask 原样保留；auto 只放行本来就符合自动档的文件编辑（工作区根内），
+// bash 与越界写仍等人决定；full 全部放行；readonly / plan 一律拒绝。
+func (c *Center) ResolvePendingForMode(agentID string, m Mode) {
+	if c == nil || agentID == "" {
+		return
+	}
+	type item struct {
+		id     string
+		autoOK bool
+	}
+	c.mu.Lock()
+	var list []item
+	for _, id := range c.order {
+		w, ok := c.pending[id]
+		if !ok || w.view.AgentID != agentID {
+			continue
+		}
+		list = append(list, item{id: id, autoOK: w.autoOK})
+	}
+	c.mu.Unlock()
+	for _, it := range list {
+		switch m {
+		case ModeAuto:
+			if !it.autoOK {
+				continue
+			}
+			_ = c.Decide(it.id, true, false, "已切到自动")
+		case ModeFull:
+			_ = c.Decide(it.id, true, false, "已切到全部放开")
+		case ModeReadOnly:
+			_ = c.Decide(it.id, false, false, "已切到只读")
+		case ModePlan:
+			_ = c.Decide(it.id, false, false, "已切到计划模式")
+		}
+	}
 }
 
 // Pending 返回还没决定的审批，界面打开时用来补状态。
@@ -602,23 +743,22 @@ func (c *Center) remember(agentID, toolName, rootKey, sig string) {
 	c.mu.Unlock()
 }
 
-// drop 在等待结束时清掉卡片，正常 Decide 已经删过，重复删是幂等的。
-func (c *Center) drop(id string) {
+// dropIfPending 在等待结束时清掉还挂着的卡片。正常 Decide / Apply 已经删过，
+// 这时返回 false，避免超时路径再发一张重复的收尾事件。
+func (c *Center) dropIfPending(id string) bool {
 	c.mu.Lock()
-	_, still := c.pending[id]
-	if still {
-		delete(c.pending, id)
-		for i, cur := range c.order {
-			if cur == id {
-				c.order = append(c.order[:i], c.order[i+1:]...)
-				break
-			}
+	defer c.mu.Unlock()
+	if _, still := c.pending[id]; !still {
+		return false
+	}
+	delete(c.pending, id)
+	for i, cur := range c.order {
+		if cur == id {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			break
 		}
 	}
-	c.mu.Unlock()
-	if still {
-		c.emitEvent("tool.approval.done", map[string]any{"id": id})
-	}
+	return true
 }
 
 func (c *Center) projectAllowed(rootKey, toolName, sig string) bool {
@@ -645,9 +785,34 @@ func (c *Center) rememberProject(rootKey, toolName, sig string) error {
 	return s.Allow(rootKey, toolName, sig)
 }
 
+func (c *Center) emitDone(d Done) {
+	c.emitEvent("tool.approval.done", d)
+}
+
 func (c *Center) emitEvent(name string, data any) {
 	if c == nil || c.emit == nil {
 		return
 	}
 	c.emit(name, data)
+}
+
+// approvalWhy 用当前档位说明为什么这张卡会出现。不把内部签名、记忆键写进去。
+func approvalWhy(mode Mode, call tool.Call) string {
+	switch mode {
+	case ModeAsk:
+		if call.Name == "bash" {
+			return "当前是谨慎模式：执行命令需要你确认。"
+		}
+		return "当前是谨慎模式：每次写操作都需要你确认。"
+	case ModeAuto:
+		if call.Name == "bash" {
+			return "当前是自动模式：工作区内改文件不用问，但执行命令仍需要你确认。"
+		}
+		return "当前是自动模式：这次写操作不在工作区根内，或不是自动放行的文件编辑，需要你确认。"
+	default:
+		if call.Name == "bash" {
+			return "这条命令还没有被本会话或本项目允许过，需要你确认。"
+		}
+		return "这次写操作还没有被本会话或本项目允许过，需要你确认。"
+	}
 }

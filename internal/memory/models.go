@@ -1,8 +1,9 @@
-// Package memory 是独立于 internal/knowledge（JSONL 知识库）的结构化记忆存储。
+// Package memory 是独立于 internal/knowledge（JSONL 知识库）的会话事件日志存储。
 //
 // 存储介质是单文件 SQLite（modernc.org/sqlite，纯 Go、无 cgo），FTS5 做关键词召回，
 // 中文用 trigram tokenizer 建索引，短词/漏网词再走 LIKE 兜底。本包只负责读写，
-// 不依赖 main 包，也不与 knowledge 包共享文件。
+// 不依赖 main 包，也不与 knowledge 包共享文件。事件日志供 memory_search 检索；
+// 库内仍保留笔记与事实表，但不把它们当作结论或第二套知识库。
 package memory
 
 // Event 是一条带时间戳的流水事件（对话、工具调用、观察到的事实等）。

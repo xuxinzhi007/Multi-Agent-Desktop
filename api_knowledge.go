@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 
 	"multi-agent-desktop/internal/knowledge"
 )
@@ -12,6 +13,9 @@ import (
 func (s *API) UpsertNote(n KnowledgeNote) (KnowledgeNote, error) {
 	if s.kb == nil {
 		return KnowledgeNote{}, fmt.Errorf("知识库未初始化")
+	}
+	if strings.TrimSpace(n.Source) == "" {
+		n.Source = "manual"
 	}
 	saved, err := s.kb.Upsert(n)
 	if err != nil {
@@ -76,8 +80,8 @@ func (s *API) ListNotesByTag(tag string) []KnowledgeNote {
 	return knowledge.ListNotesByTag(notes, tag)
 }
 
-// AttachNoteToAgent 把一条笔记作为 system message 注入指定会话，
-// 后续对话会把它作为上下文。返回更新后的会话视图。
+// AttachNoteToAgent 把一条笔记挂到指定会话。之后各轮的系统提示只带已挂上的目录。
+// 返回更新后的会话视图。
 func (s *API) AttachNoteToAgent(noteId, agentId string) (AgentView, error) {
 	if s.kb == nil {
 		return AgentView{}, fmt.Errorf("知识库未初始化")

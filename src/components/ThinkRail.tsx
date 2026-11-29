@@ -14,6 +14,7 @@ export type ThinkStep = {
   target: string
   status: 'running' | 'ok' | 'error' | 'waiting' | 'cancelled'
   detail?: string
+  output?: string
 }
 
 export type Pace = { since: number; first?: number; heard?: 'reason' | 'text' }
@@ -124,9 +125,24 @@ export function Thinking({
   const showingResult = !current && !thinking && !!latest?.detail
   if (!showingResult && pace) parts.push(`已等 ${formatWait(waited)}`)
   if (!showingResult && pace?.first != null) parts.push(`首字 ${(pace.first / 1000).toFixed(1)}s`)
+  const liveOutput = current?.output ? tailLines(current.output, 12) : ''
+  const body = liveOutput || reasoning
+    ? (
+        <>
+          {liveOutput ? <pre className="c-think__output">{liveOutput}</pre> : null}
+          {reasoning || null}
+        </>
+      )
+    : undefined
   return (
     <ThinkRail live title={parts.join(' · ')} tone={current ? 'tool' : thinking ? 'think' : 'wait'}>
-      {reasoning || undefined}
+      {body}
     </ThinkRail>
   )
+}
+
+function tailLines(text: string, n: number): string {
+  const lines = text.replace(/\s+$/, '').split('\n')
+  if (lines.length <= n) return lines.join('\n')
+  return lines.slice(-n).join('\n')
 }

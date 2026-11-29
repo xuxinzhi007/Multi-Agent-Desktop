@@ -61,6 +61,16 @@ func TestRuntimeEventFromLoop(t *testing.T) {
 			},
 		},
 		{
+			name: "turn partial becomes notice",
+			in:   loop.Event{Kind: "turn.partial", Text: "一半"},
+			ok:   true, kind: rt.KindNotice,
+			check: func(t *testing.T, ev rt.Event) {
+				if ev.Text != "一半" || ev.Meta["steer"] != "partial" {
+					t.Fatalf("ev = %+v", ev)
+				}
+			},
+		},
+		{
 			name: "done final text",
 			in:   loop.Event{Kind: "done", Text: "all good"},
 			ok:   true, kind: rt.KindTurnFinished,

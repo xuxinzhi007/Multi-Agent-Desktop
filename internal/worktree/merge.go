@@ -3,6 +3,7 @@ package worktree
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -121,4 +122,177 @@ func splitLines(s string) []string {
 		}
 	}
 	return out
+}
+
+// Status 描述一份隔离工作树相对于主仓当前分支的状况，给合回/丢弃前看清楚。
+type Status struct {
+	Repo       string   `json:"repo"`
+	Path       string   `json:"path"`
+	Branch     string   `json:"branch"`
+	Into       string   `json:"into,omitempty"`
+	Dirty      bool     `json:"dirty"`
+	DirtyFiles []string `json:"dirtyFiles,omitempty"`
+	Ahead      int      `json:"ahead"`
+	Behind     int      `json:"behind"`
+	MainDirty  bool     `json:"mainDirty"`
+}
+
+// Inspect 读取工作树和主仓的脏状态、超前/落后提交数。
+// 路径不是工作树时返回错误，不猜测。
+func Inspect(ctx context.Context, wtPath string) (Status, error) {
+	repo, err := mainRepoOf(ctx, wtPath)
+	if err != nil {
+		return Status{}, err
+	}
+	branch, err := git(ctx, wtPath, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return Status{}, fmt.Errorf("读工作树分支失败：%w", err)
+	}
+	st := Status{
+		Repo:   repo,
+		Path:   wtPath,
+		Branch: strings.TrimSpace(branch),
+	}
+	wtStatus, err := git(ctx, wtPath, "status", "--porcelain")
+	if err != nil {
+		return Status{}, fmt.Errorf("读工作树状态失败：%w", err)
+	}
+	st.DirtyFiles = splitLines(wtStatus)
+	st.Dirty = len(st.DirtyFiles) > 0
+
+	into, err := git(ctx, repo, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return st, fmt.Errorf("读主仓分支失败：%w", err)
+	}
+	st.Into = strings.TrimSpace(into)
+	mainStatus, err := git(ctx, repo, "status", "--porcelain")
+	if err != nil {
+		return st, fmt.Errorf("读主仓状态失败：%w", err)
+	}
+	st.MainDirty = strings.TrimSpace(mainStatus) != ""
+
+	if st.Into != "" && st.Branch != "" && st.Into != st.Branch {
+		counts, countErr := git(ctx, repo, "rev-list", "--left-right", "--count", st.Into+"..."+st.Branch)
+		if countErr == nil {
+			var behind, ahead int
+			if _, scanErr := fmt.Sscanf(strings.TrimSpace(counts), "%d %d", &behind, &ahead); scanErr == nil {
+				st.Behind, st.Ahead = behind, ahead
+			}
+		}
+	}
+	return st, nil
+}
+
+// Explain 用中文说清这份工作树的状态，以及合回/丢弃会做什么。
+func (s Status) Explain() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "独立工作树 %s（分支 %s）", s.Path, s.Branch)
+	if s.Into != "" {
+		fmt.Fprintf(&b, "，主仓当前在 %s", s.Into)
+	}
+	b.WriteByte('\n')
+	if s.Dirty {
+		fmt.Fprintf(&b, "工作树有 %d 个未提交改动，合回前需要先 commit（工具不会替你提交）。\n", len(s.DirtyFiles))
+	} else {
+		b.WriteString("工作树工作区干净。\n")
+	}
+	if s.MainDirty {
+		b.WriteString("主仓有未提交改动，合回前需要先处理（commit 或 stash），否则会拒绝合并。\n")
+	}
+	if s.Into != "" && s.Branch != s.Into {
+		fmt.Fprintf(&b, "相对 %s：超前 %d 个提交、落后 %d 个提交。\n", s.Into, s.Ahead, s.Behind)
+	}
+	b.WriteString("合回：把已提交的改动并入主仓当前分支（优先 fast-forward；冲突则中止，主仓回到合并前）。成功后删除这份工作树和 mad/ 分支。\n")
+	b.WriteString("丢弃：删除工作树目录和 mad/ 分支，未合回的提交和未提交改动都会丢掉，主仓不受影响。")
+	return b.String()
+}
+
+// CleanupMerged 在合回成功后收掉工作树并删除已合并的 mad/ 分支，不留目录和分支残骸。
+func CleanupMerged(ctx context.Context, info Info) error {
+	return removeManaged(ctx, info, false)
+}
+
+// Discard 丢掉一份由本应用管理的隔离工作树：强制删除目录，并删除对应的 mad/ 分支。
+// 未提交改动和未合并提交都会丢失；调用方必须先向用户说清楚。
+// 不是本应用建的路径（不在 .mad-worktrees 下、分支不是 mad/）会拒绝，以免误删用户目录。
+func Discard(ctx context.Context, info Info) error {
+	return removeManaged(ctx, info, true)
+}
+
+func removeManaged(ctx context.Context, info Info, forceBranch bool) error {
+	if info.Path == "" && info.Branch == "" {
+		return nil
+	}
+	if info.Repo == "" && info.Path != "" {
+		if repo, err := mainRepoOf(ctx, info.Path); err == nil {
+			info.Repo = repo
+		}
+	}
+	if info.Path != "" && info.Repo != "" && !Managed(info.Repo, info.Path) {
+		return fmt.Errorf("拒绝删除不受管理的路径：%s 不在该仓库的 .mad-worktrees 下", info.Path)
+	}
+	if info.Branch == "" && info.Path != "" {
+		if br, err := git(ctx, info.Path, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+			info.Branch = strings.TrimSpace(br)
+		}
+	}
+	// 先检查分支名，再删目录：否则误传 main 之类会把工作树先拆掉。
+	if info.Branch != "" && !strings.HasPrefix(info.Branch, "mad/") {
+		return fmt.Errorf("只会删除 mad/ 前缀的隔离分支，拒绝删除 %s", info.Branch)
+	}
+	removeErr := Remove(ctx, info)
+	var branchErr error
+	if info.Repo != "" && info.Branch != "" {
+		branchErr = deleteManagedBranch(ctx, info.Repo, info.Branch, forceBranch)
+	}
+	if info.Path != "" {
+		pruneEmptyWorktreeParents(info.Path)
+	}
+	if removeErr != nil {
+		if branchErr != nil {
+			return fmt.Errorf("%w；同时未能删除分支 %s：%v", removeErr, info.Branch, branchErr)
+		}
+		return removeErr
+	}
+	if branchErr != nil {
+		return fmt.Errorf("工作树已删除，但未能删除分支 %s：%w", info.Branch, branchErr)
+	}
+	return nil
+}
+
+func deleteManagedBranch(ctx context.Context, repo, branch string, force bool) error {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return nil
+	}
+	if !strings.HasPrefix(branch, "mad/") {
+		return fmt.Errorf("只会删除 mad/ 前缀的隔离分支，拒绝删除 %s", branch)
+	}
+	if !branchExists(repo, branch) {
+		return nil
+	}
+	flag := "-d"
+	if force {
+		flag = "-D"
+	}
+	if _, err := git(ctx, repo, "branch", flag, branch); err != nil {
+		if !force {
+			// 合回后按理已经是祖先；若判定失败再强制删，避免留下 mad/ 残骸。
+			if _, err2 := git(ctx, repo, "branch", "-D", branch); err2 == nil {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+func pruneEmptyWorktreeParents(path string) {
+	// 路径形态：<仓库父目录>/.mad-worktrees/<仓库名>/<slug>
+	dir := filepath.Dir(filepath.Clean(path))
+	if filepath.Base(filepath.Dir(dir)) != worktreeDirName {
+		return
+	}
+	_ = os.Remove(dir)               // 仓库名这一层，只有空才成功
+	_ = os.Remove(filepath.Dir(dir)) // .mad-worktrees 本身，只有空才成功
 }

@@ -45,6 +45,14 @@ func runtimeEventFromLoop(ev loop.Event) (rt.Event, bool) {
 			Text:   ev.Text,
 			Meta:   map[string]string{"compact": step},
 		}, true
+	case "turn.partial":
+		// 生成被插话打断：把已流出的文本收成一条助手消息，但不结束这一轮。
+		return rt.Event{
+			Kind:   rt.KindNotice,
+			Text:   ev.Text,
+			Notice: &rt.Notice{Severity: "info", Title: "插话打断", Description: ev.Text},
+			Meta:   map[string]string{"steer": "partial"},
+		}, true
 	case "delta":
 		if ev.Text == "" {
 			return rt.Event{}, false

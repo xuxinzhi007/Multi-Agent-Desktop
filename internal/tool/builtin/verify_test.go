@@ -329,3 +329,46 @@ func decodeVerifyReport(t *testing.T, res tool.Result) verifyReport {
 	}
 	return rep
 }
+
+func TestVerifyOverrideNotesDefaultSuiteSkipped(t *testing.T) {
+	dir := tmpDir(t)
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module m\n\ngo 1.22\n"), 0o644)
+	v := &Verify{WorkDir: dir}
+	in, _ := json.Marshal(verifyInput{Cmd: "go list ./..."})
+	res := v.Execute(context.Background(), in)
+	if res.Status != tool.StatusOK {
+		t.Fatalf("status=%s content=%s", res.Status, res.Content)
+	}
+	if !strings.Contains(res.Content, "默认检查套件被跳过") {
+		t.Fatalf("覆盖命令的结果应写明默认套件被跳过：%s", res.Content)
+	}
+	if !strings.Contains(res.Content, "go list ./...") {
+		t.Fatalf("应写出实际跑的覆盖命令：%s", res.Content)
+	}
+}
+
+func TestVerifyRunsGoAndTSGroupsInParallel(t *testing.T) {
+	v := &Verify{WorkDir: tmpDir(t)}
+	sleep := "sleep 0.35"
+	if runtime.GOOS == "windows" {
+		sleep = "powershell -NoProfile -Command Start-Sleep -Milliseconds 350"
+	}
+	steps := []verifyStep{
+		{Kind: "go", Command: sleep},
+		{Kind: "ts", Command: sleep},
+	}
+	start := time.Now()
+	out := v.runSteps(context.Background(), steps, 8*time.Second)
+	elapsed := time.Since(start)
+	if len(out) != 2 {
+		t.Fatalf("results = %d", len(out))
+	}
+	for i, vc := range out {
+		if vc.Status != "ok" {
+			t.Fatalf("step %d status=%s lines=%v", i, vc.Status, vc.ErrorLines)
+		}
+	}
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("Go 与 TS 应并发，墙钟 %s 过长（串行约 700ms）", elapsed)
+	}
+}
