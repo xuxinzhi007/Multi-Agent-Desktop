@@ -1,5 +1,6 @@
 // Package knowledge 提供面向多 agent 的轻量知识库：
-// 人类编写的短笔记（约定、术语、偏好），在 agent 创建时注入 system prompt。
+// 人类编写的短笔记（约定、术语、偏好）。system prompt 里只放本会话已挂上的标题目录，
+// 正文由 agent 用 list_notes 按需取；默认不再倾倒全库。
 package knowledge
 
 import (
@@ -7,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -17,9 +19,9 @@ type Scope = string
 
 // Scope 常量。
 const (
-	ScopeGlobal  = ""           // 全局（兼容现状）
-	ScopeAgent   = "agent:"     // agent 私有前缀
-	ScopeChannel = "channel:"   // 频道私有前缀
+	ScopeGlobal  = ""         // 全局（兼容现状）
+	ScopeAgent   = "agent:"   // agent 私有前缀
+	ScopeChannel = "channel:" // 频道私有前缀
 )
 
 // Note 是一条知识笔记。
@@ -29,8 +31,8 @@ type Note struct {
 	Body      string   `json:"body"`
 	Tags      []string `json:"tags,omitempty"`
 	Scope     Scope    `json:"scope,omitempty"`
-	Source    string   `json:"source,omitempty"`    // manual / auto / imported
-	Related   []string `json:"related,omitempty"`   // 关联笔记 ID
+	Source    string   `json:"source,omitempty"`  // manual / auto / imported
+	Related   []string `json:"related,omitempty"` // 关联笔记 ID
 	At        int64    `json:"at"`
 	UpdatedAt int64    `json:"updatedAt,omitempty"`
 }
@@ -52,10 +54,11 @@ type Store interface {
 
 // fileStore 用 JSONL 落盘：追加是 O(1) 且崩溃安全；删除时整体重写。
 type fileStore struct {
-	mu    sync.Mutex
-	path  string
-	notes map[string]Note
-	order []string
+	mu      sync.Mutex
+	path    string
+	notes   map[string]Note
+	order   []string
+	modTime time.Time
 }
 
 // NewFileStore 打开（或创建）一个 JSONL 知识库文件。
@@ -64,6 +67,7 @@ func NewFileStore(path string) (Store, error) {
 	if err := s.load(); err != nil {
 		return nil, err
 	}
+	s.touch()
 	return s, nil
 }
 
@@ -114,6 +118,7 @@ func (s *fileStore) load() error {
 func (s *fileStore) Upsert(n Note) (Note, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 
 	if n.ID == "" {
 		n.ID = fmt.Sprintf("note-%d", time.Now().UnixNano())
@@ -143,6 +148,7 @@ func (s *fileStore) Upsert(n Note) (Note, error) {
 		if err := f.Close(); err != nil {
 			return Note{}, fmt.Errorf("knowledge: close: %w", err)
 		}
+		s.touch()
 	}
 	return n, nil
 }
@@ -151,6 +157,7 @@ func (s *fileStore) Upsert(n Note) (Note, error) {
 func (s *fileStore) Query(q Query) []Note {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 
 	needle := strings.ToLower(strings.TrimSpace(q.Text))
 	out := make([]Note, 0, len(s.order))
@@ -183,6 +190,7 @@ func (s *fileStore) Query(q Query) []Note {
 func (s *fileStore) Delete(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.refreshLocked()
 
 	if _, ok := s.notes[id]; !ok {
 		return false
@@ -229,7 +237,44 @@ func (s *fileStore) rewriteLocked() error {
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("knowledge: close temp: %w", err)
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	s.touch()
+	return nil
+}
+
+// refreshLocked 在文件比内存新时重新读入。
+// 进程外直接改 JSONL 时，界面下一次查询才能看到，而不是一直拿着启动时的副本。
+func (s *fileStore) refreshLocked() {
+	if s.path == "" {
+		return
+	}
+	st, err := os.Stat(s.path)
+	if err != nil {
+		return
+	}
+	if !s.modTime.IsZero() && !st.ModTime().After(s.modTime) {
+		return
+	}
+	next := &fileStore{path: s.path, notes: make(map[string]Note)}
+	if err := next.load(); err != nil {
+		return
+	}
+	s.notes = next.notes
+	s.order = next.order
+	s.modTime = st.ModTime()
+}
+
+func (s *fileStore) touch() {
+	if s.path == "" {
+		return
+	}
+	st, err := os.Stat(s.path)
+	if err != nil {
+		return
+	}
+	s.modTime = st.ModTime()
 }
 
 func hasAllTags(have, want []string) bool {
@@ -246,6 +291,61 @@ func hasAllTags(have, want []string) bool {
 		}
 	}
 	return true
+}
+
+// Catalog 把笔记渲染成目录：只有标题和来源，不包含正文。
+// 调用方应只传入本会话已挂上的笔记，不要把全库塞进来。
+func Catalog(notes []Note, limit int) string {
+	if len(notes) == 0 {
+		return ""
+	}
+	total := len(notes)
+	if limit > 0 && len(notes) > limit {
+		notes = notes[:limit]
+	}
+	var b strings.Builder
+	b.WriteString("本会话已挂上的笔记（用 list_notes 取正文；这不是被压缩的对话，也不是全库目录）：\n")
+	for _, n := range notes {
+		title := strings.TrimSpace(n.Title)
+		if title == "" {
+			title = n.ID
+		}
+		b.WriteString("- ")
+		b.WriteString(title)
+		b.WriteString("（")
+		b.WriteString(SourceLabel(n.Source))
+		b.WriteString("）")
+		if len(n.Tags) > 0 {
+			b.WriteString(" [")
+			b.WriteString(strings.Join(n.Tags, ","))
+			b.WriteString("]")
+		}
+		b.WriteString("\n")
+	}
+	if total > len(notes) {
+		b.WriteString("（已挂上共 ")
+		b.WriteString(strconv.Itoa(total))
+		b.WriteString(" 条，这里只列前 ")
+		b.WriteString(strconv.Itoa(len(notes)))
+		b.WriteString(" 条；用 list_notes 查看已挂上的其余笔记）\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// SourceLabel 把笔记来源写成给人看的短标签。
+func SourceLabel(source string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "auto":
+		return "自动"
+	case "manual":
+		return "手动"
+	case "imported":
+		return "导入"
+	case "":
+		return "未标注"
+	default:
+		return source
+	}
 }
 
 // Render 把笔记渲染成 system prompt 片段，供 agent 注入。
@@ -408,6 +508,42 @@ func trimByBudget(notes []Note, recentText string, budget int) []Note {
 	return out
 }
 
+func sharesText(role, hay string) bool {
+	br := []rune(strings.ToLower(strings.TrimSpace(role)))
+	if len(br) < 2 || hay == "" {
+		return false
+	}
+	for n := min(8, len(br)); n >= 2; n-- {
+		for i := 0; i+n <= len(br); i++ {
+			if strings.Contains(hay, string(br[i:i+n])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func bioTokens(role string) []string {
+	role = strings.TrimSpace(role)
+	if role == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(role, func(r rune) bool {
+		return r == ' ' || r == '，' || r == '。' || r == '、' || r == '/' || r == '：' || r == ':'
+	})
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if len([]rune(p)) < 2 || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
 // MatchNotesForAgent 根据 agent 角色匹配相关知识。
 func MatchNotesForAgent(role string, notes []Note) []Note {
 	var matched []Note
@@ -431,6 +567,9 @@ func MatchNotesForAgent(role string, notes []Note) []Note {
 	}
 
 	keywords := roleKeywords[role]
+	if bio := bioTokens(role); len(bio) > 0 {
+		keywords = append(keywords, bio...)
+	}
 	if len(keywords) == 0 {
 		return matched
 	}
@@ -439,18 +578,19 @@ func MatchNotesForAgent(role string, notes []Note) []Note {
 		if seen[n.ID] {
 			continue
 		}
-		for _, tag := range n.Tags {
-			tagLower := strings.ToLower(tag)
+		hay := strings.ToLower(n.Title + " " + strings.Join(n.Tags, " "))
+		hit := sharesText(role, hay)
+		if !hit {
 			for _, kw := range keywords {
-				if strings.Contains(tagLower, strings.ToLower(kw)) {
-					matched = append(matched, n)
-					seen[n.ID] = true
+				if strings.Contains(hay, strings.ToLower(kw)) {
+					hit = true
 					break
 				}
 			}
-			if seen[n.ID] {
-				break
-			}
+		}
+		if hit {
+			matched = append(matched, n)
+			seen[n.ID] = true
 		}
 	}
 

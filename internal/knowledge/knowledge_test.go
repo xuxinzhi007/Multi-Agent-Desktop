@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // newTempFileStore 在临时目录创建 JSONL 知识库，并在清理时校验文件可读。
@@ -304,6 +305,29 @@ func TestConcurrentUpsertKeepsFileValid(t *testing.T) {
 	}
 }
 
+func TestQuerySeesExternalAppend(t *testing.T) {
+	s, path := newTempFileStore(t)
+	if _, err := s.Upsert(Note{ID: "old", Title: "旧", Body: "一条"}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("{\"id\":\"new\",\"title\":\"新笔记\",\"body\":\"外部写入\"}\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(path, future, future); err != nil {
+		t.Fatal(err)
+	}
+	all := s.Query(Query{})
+	if len(all) != 2 || all[1].Title != "新笔记" {
+		t.Fatalf("notes=%v", all)
+	}
+}
+
 func ids(notes []Note) []string {
 	out := make([]string, len(notes))
 	for i, n := range notes {
@@ -319,4 +343,12 @@ func contains(hay []string, needle string) bool {
 		}
 	}
 	return false
+}
+
+func TestBioMatchesNotes(t *testing.T) {
+	notes := []Note{{ID: "n1", Title: "登录超时排查", Scope: "team"}}
+	got := MatchNotesForAgent("在修登录超时", notes)
+	if len(got) != 1 || got[0].ID != "n1" {
+		t.Fatalf("got %+v", got)
+	}
 }

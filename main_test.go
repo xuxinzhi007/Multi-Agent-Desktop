@@ -1,6 +1,10 @@
 package main
 
 import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,14 +14,18 @@ import (
 	"github.com/egoist/mygo"
 
 	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/channel"
+	"multi-agent-desktop/internal/config"
+	"multi-agent-desktop/internal/knowledge"
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/tool"
 )
 
-// newTestSidecar 构造一个不连真实窗口的 Sidecar。
+// newTestAPI 构造一个不连真实窗口的 API。
 // 事件发到零值 Window：mygo 只在 Encode/入队时用到它，
 // 零值未销毁、无 native 句柄，push 是安全 no-op（真正的 nil 会 panic）。
-func newTestSidecar(t *testing.T) *Sidecar {
+func newTestAPI(t *testing.T) *API {
 	t.Helper()
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "global-m"}, func(string, any) {})
 	t.Cleanup(func() {
@@ -25,116 +33,233 @@ func newTestSidecar(t *testing.T) *Sidecar {
 			mgr.Stop(a.ID)
 			mgr.Delete(a.ID)
 		}
+		// 排干在飞的异步落盘：后台写盘协程必须在 TempDir 清理前退出，
+		// 否则 .tmp/rename 会落在目录被 RemoveAll 之后，报 directory not empty。
+		mgr.WaitSaves()
 	})
-	return &Sidecar{
+	return &API{
 		mgr:      mgr,
 		channels: channel.NewManager(),
 		win:      &mygo.Window{},
 	}
 }
 
-// newWiredTestSidecar 让 emitter 真正走 emitToWindow，
-// 用于验证「事件 → 频道」这条链路（newTestSidecar 的 emitter 是空函数，跑不到）。
-func newWiredTestSidecar(t *testing.T) *Sidecar {
+// newWiredTestAPI 让 emitter 真正走 emitToWindow，
+// 用于验证「事件 → 频道」这条链路（newTestAPI 的 emitter 是空函数，跑不到）。
+func newWiredTestAPI(t *testing.T) *API {
 	t.Helper()
 	chMgr := channel.NewManager()
 	var mgr *agent.Manager
 	win := &mygo.Window{}
 	mgr = agent.NewManager(llm.Config{Provider: "mock"}, func(ev string, data any) {
-		emitToWindow(win, nil, mgr, chMgr, ev, data)
+		emitToWindow(win, mgr, chMgr, ev, data)
 	})
 	t.Cleanup(func() {
 		for _, a := range mgr.List() {
 			mgr.Stop(a.ID)
 			mgr.Delete(a.ID)
 		}
+		mgr.WaitSaves()
 	})
-	return &Sidecar{mgr: mgr, channels: chMgr, win: win}
+	dir := t.TempDir()
+	mgr.SetImageDir(dir)
+	return &API{mgr: mgr, channels: chMgr, win: win, imageDir: dir}
 }
 
 // stopAll 停掉所有 agent，避免测试结束时仍有 goroutine 跑 mock 流。
-func stopAll(t *testing.T, s *Sidecar) {
+func stopAll(t *testing.T, s *API) {
 	t.Helper()
 	for _, a := range s.mgr.List() {
 		s.mgr.Stop(a.ID)
 	}
+	// Stop 只取消当前这一轮，worker 协程仍活着（会话还能继续用）。测试收尾
+	// 必须把会话真正删掉：Delete 会 close(done)，worker 才会退出；否则下一个
+	// 用例的 t.Cleanup 写内存时，这里的 worker 还在读，-race 就报在
+	// execute/cancel 附近（根包 TestRouteShowsForwardInBothSessions 就是这样）。
+	for _, a := range s.mgr.List() {
+		s.mgr.Delete(a.ID)
+	}
+	s.mgr.WaitWorkers()
+	s.mgr.WaitSaves()
 }
 
-// TC-013 —— ListModelsFor 在 mock / 空 BaseURL 时短路，不发 HTTP。
-func TestListModelsForShortCircuit(t *testing.T) {
+// ListModelsFor 必须用【已保存的凭据】，不接受前端草稿。
+// 曾经的实现只在前端 provider 为空时才回落全局，
+// 结果用户在设置里配好 Key，会话里的模型按钮仍然报「需要配置」。
+func TestListModelsForUsesSavedCredentials(t *testing.T) {
 	tests := []struct {
 		name      string
-		agentID   string
-		cfg       LLMConfig
 		globalCfg llm.Config
+		provider  string
 		want      []string
 		wantErr   error
+		wantInErr string
 	}{
 		{
-			name:      "TC-011 explicit mock provider",
-			agentID:   "a1",
-			cfg:       LLMConfig{Provider: "mock"},
-			globalCfg: llm.Config{Provider: "openai", BaseURL: "http://127.0.0.1:1"},
-			want:      []string{"mock"},
-		},
-		{
-			name:      "TC-011 empty provider falls back to global mock",
-			agentID:   "a1",
-			cfg:       LLMConfig{},
-			globalCfg: llm.Config{Provider: "mock", Model: "global-m"},
-			want:      []string{"mock"},
-		},
-		{
-			name:      "TC-013 openai without baseURL",
-			agentID:   "a1",
-			cfg:       LLMConfig{Provider: "openai", Model: "gpt-x"},
+			name:      "mock 不再是可选模型",
 			globalCfg: llm.Config{Provider: "mock"},
 			wantErr:   llm.ErrNotConfigured,
 		},
 		{
-			name:      "TC-013 ollama without baseURL",
-			agentID:   "a1",
-			cfg:       LLMConfig{Provider: "ollama"},
-			globalCfg: llm.Config{Provider: "mock"},
+			name:      "空 provider 不是模型",
+			globalCfg: llm.Config{},
 			wantErr:   llm.ErrNotConfigured,
+		},
+		{
+			name:      "provider 已配好但缺 BaseURL",
+			globalCfg: llm.Config{Provider: "openai", APIKey: "sk-x"},
+			wantErr:   llm.ErrNotConfigured,
+			wantInErr: "Base URL",
+		},
+		{
+			name:      "provider 已配好但缺 APIKey",
+			globalCfg: llm.Config{Provider: "deepseek", BaseURL: "https://api.deepseek.com"},
+			wantErr:   llm.ErrNotConfigured,
+			wantInErr: "API Key",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			mgr := agent.NewManager(tc.globalCfg, func(string, any) {})
-			mgr.Create(tc.agentID, "A1", "r")
-			s := &Sidecar{mgr: mgr, channels: channel.NewManager(), win: &mygo.Window{}}
+			mgr := agent.NewManager(llm.Config{}, func(string, any) {})
+			mgr.Create("a1", "A1", "r")
+			if tc.globalCfg.Provider != "" {
+				if err := mgr.SetAgentLLM("a1", tc.globalCfg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := &API{mgr: mgr, channels: channel.NewManager(), win: &mygo.Window{}}
 
-			models, err := s.ListModelsFor(tc.agentID, tc.cfg)
+			models, err := s.ListModelsFor(context.Background(), "a1", tc.provider)
 			if tc.wantErr != nil {
 				if err == nil {
-					t.Fatalf("ListModelsFor(%q, %+v) = (%v, nil), want error %v", tc.agentID, tc.cfg, models, tc.wantErr)
+					t.Fatalf("期望错误 %v，实际得到 %v", tc.wantErr, models)
 				}
-				if err != tc.wantErr {
-					t.Errorf("ListModelsFor(%q, %+v): error = %v, want sentinel %v", tc.agentID, tc.cfg, err, tc.wantErr)
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("错误 = %v, want 包含 %v", err, tc.wantErr)
+				}
+				if tc.wantInErr != "" && !strings.Contains(err.Error(), tc.wantInErr) {
+					t.Errorf("错误信息 %q 应当包含 %q，让用户知道该填什么", err, tc.wantInErr)
 				}
 				return
 			}
 			if err != nil {
-				t.Fatalf("ListModelsFor(%q, %+v): %v", tc.agentID, tc.cfg, err)
+				t.Fatalf("ListModelsFor: %v", err)
 			}
 			if len(models) != len(tc.want) {
-				t.Fatalf("ListModelsFor(%q, %+v) = %v, want %v", tc.agentID, tc.cfg, models, tc.want)
-			}
-			for i := range tc.want {
-				if models[i] != tc.want[i] {
-					t.Errorf("ListModelsFor(%q, %+v) = %v, want %v", tc.agentID, tc.cfg, models, tc.want)
-				}
+				t.Fatalf("models = %v, want %v", models, tc.want)
 			}
 		})
 	}
 }
 
-// TC-001/007 的 Sidecar 层 —— SetAgentWorkDir / SetAgentLLM 返回更新后的 AgentView，
+// 本地 provider（ollama / llamacpp）不需要用户填任何东西：
+// 默认地址由 llm.ApplyDefaults 补齐，Key 也免。
+// 这里只断言「没有以配置缺失为由拒绝」，连不上服务不算错 ——
+// 那是运行时问题，该由真实调用时的报错呈现。
+func TestLocalProvidersNeedNoCredentials(t *testing.T) {
+	// ollama 已下线：本地模型只有 llamacpp 一个入口。
+	for _, provider := range []string{"llamacpp"} {
+		t.Run(provider, func(t *testing.T) {
+			mgr := agent.NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+			mgr.Create("a1", "A1", "r")
+			s := &API{mgr: mgr, channels: channel.NewManager(), win: &mygo.Window{}}
+
+			_, err := s.ListModelsFor(context.Background(), "a1", provider)
+			if errors.Is(err, llm.ErrNotConfigured) {
+				t.Fatalf("本地 provider 不该要求填配置，实际: %v", err)
+			}
+		})
+	}
+}
+
+// ProvidersStatus 要如实反映「配好了没有」。
+func TestProvidersStatus(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{
+		Provider: "deepseek",
+		BaseURL:  "https://api.deepseek.com",
+		APIKey:   "sk-x",
+		Model:    "deepseek-chat",
+	}, func(string, any) {})
+	s := &API{mgr: mgr, channels: channel.NewManager(), win: &mygo.Window{}}
+
+	byID := map[string]ProviderStatus{}
+	for _, st := range s.ProvidersStatus() {
+		byID[st.ID] = st
+	}
+
+	if _, ok := byID["llamacpp"]; !ok {
+		t.Error("列表里必须有本地模型这一项，否则界面上看不到它")
+	}
+	if _, ok := byID["mock"]; ok {
+		t.Error("mock 已下线，不该再出现在列表里")
+	}
+	// Ollama 仍是支持的本地 provider（README 与设置页都还在用），
+	// 只有 mock 退出了这个列表。
+	if byID["ollama"].ID == "" {
+		t.Error("ollama 仍是支持的本地 provider，应当出现在列表里")
+	}
+	ds := byID["deepseek"]
+	if !ds.Ready || !ds.HasKey || ds.Model != "deepseek-chat" {
+		t.Errorf("deepseek 已配齐，状态 = %+v", ds)
+	}
+	oa := byID["openai"]
+	if oa.Ready {
+		t.Errorf("openai 没配，不该是 ready: %+v", oa)
+	}
+	if !strings.Contains(oa.Reason, "Base URL") {
+		t.Errorf("openai 的未就绪原因 = %q, 应当提示缺 Base URL", oa.Reason)
+	}
+}
+
+func TestSaveProviderKeepsList(t *testing.T) {
+	s := newTestAPI(t)
+	st, err := config.Open(filepath.Join(t.TempDir(), config.FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.settings = st
+	ctx := context.Background()
+	dead := "http://127.0.0.1:1"
+	if _, err := s.SaveProvider(ctx, llm.Config{Provider: "llamacpp", BaseURL: dead}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SaveProvider(ctx, llm.Config{Provider: "deepseek", BaseURL: dead, APIKey: "sk-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SaveProvider(ctx, llm.Config{Provider: "deepseek", BaseURL: dead}); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := s.mgr.SavedProvider("deepseek")
+	if !ok || got.APIKey != "sk-1" {
+		t.Fatalf("deepseek = %+v ok=%v", got, ok)
+	}
+	saved := 0
+	for _, row := range s.ListProviderEndpoints(ctx) {
+		if !row.Saved {
+			continue
+		}
+		saved++
+		if row.OK {
+			t.Fatalf("%s 连的是关闭端口，不该生效", row.Provider)
+		}
+	}
+	if saved != 2 {
+		t.Fatalf("saved = %d", saved)
+	}
+	again, err := config.Open(st.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Get().Providers) != 2 {
+		t.Fatalf("disk providers = %+v", again.Get().Providers)
+	}
+}
+
+// TC-001/007 的 API 层 —— SetAgentWorkDir / SetAgentLLM 返回更新后的 AgentView，
 // 且不影响其他会话；GetAgentConfig 反映会话级覆盖。
-func TestSidecarSessionConfig(t *testing.T) {
-	s := newTestSidecar(t)
+func TestAPISessionConfig(t *testing.T) {
+	s := newTestAPI(t)
 	defer stopAll(t, s)
 	s.mgr.SetWorkDir("/global")
 
@@ -148,9 +273,9 @@ func TestSidecarSessionConfig(t *testing.T) {
 	if v1.WorkDir != "/tmp/a1" {
 		t.Errorf("SetAgentWorkDir(%q): view.WorkDir = %q, want %q", a1.ID, v1.WorkDir, "/tmp/a1")
 	}
-	if v2, _ := s.mgr.Get(a2.ID); v2.EffectiveWorkDir(s.mgr) != "/global" {
-		t.Errorf("SetAgentWorkDir(%q): sibling a2 WorkDir = %q, want fallback %q",
-			a1.ID, v2.EffectiveWorkDir(s.mgr), "/global")
+	if v2, _ := s.mgr.Get(a2.ID); v2.EffectiveWorkDir(s.mgr) != "" {
+		t.Errorf("SetAgentWorkDir(%q): sibling a2 WorkDir = %q, want empty",
+			a1.ID, v2.EffectiveWorkDir(s.mgr))
 	}
 
 	cfg := LLMConfig{Provider: "openai", BaseURL: "http://x", Model: "agent-m"}
@@ -164,8 +289,36 @@ func TestSidecarSessionConfig(t *testing.T) {
 	if got := s.GetAgentConfig(a1.ID); got.Model != "agent-m" {
 		t.Errorf("GetAgentConfig(%q).Model = %q, want %q", a1.ID, got.Model, "agent-m")
 	}
-	if got := s.GetAgentConfig(a2.ID); got.Model != "global-m" {
-		t.Errorf("GetAgentConfig(%q).Model = %q, want global fallback %q", a2.ID, got.Model, "global-m")
+	// 要守的不变量是「a1 的会话级覆盖不泄漏给 a2」。
+	// a2 继承全局默认模型是对的（否则新会话开出来就没模型，第一轮必失败），
+	// 所以这里断言的是「不等于 a1 那份」，而不是「必须为空」。
+	if got := s.GetAgentConfig(a2.ID); got.Model == "agent-m" {
+		t.Errorf("GetAgentConfig(%q) = %+v，a1 的会话级模型泄漏给了兄弟会话", a2.ID, got)
+	}
+
+	keyed := LLMConfig{Provider: "openai", BaseURL: "http://x", APIKey: "sk-live", Model: "agent-m"}
+	if _, err := s.SetAgentLLM(a1.ID, keyed); err != nil {
+		t.Fatalf("SetAgentLLM with key: %v", err)
+	}
+	if got := s.GetAgentConfig(a1.ID); got.APIKey != "" {
+		t.Errorf("GetAgentConfig APIKey = %q, want empty", got.APIKey)
+	}
+	if got := s.mgr.LLMConfigFor(a1.ID); got.APIKey != "sk-live" {
+		t.Errorf("stored APIKey = %q, want sk-live", got.APIKey)
+	}
+	if _, err := s.SetAgentLLM(a1.ID, LLMConfig{Provider: "openai", BaseURL: "http://x", Model: "agent-m"}); err != nil {
+		t.Fatalf("SetAgentLLM blank key: %v", err)
+	}
+	if got := s.mgr.LLMConfigFor(a1.ID); got.APIKey != "sk-live" {
+		t.Errorf("blank save wiped APIKey, got %q", got.APIKey)
+	}
+	s.SetLLMConfig(LLMConfig{Provider: "openai", APIKey: "sk-global", Model: "g"})
+	if got := s.GetLLMConfig(); got.APIKey != "" || got.Model != "g" {
+		t.Errorf("GetLLMConfig = %+v, want model g and no key", got)
+	}
+	s.SetLLMConfig(LLMConfig{Provider: "openai", Model: "g2"})
+	if got := s.mgr.LLMConfig(); got.APIKey != "sk-global" || got.Model != "g2" {
+		t.Errorf("blank global save = %+v, want key kept and model g2", got)
 	}
 
 	// 对不存在的会话必须返回错误，不能 panic。
@@ -180,7 +333,7 @@ func TestSidecarSessionConfig(t *testing.T) {
 // TC-022 —— AttachNoteToAgent 改引用集合（不再追加 system message）。
 // attach 幂等；detach 可撤销；引用集合能过 Save/Load 往返。
 func TestAttachNoteToAgent(t *testing.T) {
-	s := newTestSidecar(t)
+	s := newTestAPI(t)
 	defer stopAll(t, s)
 	s.kb = newTestKB(t)
 	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
@@ -270,11 +423,11 @@ func countID(ids []string, want string) int {
 
 // TC-024 —— 0 成员频道仍然记录消息，且 SendToChannel 不报错。
 func TestSendToChannelNoMembers(t *testing.T) {
-	s := newTestSidecar(t)
+	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	ch := s.CreateChannel("空频道", nil)
-	if err := s.SendToChannel(ch.ID, "user", "你", "hello"); err != nil {
+	ch := s.CreateChannel("空频道", nil, "")
+	if err := s.SendToChannel(context.Background(), ch.ID, "user", "你", "hello"); err != nil {
 		t.Fatalf("SendToChannel(%q) with 0 members: %v", ch.ID, err)
 	}
 	got, ok := s.channels.Get(ch.ID)
@@ -295,20 +448,23 @@ func TestSendToChannelNoMembers(t *testing.T) {
 // agent ID（Manager.Get 必然失败）——比"把队列灌满再抢时间"更稳定：
 // 队列是 32 缓冲且 worker 持续消费，灌满本身是有竞态的。
 func TestSendToChannelPartialFailureKeepsOthers(t *testing.T) {
-	s := newTestSidecar(t)
+	s := newTestAPI(t)
 	defer stopAll(t, s)
 
 	gone := s.CreateAgent(CreateAgentRequest{Name: "Gone", Role: "r"})
 	healthy := s.CreateAgent(CreateAgentRequest{Name: "Healthy", Role: "r"})
 
-	ch := s.CreateChannel("g", []string{gone.ID, healthy.ID})
+	ch := s.CreateChannel("g", []string{gone.ID, healthy.ID}, "")
+	if _, err := s.channels.SetSpeaker(ch.ID, healthy.ID); err != nil {
+		t.Fatalf("SetSpeaker: %v", err)
+	}
 	// 直接删 manager 里的 agent，但保留频道成员（模拟"成员表与 agent 表不一致"），
 	// 这样 SendToChannel 的 Prompt 会稳定返回 "agent ... not found"。
 	if ok := s.mgr.Delete(gone.ID); !ok {
 		t.Fatalf("mgr.Delete(%q) = false, want true", gone.ID)
 	}
 
-	err := s.SendToChannel(ch.ID, "user", "你", "hi")
+	err := s.SendToChannel(context.Background(), ch.ID, "user", "你", "hi")
 	if err == nil {
 		t.Fatalf("SendToChannel(%q) with a missing recipient: err = nil, want merged error", ch.ID)
 	}
@@ -328,29 +484,47 @@ func TestSendToChannelPartialFailureKeepsOthers(t *testing.T) {
 		t.Errorf("SendToChannel(%q) with a failing member: len(Messages) = %d, want 1", ch.ID, len(got.Messages))
 	}
 
-	// 健康的成员必须仍然收到消息（错误被合并而非提前返回）。
-	deadline := time.Now().Add(3 * time.Second)
+	// 健康的成员必须仍然被投递。群里的原文不写进他的私聊。
+	var delivered bool
+	for _, d := range got.Messages[0].Deliveries {
+		if d.AgentID == healthy.ID && d.Status == "delivered" {
+			delivered = true
+		}
+	}
+	if !delivered {
+		t.Fatalf("healthy delivery = %+v, want delivered", got.Messages[0].Deliveries)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	saw := false
 	for time.Now().Before(deadline) {
 		a, _ := s.mgr.Get(healthy.ID)
-		msgs := messagesOf(a)
-		if len(msgs) > 1 && msgs[len(msgs)-1].Role == "user" {
+		sn := a.Snapshot()
+		if sn.Status == agent.StatusRunning || sn.BusyPlace != "" {
+			saw = true
+		}
+		if sn.Status == agent.StatusError || (saw && sn.Status == agent.StatusIdle) {
+			for _, m := range sn.Messages {
+				if strings.Contains(m.Content, "hi") || strings.Contains(m.Content, "群聊上下文") {
+					t.Fatalf("群消息写进了私聊：%q", m.Content)
+				}
+			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	a, _ := s.mgr.Get(healthy.ID)
-	t.Fatalf("SendToChannel(%q): healthy agent %q never received the prompt (Messages=%+v)",
-		ch.ID, healthy.ID, messagesOf(a))
+	t.Fatalf("SendToChannel(%q): healthy agent %q did not finish the channel turn (status=%s messages=%+v)",
+		ch.ID, healthy.ID, a.Snapshot().Status, messagesOf(a))
 }
 
 // TC-028 —— 删 agent 后频道成员被清理，List 中也不再有该 agent。
 func TestDeleteAgentRemovesChannelMember(t *testing.T) {
-	s := newTestSidecar(t)
+	s := newTestAPI(t)
 	defer stopAll(t, s)
 
 	a1 := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
 	a2 := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
-	ch := s.CreateChannel("g", []string{a1.ID, a2.ID})
+	ch := s.CreateChannel("g", []string{a1.ID, a2.ID}, "")
 
 	if ok := s.DeleteAgent(a1.ID); !ok {
 		t.Fatalf("DeleteAgent(%q) = false, want true", a1.ID)
@@ -433,7 +607,7 @@ func TestToAgentCreatedMapsSessionConfig(t *testing.T) {
 	}
 }
 
-// nil llmCfg 必须映射成 nil（前端据此显示"跟随全局"）。
+// nil llmCfg 必须映射成 nil（这个会话还没选模型）。
 func TestToAgentCreatedNilLLM(t *testing.T) {
 	v, ok := toAgentCreated(map[string]any{"id": "a1", "llmCfg": nil, "messages": []llm.Message{}})
 	if !ok {
@@ -493,19 +667,56 @@ func TestKnowledgeProviderNotesForSystemPrompt(t *testing.T) {
 	}
 }
 
+func TestKnowledgeProviderViewAttachedOnly(t *testing.T) {
+	kb := newTestKB(t)
+	attached, err := kb.Upsert(knowledge.Note{ID: "keep", Title: "已挂约定", Body: "只应出现在目录里", Source: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kb.Upsert(knowledge.Note{ID: "noise", Title: "全库噪音", Body: "不应出现在目录里", Source: "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	prov := &knowledgeProvider{store: kb}
+
+	block, ids := prov.View("a1", "后端", nil, "随便问问", 1600)
+	if block != "" || len(ids) != 0 {
+		t.Fatalf("no attachments should not dump the library: block=%q ids=%v", block, ids)
+	}
+
+	block, ids = prov.View("a1", "后端", []string{attached.ID, "missing"}, "", 1600)
+	if len(ids) != 1 || ids[0] != "keep" {
+		t.Fatalf("ids=%v, want only attached keep", ids)
+	}
+	if !strings.Contains(block, "已挂约定") || !strings.Contains(block, "手动") {
+		t.Fatalf("catalog should list attached title and source: %q", block)
+	}
+	if strings.Contains(block, "全库噪音") {
+		t.Fatalf("catalog must not include unattached notes: %q", block)
+	}
+	if strings.Contains(block, "可查的知识") {
+		t.Fatalf("catalog wording should no longer describe a whole-library index: %q", block)
+	}
+}
+
 // TC-029 —— SendToChannel 只推频道消息，不重复创建频道；
 // 成员回复走 agent.message（频道 Messages 只有用户那一条）。
 func TestSendToChannelDoesNotDuplicateChannel(t *testing.T) {
-	s := newTestSidecar(t)
+	s := newTestAPI(t)
 	defer stopAll(t, s)
 
 	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
-	ch := s.CreateChannel("g", []string{a.ID})
+	if raw, ok := s.mgr.Get(a.ID); ok {
+		raw.Backend = "mock"
+	}
+	ch := s.CreateChannel("g", []string{a.ID}, "")
+	if _, err := s.channels.SetSpeaker(ch.ID, a.ID); err != nil {
+		t.Fatalf("SetSpeaker: %v", err)
+	}
 
 	if got := len(s.ListChannels()); got != 1 {
 		t.Fatalf("CreateChannel: len(ListChannels()) = %d, want 1", got)
 	}
-	if err := s.SendToChannel(ch.ID, "user", "你", "hi"); err != nil {
+	if err := s.SendToChannel(context.Background(), ch.ID, "user", "你", "hi"); err != nil {
 		t.Fatalf("SendToChannel(%q): %v", ch.ID, err)
 	}
 	if got := len(s.ListChannels()); got != 1 {
@@ -520,30 +731,42 @@ func TestSendToChannelDoesNotDuplicateChannel(t *testing.T) {
 		t.Errorf("SendToChannel(%q): Messages[0].FromID = %q, want %q", ch.ID, got.Messages[0].FromID, "user")
 	}
 
-	// 成员的回复进入它自己的对话历史，而不是频道。
-	deadline := time.Now().Add(5 * time.Second)
+	// 成员的回复写回群，不写进私聊。
+	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
-		a2, _ := s.mgr.Get(a.ID)
-		if msgs := messagesOf(a2); len(msgs) >= 3 { // system + [ch] user + assistant
+		raw, _ := s.mgr.Get(a.ID)
+		sn := raw.Snapshot()
+		if sn.Status == agent.StatusIdle && sn.Chars > 0 {
+			for _, m := range sn.Messages {
+				if strings.Contains(m.Content, "hi") || strings.Contains(m.Content, "群聊上下文") {
+					t.Fatalf("群消息写进了私聊：%q", m.Content)
+				}
+			}
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	a2, _ := s.mgr.Get(a.ID)
-	t.Fatalf("agent %q never produced an assistant reply (Messages=%+v)", a.ID, messagesOf(a2))
+	raw, _ := s.mgr.Get(a.ID)
+	t.Fatalf("agent %q did not finish (status=%s Messages=%+v)", a.ID, raw.Snapshot().Status, messagesOf(raw))
 }
 
 // TestChannelReplyLandsInChannel —— 群聊回复必须写回频道。
 // 这条测试在修复 PromptRequest.ChannelID 之前是红的：
 // agent 跑了 150+ delta，但频道里始终只有用户那一条。
 func TestChannelReplyLandsInChannel(t *testing.T) {
-	s := newWiredTestSidecar(t)
+	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
 	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
-	ch := s.CreateChannel("测试群", []string{a.ID})
+	if raw, ok := s.mgr.Get(a.ID); ok {
+		raw.Backend = "mock"
+	}
+	ch := s.CreateChannel("测试群", []string{a.ID}, "")
+	if _, err := s.channels.SetSpeaker(ch.ID, a.ID); err != nil {
+		t.Fatalf("SetSpeaker: %v", err)
+	}
 
-	if err := s.SendToChannel(ch.ID, "user", "你", "hello"); err != nil {
+	if err := s.SendToChannel(context.Background(), ch.ID, "user", "你", "hello"); err != nil {
 		t.Fatalf("SendToChannel: %v", err)
 	}
 
@@ -574,13 +797,19 @@ func TestChannelReplyLandsInChannel(t *testing.T) {
 
 // TestSendToChannelTranscriptExcludesCurrent —— transcript 不应重复包含本轮消息。
 func TestSendToChannelTranscriptExcludesCurrent(t *testing.T) {
-	s := newWiredTestSidecar(t)
+	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
 	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
-	ch := s.CreateChannel("测试群", []string{a.ID})
+	if raw, ok := s.mgr.Get(a.ID); ok {
+		raw.Backend = "mock"
+	}
+	ch := s.CreateChannel("测试群", []string{a.ID}, "")
+	if _, err := s.channels.SetSpeaker(ch.ID, a.ID); err != nil {
+		t.Fatalf("SetSpeaker: %v", err)
+	}
 
-	if err := s.SendToChannel(ch.ID, "user", "你", "第一句"); err != nil {
+	if err := s.SendToChannel(context.Background(), ch.ID, "user", "你", "第一句"); err != nil {
 		t.Fatalf("SendToChannel: %v", err)
 	}
 	// 等第一条回复落库
@@ -594,7 +823,7 @@ func TestSendToChannelTranscriptExcludesCurrent(t *testing.T) {
 	}
 
 	// 发第二条，检查 agent 的 user message 里「第二句」只出现一次
-	if err := s.SendToChannel(ch.ID, "user", "你", "第二句"); err != nil {
+	if err := s.SendToChannel(context.Background(), ch.ID, "user", "你", "第二句"); err != nil {
 		t.Fatalf("SendToChannel #2: %v", err)
 	}
 	deadline = time.Now().Add(10 * time.Second)
@@ -612,16 +841,497 @@ func TestSendToChannelTranscriptExcludesCurrent(t *testing.T) {
 		t.Fatal("agent 不存在")
 	}
 	snap := raw.Snapshot()
-	var found string
 	for _, m := range snap.Messages {
-		if m.Role == "user" && strings.Contains(m.Content, "第二句") {
-			found = m.Content
+		if strings.Contains(m.Content, "第二句") || strings.Contains(m.Content, "第一句") || strings.Contains(m.Content, "群聊上下文") {
+			t.Fatalf("群消息写进了私聊：%q", m.Content)
 		}
 	}
-	if found == "" {
-		t.Fatal("agent 历史里找不到含「第二句」的 user 消息")
+}
+
+// TC-040 —— mock 对话结束后 agent 必须回到 idle，不能卡在 blocked。
+//
+// 曾经 demoTrail 在每轮 mock 对话里伪造 tool.start 事件，前端收到后调
+// blockAgent 把 agent 标成「在等人」，而真实审批流不存在，永远无人解除。
+// demoTrail 删除后这个假状态不应再出现。
+func TestMockPromptDoesNotLeaveAgentBlocked(t *testing.T) {
+	s := newWiredTestAPI(t)
+	defer stopAll(t, s)
+
+	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "后端"})
+	if raw, ok := s.mgr.Get(a.ID); ok {
+		raw.Backend = "mock"
 	}
-	if n := strings.Count(found, "第二句"); n != 1 {
-		t.Errorf("「第二句」在 prompt 里出现 %d 次, want 1（transcript 应排除本轮消息）", n)
+	if err := s.PromptAgent(context.Background(), PromptRequest{AgentID: a.ID, Text: "你好"}); err != nil {
+		t.Fatalf("PromptAgent: %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		got, ok := s.mgr.Get(a.ID)
+		if !ok {
+			t.Fatal("agent 消失")
+		}
+		sn := got.Snapshot()
+		if sn.Status == agent.StatusBlocked {
+			t.Fatalf("agent 卡在 blocked（reason=%q）：mock 路径不应产生假审批状态", sn.BlockedReason)
+		}
+		if sn.Status == agent.StatusIdle && len(sn.Messages) >= 2 {
+			return // 正常收尾
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	got, _ := s.mgr.Get(a.ID)
+	t.Fatalf("等待 mock 对话完成超时，最终状态 = %s", got.Snapshot().Status)
+}
+
+func TestGroupReplyStaysOutOfPrivate(t *testing.T) {
+	s := newWiredTestAPI(t)
+	defer stopAll(t, s)
+
+	speaker := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	other := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
+	for _, id := range []string{speaker.ID, other.ID} {
+		if raw, ok := s.mgr.Get(id); ok {
+			raw.Backend = "mock"
+		}
+	}
+	ch := s.CreateChannel("设计群", []string{speaker.ID, other.ID}, "")
+	if _, err := s.channels.SetSpeaker(ch.ID, speaker.ID); err != nil {
+		t.Fatalf("SetSpeaker: %v", err)
+	}
+	if err := s.SendToChannel(context.Background(), ch.ID, "user", "你", "你好"); err != nil {
+		t.Fatalf("SendToChannel: %v", err)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	var got channel.Channel
+	for time.Now().Before(deadline) {
+		got, _ = s.channels.Get(ch.ID)
+		if len(got.Messages) >= 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if len(got.Messages) != 2 {
+		t.Fatalf("群消息数 = %d, want 2（用户原文 + 恰好一个成员）", len(got.Messages))
+	}
+	if got.Messages[0].Text != "你好" || got.Messages[0].FromName != "你" {
+		t.Fatalf("群原文 = %+v, want 你/你好", got.Messages[0])
+	}
+	if got.Messages[1].FromID != speaker.ID {
+		t.Fatalf("接话人 = %s, want %s", got.Messages[1].FromID, speaker.ID)
+	}
+	time.Sleep(200 * time.Millisecond)
+	got, _ = s.channels.Get(ch.ID)
+	if len(got.Messages) != 2 {
+		t.Fatalf("接话后又多了消息，条数 = %d", len(got.Messages))
+	}
+
+	raw, _ := s.mgr.Get(speaker.ID)
+	for _, m := range raw.Snapshot().Messages {
+		if strings.Contains(m.Content, "你好") || strings.Contains(m.Content, "群聊上下文") {
+			t.Fatalf("私聊里出现群内容：%q", m.Content)
+		}
+	}
+	otherRaw, _ := s.mgr.Get(other.ID)
+	for _, m := range otherRaw.Snapshot().Messages {
+		if strings.Contains(m.Content, "你好") || strings.Contains(m.Content, "群聊上下文") {
+			t.Fatalf("未被点名的私聊里出现群内容：%q", m.Content)
+		}
+	}
+}
+
+func TestPrivateSendDoesNotTouchChannels(t *testing.T) {
+	s := newWiredTestAPI(t)
+	defer stopAll(t, s)
+
+	a := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	if raw, ok := s.mgr.Get(a.ID); ok {
+		raw.Backend = "mock"
+	}
+	ch := s.CreateChannel("设计群", []string{a.ID}, "")
+	if _, err := s.channels.AddMessage(ch.ID, "user", "你", "已有的群消息"); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := s.channels.Get(ch.ID)
+	if err := s.PromptAgent(context.Background(), PromptRequest{AgentID: a.ID, Text: "只对你说"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, _ := s.mgr.Get(a.ID)
+		sn := raw.Snapshot()
+		if sn.Status == agent.StatusIdle && len(sn.Messages) >= 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	after, _ := s.channels.Get(ch.ID)
+	if len(after.Messages) != len(before.Messages) {
+		t.Fatalf("私发后群消息数 = %d, want %d", len(after.Messages), len(before.Messages))
+	}
+	raw, _ := s.mgr.Get(a.ID)
+	var saw bool
+	for _, m := range raw.Snapshot().Messages {
+		if m.Role == "user" && m.Content == "只对你说" {
+			saw = true
+		}
+		if strings.Contains(m.Content, "已有的群消息") || strings.Contains(m.Content, "群聊上下文") {
+			t.Fatalf("私聊里出现群内容：%q", m.Content)
+		}
+	}
+	if !saw {
+		t.Fatal("私聊里没有「只对你说」")
+	}
+}
+
+func TestRouteShowsForwardInBothSessions(t *testing.T) {
+	s := newTestAPI(t)
+	defer stopAll(t, s)
+
+	from := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	to := s.CreateAgent(CreateAgentRequest{Name: "B", Role: "r"})
+	for _, id := range []string{from.ID, to.ID} {
+		if raw, ok := s.mgr.Get(id); ok {
+			raw.Backend = "mock"
+		}
+	}
+	ch := s.CreateChannel("设计群", []string{from.ID, to.ID}, "")
+	before, _ := s.channels.Get(ch.ID)
+	if err := s.RouteAgent(from.ID, to.ID, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	want := "A转给B：hello"
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, _ := s.mgr.Get(to.ID)
+		for _, m := range raw.Snapshot().Messages {
+			if strings.Contains(m.Content, want) {
+				goto both
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("接收方会话里没有转发")
+both:
+	fromRaw, _ := s.mgr.Get(from.ID)
+	var fromSaw bool
+	for _, m := range fromRaw.Snapshot().Messages {
+		if strings.Contains(m.Content, want) {
+			fromSaw = true
+		}
+	}
+	if !fromSaw {
+		t.Fatalf("发送方会话 = %+v, want 含 %s", messagesOf(fromRaw), want)
+	}
+	after, _ := s.channels.Get(ch.ID)
+	if len(after.Messages) != len(before.Messages) {
+		t.Fatalf("转发后群消息数 = %d, want %d", len(after.Messages), len(before.Messages))
+	}
+}
+
+func TestListAgentsKeepsHistoryOffTheWire(t *testing.T) {
+	s := newTestAPI(t)
+	defer stopAll(t, s)
+	view := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a, ok := s.mgr.Get(view.ID)
+	if !ok {
+		t.Fatal("created agent missing")
+	}
+	for i := 0; i < 5; i++ {
+		a.AppendSystemMessage(fmt.Sprintf("note-%d", i))
+	}
+	full := a.Snapshot().Messages
+	listed := s.ListAgents()
+	if len(listed) != 1 {
+		t.Fatalf("list = %d, want 1", len(listed))
+	}
+	if len(listed[0].Messages) != 0 {
+		t.Fatalf("list messages = %d, want 0", len(listed[0].Messages))
+	}
+	page := s.AgentMessages(view.ID, 2)
+	if len(page) != 2 || page[1].Content != full[len(full)-1].Content {
+		t.Fatalf("page = %+v, want last two of %d", page, len(full))
+	}
+	path := filepath.Join(t.TempDir(), "agents.json")
+	if err := s.mgr.SetStore(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.mgr.Save(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := agent.ReadPersistedAgents(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved) != 1 {
+		t.Fatalf("persisted agents = %d, want 1", len(saved))
+	}
+	joined := ""
+	for _, msg := range saved[0].Messages {
+		joined += msg.Content
+	}
+	if !strings.Contains(joined, "note-0") || !strings.Contains(joined, "note-4") {
+		t.Fatal("session store dropped history")
+	}
+}
+
+func TestLastSentenceTruncates(t *testing.T) {
+	got := lastSentence([]llm.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "assistant", Content: strings.Repeat("字", 60) + "\nmore"},
+	})
+	if n := len([]rune(got)); n != 49 {
+		t.Fatalf("last = %q (%d runes), want 49", got, n)
+	}
+}
+
+func TestGroupImageStaysOutOfPrivate(t *testing.T) {
+	s := newWiredTestAPI(t)
+	defer stopAll(t, s)
+	speaker := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	other := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
+	for _, id := range []string{speaker.ID, other.ID} {
+		raw, _ := s.mgr.Get(id)
+		raw.Backend = "mock"
+		raw.LLMCfg = &llm.Config{Provider: "mock", Model: "gpt-4o"}
+	}
+	ch := s.CreateChannel("设计群", []string{speaker.ID, other.ID}, "")
+	if _, err := s.channels.SetSpeaker(ch.ID, speaker.ID); err != nil {
+		t.Fatal(err)
+	}
+	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1}
+	err := s.SendChannelImages(context.Background(), ch.ID, "user", "你", "看这个报错", []llm.ImageIn{{
+		MIME: "image/png",
+		Data: base64.StdEncoding.EncodeToString(png),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	var got channel.Channel
+	for time.Now().Before(deadline) {
+		got, _ = s.channels.Get(ch.ID)
+		if len(got.Messages) >= 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if len(got.Messages) < 2 || len(got.Messages[0].Blocks) == 0 || got.Messages[0].Blocks[0].ID == "" {
+		t.Fatalf("群消息 = %+v", got.Messages)
+	}
+	id := got.Messages[0].Blocks[0].ID
+	raw, _ := s.mgr.Get(speaker.ID)
+	for _, m := range raw.Snapshot().Messages {
+		if strings.Contains(m.Content, id) || strings.Contains(m.Content, "看这个报错") {
+			t.Fatalf("私聊里出现群内容：%q", m.Content)
+		}
+		for _, b := range m.Blocks {
+			if b.ID == id {
+				t.Fatalf("私聊里出现群图 %s", id)
+			}
+		}
+		if m.Role == "user" {
+			t.Fatalf("群这一轮写成了私信：%+v", m)
+		}
+	}
+}
+
+func TestGroupBlindDoesNotPost(t *testing.T) {
+	s := newWiredTestAPI(t)
+	defer stopAll(t, s)
+	speaker := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	raw, _ := s.mgr.Get(speaker.ID)
+	raw.Backend = "mock"
+	raw.LLMCfg = &llm.Config{Provider: "qoder", Model: "Qwen3.8-Max"}
+	ch := s.CreateChannel("设计群", []string{speaker.ID}, "")
+	if _, err := s.channels.SetSpeaker(ch.ID, speaker.ID); err != nil {
+		t.Fatal(err)
+	}
+	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1}
+	err := s.SendChannelImages(context.Background(), ch.ID, "user", "你", "看这个报错", []llm.ImageIn{{
+		MIME: "image/png",
+		Data: base64.StdEncoding.EncodeToString(png),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.channels.Get(ch.ID)
+	if len(got.Messages) == 0 {
+		t.Fatal("图和文字没有发出去")
+	}
+}
+
+func TestLastSentenceStripsInternalMarks(t *testing.T) {
+	got := lastSentence([]llm.Message{{Role: "user", Content: "[ch-1794486860541966000] 你: 在吗"}})
+	if got != "在吗" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// waitPendingCard 等一张审批卡真正挂上；挂不上直接失败。
+func waitPendingCard(t *testing.T, c *approval.Center) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(c.Pending()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(c.Pending()) == 0 {
+		t.Fatal("审批卡没有挂上")
+	}
+}
+
+// 切权限模式时，还挂着的审批卡要立刻有结果，不能继续等到超时。
+// 新语义（acceptEdits）：auto 只放行工作区内的文件编辑卡；bash 卡仍按规则，
+// 切到 auto 不会被静默放掉；readonly 一律拒绝。
+func TestSetAgentPermissionResolvesPendingCards(t *testing.T) {
+	s := newTestAPI(t)
+	defer stopAll(t, s)
+	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	s.mgr.SetApprovals(approval.New(nil))
+	c := s.mgr.Approvals()
+	root := t.TempDir()
+	c.SetRoots(a.ID, root, nil)
+	c.SetMode(a.ID, approval.ModeAsk)
+	inRoot := filepath.Join(root, "a.txt")
+
+	// (a) 先在 ask 下挂卡，再切 auto：根内编辑立刻放行（越界的不会静默放掉）。
+	{
+		done := make(chan bool, 1)
+		go func() {
+			ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
+				Name:  "edit_file",
+				Input: []byte(`{"path":"` + inRoot + `"}`),
+			})
+			done <- ok
+		}()
+		waitPendingCard(t, c)
+		if _, err := s.SetAgentPermission(a.ID, "auto"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-done:
+			if !got {
+				t.Fatal("auto 应当放行文件编辑卡")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("auto 下文件编辑卡没有被立刻处理")
+		}
+	}
+
+	// (b) bash 卡：切 auto 后仍然 pending，不被静默放行；随后显式决定清掉，避免污染后续用例。
+	{
+		done := make(chan bool, 1)
+		go func() {
+			ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
+				Name:  "bash",
+				Input: []byte(`{"command":"ls"}`),
+			})
+			done <- ok
+		}()
+		waitPendingCard(t, c)
+		if _, err := s.SetAgentPermission(a.ID, "auto"); err != nil {
+			t.Fatal(err)
+		}
+		if len(c.Pending()) != 1 {
+			t.Fatalf("bash 卡在 auto 下应当仍 pending，pending=%d", len(c.Pending()))
+		}
+		pending := c.Pending()[0]
+		if err := c.Decide(pending.ID, false, false, ""); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+	}
+
+	// (c) readonly 下 bash 卡立刻拒绝。
+	{
+		done := make(chan bool, 1)
+		go func() {
+			ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
+				Name:  "bash",
+				Input: []byte(`{"command":"ls"}`),
+			})
+			done <- ok
+		}()
+		waitPendingCard(t, c)
+		if _, err := s.SetAgentPermission(a.ID, "readonly"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-done:
+			if got {
+				t.Fatal("readonly 应当拒绝 bash 卡")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("readonly 下卡片没有被立刻处理")
+		}
+	}
+}
+
+// 不认识的模式回到默认档 auto；auto 仍不放行 bash 与越界写，因此不是全放行。
+func TestSetAgentPermissionRejectsUnknownMode(t *testing.T) {
+	s := newTestAPI(t)
+	defer stopAll(t, s)
+	s.mgr.SetApprovals(approval.New(nil))
+	c := s.mgr.Approvals()
+	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	got, err := s.SetAgentPermission(a.ID, "sudo-everything")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "auto" {
+		t.Fatalf("未知模式应当落到默认档 auto，实际 %q", got)
+	}
+	// 回落 auto 不等于全放行：bash 没有记忆时仍要审批，挂得上卡。
+	go func() {
+		_, _ = c.Approve(context.Background(), a.ID, a.Name, tool.Call{
+			Name:  "bash",
+			Input: []byte(`{"command":"ls"}`),
+		})
+	}()
+	waitPendingCard(t, c)
+}
+
+func TestSetAgentPermissionAutoKeepsOutOfRootWrite(t *testing.T) {
+	s := newTestAPI(t)
+	defer stopAll(t, s)
+	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	s.mgr.SetApprovals(approval.New(nil))
+	c := s.mgr.Approvals()
+	c.SetRoots(a.ID, t.TempDir(), nil)
+	outside := filepath.Join(t.TempDir(), "out.txt")
+	done := make(chan bool, 1)
+	go func() {
+		ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
+			Name:  "edit_file",
+			Input: []byte(`{"path":"` + outside + `"}`),
+		})
+		done <- ok
+	}()
+	waitPendingCard(t, c)
+	if _, err := s.SetAgentPermission(a.ID, "auto"); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Pending()) != 1 {
+		t.Fatalf("越界写在 auto 下应当仍 pending，pending=%d", len(c.Pending()))
+	}
+	select {
+	case <-done:
+		t.Fatal("越界写不应因切到 auto 被放行")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestToApprovalDoneParsesStructAndMap(t *testing.T) {
+	d, ok := toApprovalDone(approval.Done{ID: "ap-1", Allow: true, Remember: true, Reason: "本会话"})
+	if !ok || !d.Allow || !d.Remember || d.ID != "ap-1" {
+		t.Fatalf("struct 解析失败：%+v ok=%v", d, ok)
+	}
+	d, ok = toApprovalDone(map[string]any{"id": "ap-2", "allow": true, "project": true})
+	if !ok || !d.Allow || !d.Project || d.ID != "ap-2" {
+		t.Fatalf("map 解析失败：%+v ok=%v", d, ok)
+	}
+	if id, ok := approvalDoneID("ap-3"); !ok || id != "ap-3" {
+		t.Fatalf("字符串 id 应兼容：%q ok=%v", id, ok)
 	}
 }

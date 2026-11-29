@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,15 +10,17 @@ import (
 	"testing"
 	"time"
 
+	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/tool"
 )
 
 // newQuietManager 返回一个不推事件的 Manager，用于只需读取状态的用例。
 func newQuietManager(t *testing.T, cfg llm.Config) *Manager {
 	t.Helper()
 	m := NewManager(cfg, func(string, any) {})
-	// 等异步落盘结束再让 t.TempDir 清理目录，否则残留 agents.json.tmp。
-	t.Cleanup(m.waitSaves)
+	// 等异步落盘结束并关掉 sessions.db，再让 t.TempDir 清理目录。
+	t.Cleanup(m.drainTest)
 	return m
 }
 
@@ -52,11 +53,11 @@ func TestSetAgentWorkDir(t *testing.T) {
 			wantInA1: "/tmp/a1",
 		},
 		{
-			name:     "TC-003 空串回落全局",
+			name:     "TC-003 空目录不再借用别的目录",
 			global:   "/global",
 			setA1:    "",
-			wantA1:   "/global",
-			wantA2:   "/global",
+			wantA1:   "",
+			wantA2:   "",
 			wantInA1: "",
 		},
 		{
@@ -64,7 +65,7 @@ func TestSetAgentWorkDir(t *testing.T) {
 			global:   "/global",
 			setA1:    "/tmp/a1",
 			wantA1:   "/tmp/a1",
-			wantA2:   "/global",
+			wantA2:   "",
 			wantInA1: "/tmp/a1",
 		},
 		{
@@ -185,11 +186,11 @@ func TestLoadLegacyAgentsJSON(t *testing.T) {
 	if a.Status != StatusIdle {
 		t.Errorf("Load legacy: Status = %q, want %q (restart resets to idle)", a.Status, StatusIdle)
 	}
-	if got := a.EffectiveWorkDir(m); got != "/global" {
-		t.Errorf("Load legacy: EffectiveWorkDir() = %q, want fallback %q", got, "/global")
+	if got := a.EffectiveWorkDir(m); got != "" {
+		t.Errorf("Load legacy: EffectiveWorkDir() = %q, want empty", got)
 	}
-	if got := a.EffectiveLLM(m); got.Model != "global-model" {
-		t.Errorf("Load legacy: EffectiveLLM().Model = %q, want fallback %q", got.Model, "global-model")
+	if got := a.EffectiveLLM(m); got.Model != "" || got.Provider != "" {
+		t.Errorf("Load legacy: EffectiveLLM() = %+v, want empty", got)
 	}
 }
 
@@ -202,10 +203,10 @@ func TestSessionLLMConfig(t *testing.T) {
 		want     llm.Config
 	}{
 		{
-			name:     "TC-008 nil 回落全局",
+			name:     "TC-008 没选模型就是空的",
 			global:   llm.Config{Provider: "mock", Model: "global-m"},
 			agentCfg: nil,
-			want:     llm.Config{Provider: "mock", Model: "global-m"},
+			want:     llm.Config{},
 		},
 		{
 			name:     "TC-007/009 会话覆盖全局",
@@ -218,6 +219,18 @@ func TestSessionLLMConfig(t *testing.T) {
 			global:   llm.Config{},
 			agentCfg: nil,
 			want:     llm.Config{},
+		},
+		{
+			name:     "会话没写模型时不借用连接上的模型名",
+			global:   llm.Config{Provider: "llamacpp", BaseURL: "http://127.0.0.1:8080", APIKey: "k", Model: "local-m"},
+			agentCfg: &llm.Config{Provider: "llamacpp", BaseURL: "http://127.0.0.1:8080"},
+			want:     llm.Config{Provider: "llamacpp", BaseURL: "http://127.0.0.1:8080", APIKey: "k"},
+		},
+		{
+			name:     "会话只选定模型，凭据仍用连接",
+			global:   llm.Config{Provider: "deepseek", BaseURL: "https://api.deepseek.com", APIKey: "sk", Model: "deepseek-chat"},
+			agentCfg: &llm.Config{Provider: "deepseek", Model: "deepseek-reasoner"},
+			want:     llm.Config{Provider: "deepseek", BaseURL: "https://api.deepseek.com", APIKey: "sk", Model: "deepseek-reasoner"},
 		},
 	}
 
@@ -240,13 +253,44 @@ func TestSessionLLMConfig(t *testing.T) {
 				t.Errorf("LLMConfigFor(\"a1\") global=%+v: got %+v, want %+v",
 					tc.global, got, tc.want)
 			}
-			// 未设置的另一个会话必须仍然跟随全局。
+			// 另一个会话没选模型，不能看到这份配置。
 			m.Create("a2", "A2", "r")
-			if got := m.LLMConfigFor("a2"); got != tc.global {
-				t.Errorf("LLMConfigFor(\"a2\") global=%+v: got %+v, want %+v (isolation)",
-					tc.global, got, tc.global)
+			if got := m.LLMConfigFor("a2"); got != (llm.Config{}) {
+				t.Errorf("LLMConfigFor(\"a2\") = %+v, want empty", got)
 			}
 		})
+	}
+}
+
+func TestEffectiveLLMPrefersSavedProviderKey(t *testing.T) {
+	m := newQuietManager(t, llm.Config{Provider: "qoder", Model: "old-model", APIKey: "sk-global"})
+	a := m.Create("a1", "A1", "r")
+	if err := m.SetAgentLLM("a1", llm.Config{Provider: "qoder", Model: "Qwen3.8-Max", APIKey: "sk-old"}); err != nil {
+		t.Fatal(err)
+	}
+	m.SetProviders([]llm.Config{{Provider: "qoder", BaseURL: "https://api3.qoder.sh", APIKey: "sk-new"}})
+	got := a.EffectiveLLM(m)
+	if got.APIKey != "sk-new" || got.Model != "Qwen3.8-Max" {
+		t.Fatalf("EffectiveLLM = %+v", got)
+	}
+	a.mu.Lock()
+	stored := ""
+	if a.LLMCfg != nil {
+		stored = a.LLMCfg.APIKey
+	}
+	a.mu.Unlock()
+	if stored != "sk-old" {
+		t.Fatalf("stored key before apply = %q", stored)
+	}
+	m.ApplyProviderCreds("qoder", "sk-new", "https://api3.qoder.sh")
+	a.mu.Lock()
+	stored = ""
+	if a.LLMCfg != nil {
+		stored = a.LLMCfg.APIKey
+	}
+	a.mu.Unlock()
+	if stored != "sk-new" {
+		t.Fatalf("stored key = %q", stored)
 	}
 }
 
@@ -284,6 +328,7 @@ func TestSessionLLMMidRunSnapshot(t *testing.T) {
 		mu.Unlock()
 	})
 	a := m.Create("a1", "A1", "r")
+	a.Backend = "mock"
 
 	if err := m.Prompt(context.Background(), PromptRequest{AgentID: "a1", Text: "first"}); err != nil {
 		t.Fatalf("Prompt(first): %v", err)
@@ -319,7 +364,7 @@ func TestSessionLLMMidRunSnapshot(t *testing.T) {
 	}
 }
 
-// TC-019 / TC-020 / TC-021 —— systemPromptFor 纯函数：知识库注入矩阵。
+// TC-019 / TC-020 / TC-021 —— systemPromptFor 只写角色，不把知识库塞进首条 system。
 type stubKnowledge struct {
 	lines []string
 	calls int
@@ -331,86 +376,39 @@ func (s *stubKnowledge) NotesForSystemPrompt() []string {
 }
 
 func TestSystemPromptFor(t *testing.T) {
-	base := systemPromptFor("后端专家", nil)
-
-	tests := []struct {
-		name       string
-		kb         KnowledgeProvider
-		wantHas    []string
-		wantNotHas []string
-		wantExact  string
-	}{
-		{
-			name:       "TC-020 kb 为 nil 不注入",
-			kb:         nil,
-			wantNotHas: []string{"## 知识库"},
-			wantExact:  base,
-		},
-		{
-			name:       "TC-021 kb 返回空列表不产生空段",
-			kb:         &stubKnowledge{lines: nil},
-			wantNotHas: []string{"## 知识库"},
-			wantExact:  base,
-		},
-		{
-			name:      "TC-019 两条笔记前置注入",
-			kb:        &stubKnowledge{lines: []string{"约定: 用 Go 风格", "术语: agent=会话"}},
-			wantHas:   []string{"## 知识库\n- 约定: 用 Go 风格\n- 术语: agent=会话\n", base},
-			wantExact: "",
-		},
+	got := systemPromptFor("后端专家")
+	// 角色不再拼进 system：它由会话首条消息带出，系统提示只留应用级的边界。
+	if !strings.Contains(got, "你在 multi-agent-desktop 里工作") {
+		t.Errorf("systemPromptFor(\"后端专家\") = %q, missing base sentence", got)
 	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := systemPromptFor("后端专家", tc.kb)
-			if tc.wantExact != "" && got != tc.wantExact {
-				t.Errorf("systemPromptFor(\"后端专家\", %v) = %q, want %q", tc.kb, got, tc.wantExact)
-			}
-			for _, want := range tc.wantHas {
-				if !strings.Contains(got, want) {
-					t.Errorf("systemPromptFor(\"后端专家\", %v) = %q, want containing %q", tc.kb, got, want)
-				}
-			}
-			for _, notWant := range tc.wantNotHas {
-				if strings.Contains(got, notWant) {
-					t.Errorf("systemPromptFor(\"后端专家\", %v) = %q, want NOT containing %q", tc.kb, got, notWant)
-				}
-			}
-			if !strings.HasPrefix(got, "角色：") && !strings.HasPrefix(got, "## 知识库") {
-				t.Errorf("systemPromptFor: prompt = %q, want it to contain the role line", got)
-			}
-		})
+	// 完成前必须 verify 的规则要在首条 system 里就立住。
+	if !strings.Contains(got, "verify") {
+		t.Errorf("systemPromptFor(\"后端专家\") = %q, missing verify rule", got)
+	}
+	if strings.Contains(got, "知识库") {
+		t.Errorf("systemPromptFor(\"后端专家\") = %q, want no knowledge section", got)
 	}
 }
 
-// TC-019 —— Create 时把知识库写进首条 system message；SetKnowledge(nil) 不注入。
+// Create 不再把 leftover systemPromptFor 写进新会话历史。
 func TestCreateInjectsKnowledge(t *testing.T) {
 	kb := &stubKnowledge{lines: []string{"约定: 用 Go 风格"}}
 	m := newQuietManager(t, llm.Config{Provider: "mock"})
 	m.SetKnowledge(kb)
 
 	a := m.Create("a1", "A1", "后端专家")
-	if len(a.Messages) == 0 {
-		t.Fatal("Create(\"a1\"): Messages empty, want initial system message")
+	if len(a.Messages) != 0 {
+		t.Fatalf("Create(\"a1\"): Messages = %+v, want empty history", a.Messages)
 	}
-	if a.Messages[0].Role != "system" {
-		t.Errorf("Create(\"a1\"): Messages[0].Role = %q, want %q", a.Messages[0].Role, "system")
-	}
-	if !strings.Contains(a.Messages[0].Content, "## 知识库") ||
-		!strings.Contains(a.Messages[0].Content, "约定: 用 Go 风格") {
-		t.Errorf("Create(\"a1\") with knowledge: system prompt = %q, want it to contain the note",
-			a.Messages[0].Content)
-	}
-	if kb.calls != 1 {
-		t.Errorf("Create(\"a1\"): NotesForSystemPrompt calls = %d, want 1", kb.calls)
+	if kb.calls != 0 {
+		t.Errorf("Create(\"a1\"): knowledge reads = %d, want 0", kb.calls)
 	}
 
 	m2 := newQuietManager(t, llm.Config{Provider: "mock"})
 	m2.SetKnowledge(nil)
 	b := m2.Create("a2", "A2", "后端专家")
-	if strings.Contains(b.Messages[0].Content, "知识库") {
-		t.Errorf("Create(\"a2\") with nil knowledge: system prompt = %q, want no knowledge section",
-			b.Messages[0].Content)
+	if len(b.Messages) != 0 {
+		t.Fatalf("Create(\"a2\") with nil knowledge: Messages = %+v, want empty history", b.Messages)
 	}
 }
 
@@ -432,7 +430,7 @@ func TestAppendSystemMessage(t *testing.T) {
 	}
 }
 
-// 持久化落盘必须是合法 JSON 且只含预期字段（防止白名单漂移写坏文件）。
+// 持久化落盘必须能读回预期字段（防止白名单漂移写坏存档）。
 func TestSaveWritesJSONShape(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "agents.json")
 	m := newQuietManager(t, llm.Config{Provider: "mock"})
@@ -445,22 +443,18 @@ func TestSaveWritesJSONShape(t *testing.T) {
 		t.Fatalf("Save: %v", err)
 	}
 
-	buf, err := os.ReadFile(path)
+	saved, err := ReadPersistedAgents(path)
 	if err != nil {
-		t.Fatalf("ReadFile(%q): %v", path, err)
+		t.Fatalf("ReadPersistedAgents(%q): %v", path, err)
 	}
-	var raw []map[string]any
-	if err := json.Unmarshal(buf, &raw); err != nil {
-		t.Fatalf("Save(%q) wrote invalid JSON: %v", path, err)
+	if len(saved) != 1 {
+		t.Fatalf("Save(%q): len = %d, want 1", path, len(saved))
 	}
-	if len(raw) != 1 {
-		t.Fatalf("Save(%q): len = %d, want 1", path, len(raw))
+	if saved[0].WorkDir != "/w" {
+		t.Errorf("Save(%q): workDir = %q, want %q", path, saved[0].WorkDir, "/w")
 	}
-	if got, _ := raw[0]["workDir"].(string); got != "/w" {
-		t.Errorf("Save(%q): workDir = %q, want %q", path, got, "/w")
-	}
-	if got, _ := raw[0]["status"].(string); got != string(StatusIdle) {
-		t.Errorf("Save(%q): status = %q, want %q", path, got, StatusIdle)
+	if saved[0].Status != StatusIdle && saved[0].Status != "" {
+		t.Errorf("Save(%q): status = %q, want idle/empty", path, saved[0].Status)
 	}
 }
 
@@ -509,16 +503,12 @@ func TestAgentConcurrentSaveKeepsFileValid(t *testing.T) {
 	wg.Wait()
 	m.waitSaves()
 
-	buf, err := os.ReadFile(path)
+	saved, err := ReadPersistedAgents(path)
 	if err != nil {
-		t.Fatalf("ReadFile(%q): %v", path, err)
+		t.Fatalf("concurrent Save(%q) left unreadable store: %v", path, err)
 	}
-	var raw []map[string]any
-	if err := json.Unmarshal(buf, &raw); err != nil {
-		t.Fatalf("concurrent Save(%q) produced invalid JSON: %v (content=%q)", path, err, buf)
-	}
-	if len(raw) != 3 {
-		t.Errorf("concurrent Save(%q): len = %d, want 3", path, len(raw))
+	if len(saved) != 3 {
+		t.Errorf("concurrent Save(%q): len = %d, want 3", path, len(saved))
 	}
 	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
 		t.Errorf("Save(%q) left temporary file behind: stat err = %v", path, err)
@@ -603,4 +593,189 @@ func TestBlockedStatus(t *testing.T) {
 			t.Error("Unblock(NOPE) = nil, want error")
 		}
 	})
+}
+
+// 附加目录必须进 Save/Load/snapshot/viewMap，否则重启后静默丢边界。
+func TestExtraDirsSurviveRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	main := filepath.Join(dir, "main")
+	other := filepath.Join(dir, "other")
+	for _, d := range []string{main, other} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := filepath.Join(dir, "agents.json")
+	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	if err := m.SetStore(store); err != nil {
+		t.Fatal(err)
+	}
+	a := m.Create("a1", "后端", "")
+	if err := m.SetAgentWorkDir(a.ID, main); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetAgentExtraDirs(a.ID, []string{other}); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.EffectiveExtraDirs(); len(got) != 1 || got[0] != other {
+		t.Fatalf("snapshot 前 extraDirs = %v", got)
+	}
+	if sn := a.Snapshot(); len(sn.ExtraDirs) != 1 {
+		t.Fatalf("Snapshot 丢了 extraDirs：%v", sn.ExtraDirs)
+	}
+	if vm := a.viewMap(); vm["extraDirs"] == nil {
+		t.Fatal("viewMap 丢了 extraDirs")
+	}
+	m.waitSaves()
+
+	m2 := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	t.Cleanup(m2.drainTest)
+	if err := m2.SetStore(store); err != nil {
+		t.Fatal(err)
+	}
+	if err := m2.Load(); err != nil {
+		t.Fatal(err)
+	}
+	back, ok := m2.Get(a.ID)
+	if !ok {
+		t.Fatal("会话没读回来")
+	}
+	if got := back.EffectiveExtraDirs(); len(got) != 1 || got[0] != other {
+		t.Fatalf("重启后 extraDirs = %v，持久化白名单漏了字段", got)
+	}
+	// 重复 Load 不能重复造会话：否则旧 worker 变成孤儿协程，
+	// 收尾时 WaitWorkers 永远等不到，测试会挂死。
+	if n := len(m2.List()); n != 1 {
+		t.Fatalf("重复 Load 后会话数 = %d，want 1", n)
+	}
+}
+
+// 附加目录的校验和主目录一样严，不能拿它绕开过宽目录的限制。
+func TestExtraDirsRejectBroadAndMissing(t *testing.T) {
+	m := newTestManager(t)
+	a := m.Create("a1", "后端", "")
+	if err := m.SetAgentExtraDirs(a.ID, []string{t.TempDir()}); err == nil {
+		t.Fatal("没有主目录时不该能设附加目录")
+	}
+	main := t.TempDir()
+	if err := m.SetAgentWorkDir(a.ID, main); err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	if err := m.SetAgentExtraDirs(a.ID, []string{home}); err == nil {
+		t.Fatal("主目录不能当附加目录")
+	}
+	if err := m.SetAgentExtraDirs(a.ID, []string{filepath.Join(main, "nope")}); err == nil {
+		t.Fatal("不存在的目录应当报错")
+	}
+}
+
+func TestSystemPromptDeclaresNetworkCapability(t *testing.T) {
+	// 联网许可与边界声明属静态规则段；拆分后从 Static 构造函数取。
+	p := loopSystemPromptStatic(identity{Name: "后端", ID: "a1"})
+	// agent 曾因为只看到「只能操作工作目录内的文件」就断定环境完全离线，
+	// 于是拒绝查网页。约束必须和许可一起写，否则模型会按最保守的方式理解。
+	for _, want := range []string{"可以联网", "不等于离线", "不要说环境离线"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("系统提示缺少能力声明 %q", want)
+		}
+	}
+	if strings.Contains(p, "你只能操作工作目录内的文件。") {
+		t.Error("旧的全称限制句会再次导致「离线」误判")
+	}
+}
+
+func TestPermissionModeSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "agents.json")
+
+	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	mustSetStore(t, m, store)
+	a := m.Create("a1", "甲", "r")
+	m.SetApprovals(approval.New(func(string, any) {}))
+	m.SetPermissionMode(a.ID, "auto")
+	// 记忆条目带根标识（文件工具无签名段）；落盘条目 "write_file@<dir>"，幂等去重。
+	m.RememberTool(a.ID, "write_file", dir, "")
+	m.RememberTool(a.ID, "write_file", dir, "")
+	m.waitSaves()
+
+	// 重新开一份 Manager，模拟重启。
+	m2 := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	mustSetStore(t, m2, store)
+	m2.SetApprovals(approval.New(func(string, any) {}))
+	m2.RestorePermissions()
+
+	got, ok := m2.Get("a1")
+	if !ok {
+		t.Fatal("会话没读回来")
+	}
+	if v := got.Snapshot(); v.PermissionMode != "auto" {
+		t.Fatalf("权限档没恢复：%q", v.PermissionMode)
+	}
+	if c := m2.Approvals(); c.ModeOf("a1") != approval.ModeAuto {
+		t.Fatalf("审批中心没拿到自动档：%v", c.ModeOf("a1"))
+	}
+	if v := got.Snapshot(); len(v.AllowedTools) != 1 || v.AllowedTools[0] != "write_file@"+dir {
+		t.Fatalf("放行清单没恢复或重复：%v", v.AllowedTools)
+	}
+}
+
+func TestDecideRememberPersistsBashSegments(t *testing.T) {
+	dir := t.TempDir()
+	store := filepath.Join(dir, "agents.json")
+	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	mustSetStore(t, m, store)
+	m.SetApprovals(approval.New(func(string, any) {}))
+	a := m.Create("a1", "甲", "r")
+	if err := m.SetAgentWorkDir(a.ID, dir); err != nil {
+		t.Fatal(err)
+	}
+	c := m.Approvals()
+	c.SetMode(a.ID, approval.ModeAsk)
+
+	done := make(chan bool, 1)
+	go func() {
+		ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
+			Name:    "bash",
+			Input:   []byte(`{"command":"ls && git status"}`),
+			Preview: tool.Preview{Title: "运行命令", Detail: "ls && git status"},
+		})
+		done <- ok
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for len(c.Pending()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(c.Pending()) == 0 {
+		t.Fatal("审批卡没有挂上")
+	}
+	if err := c.Decide(c.Pending()[0].ID, true, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("应当放行")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Decide 没有解开审批")
+	}
+	m.waitSaves()
+	list := a.Snapshot().AllowedTools
+	if len(list) < 2 {
+		t.Fatalf("复合命令应按段写入放行清单，得到 %v", list)
+	}
+
+	m2 := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	mustSetStore(t, m2, store)
+	m2.SetApprovals(approval.New(func(string, any) {}))
+	m2.RestorePermissions()
+	c2 := m2.Approvals()
+	allowed, reason := c2.Approve(context.Background(), "a1", "甲", tool.Call{
+		Name:  "bash",
+		Input: []byte(`{"command":"ls && git status"}`),
+	})
+	if !allowed {
+		t.Fatalf("重启后应按段记住并放行，reason=%q", reason)
+	}
 }

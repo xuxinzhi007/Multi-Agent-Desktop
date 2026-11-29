@@ -9,6 +9,10 @@
  *   island  —— 紧凑行高，显示年龄，无删除按钮
  */
 
+import { bodyOf } from '../lib/message'
+import type { ACPConfig } from '../mygo'
+import RuntimeBadge from './RuntimeBadge'
+
 export type AgentRowData = {
   id: string
   name: string
@@ -18,12 +22,18 @@ export type AgentRowData = {
   blockedReason?: string
   queueLen?: number
   messages?: { role: string; content: string }[]
+  last?: string
   /** 本轮开始时间（Unix 秒），显示年龄用 */
   startedAt?: number
   /** 本轮已生成字符数 */
   chars?: number
   /** 最近一次工具调用 */
   lastTool?: string
+  /** 运行时：native / acp（契约 §1） */
+  runtime?: string
+  acp?: ACPConfig
+  runtimeState?: string
+  runtimeError?: string
 }
 
 const GLYPH: Record<string, string> = {
@@ -55,9 +65,10 @@ function activityText(a: AgentRowData): string {
     return parts.length > 0 ? parts.join(' · ') : '正在处理…'
   }
   if (a.status === 'queued') return `排队中 (${a.queueLen ?? 0})`
+  if (a.last) return bodyOf(a.last)
   const last = a.messages?.filter((m) => m.role !== 'system').at(-1)
   if (last) {
-    const t = last.content.replace(/\s+/g, ' ').trim()
+    const t = bodyOf(last.content).replace(/\s+/g, ' ').trim()
     return t.length > 40 ? t.slice(0, 40) + '…' : t
   }
   return a.role
@@ -144,6 +155,7 @@ export default function AgentRow({
           >
             {agent.name}
           </span>
+          <RuntimeBadge agent={agent} />
         </div>
         <div
           style={{
@@ -163,7 +175,7 @@ export default function AgentRow({
       {age && (
         <span
           className="mono"
-          style={{ fontSize: 10, color: 'var(--text-disabled)', flexShrink: 0 }}
+          style={{ fontSize: 'var(--text-xs)', color: 'var(--text-disabled)', flexShrink: 0 }}
         >
           {age}
         </span>
@@ -177,7 +189,7 @@ export default function AgentRow({
             onDelete()
           }}
           title="删除"
-          style={{ opacity: 0.35, width: 20, height: 20, fontSize: 14 }}
+          style={{ opacity: 0.35, width: 20, height: 20, fontSize: 'var(--text-md)' }}
           onMouseEnter={(e) => (e.currentTarget.style.opacity = '1')}
           onMouseLeave={(e) => (e.currentTarget.style.opacity = '0.35')}
         >

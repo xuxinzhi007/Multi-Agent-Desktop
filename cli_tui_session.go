@@ -1,0 +1,717 @@
+package main
+
+// cli_tui_session.go 处理 /new、/resume、/model 以及对应选择器。
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/approval"
+	"multi-agent-desktop/internal/clitui"
+	"multi-agent-desktop/internal/llm"
+)
+
+func (m *cliModel) cmdNew(name string) string {
+	if m.mgr == nil {
+		return "没有会话内核"
+	}
+	a := m.mgr.CreateInheriting("", name, "")
+	if m.cwd != "" {
+		if err := m.mgr.SetAgentWorkDir(a.ID, m.cwd); err != nil {
+			return "会话建了，但目录没设上：" + err.Error()
+		}
+	}
+	m.agentID = a.ID
+	if err := applyCLIModel(m.mgr, a.ID, m.wantModel); err != nil {
+		return "会话建了，但模型没设上：" + err.Error()
+	}
+	m.busy = false
+	m.liveIdx = -1
+	m.thinkIdx = -1
+	m.lastAssistantIdx = -1
+	m.liveWorkAt = -1
+	m.tools = nil
+	m.approvals = m.approvals.Clear()
+	m.lastErr = ""
+	m.invalidateBannerCache()
+	return "新建会话 " + a.Snapshot().Name + "（" + shortPath(m.cwd) + "）  " + a.ID
+}
+
+func (m *cliModel) cmdResume(arg string) string {
+	if m.mgr == nil {
+		return "没有会话内核"
+	}
+	list := cliSessionsInDir(m.mgr, m.cwd)
+	if arg == "" {
+		if len(list) == 0 {
+			return "这个目录还没有会话。用 /new 新建，或先发一条任务。"
+		}
+		var b strings.Builder
+		b.WriteString("主会话（进入子会话用标签或 /agents）\n")
+		for _, a := range list {
+			sn := a.Snapshot()
+			mark := " "
+			if sn.ID == m.agentID {
+				mark = "*"
+			}
+			dir := shortPath(a.EffectiveWorkDir(m.mgr))
+			fmt.Fprintf(&b, "%s %-14s %-20s %-8s %s\n", mark, sn.Name, sn.ID, sn.Status, dir)
+		}
+		return strings.TrimRight(b.String(), "\n")
+	}
+	var target *agent.Agent
+	if a, ok := m.mgr.Get(arg); ok && a.Snapshot().ParentID == "" {
+		target = a
+	} else {
+		for _, a := range m.mgr.List() {
+			sn := a.Snapshot()
+			if sn.ParentID != "" {
+				continue
+			}
+			if sn.ID == arg || sn.Name == arg {
+				target = a
+				break
+			}
+		}
+	}
+	if target == nil {
+		return "没有这个会话：" + arg + "。进入子会话请用会话标签或 /agents <名字>。"
+	}
+	return m.switchToAgent(target)
+}
+
+func (m *cliModel) cmdSession() string {
+	if m.mgr == nil || m.agentID == "" {
+		return "还没有当前会话"
+	}
+	a, ok := m.mgr.Get(m.agentID)
+	if !ok {
+		return "会话不在了"
+	}
+	sn := a.Snapshot()
+	cfg := m.mgr.LLMConfigFor(sn.ID)
+	model := cfg.Provider
+	if cfg.Model != "" {
+		model += "/" + cfg.Model
+	}
+	mode := "none"
+	if m.mgr.Approvals() != nil {
+		mode = string(m.mgr.Approvals().ModeOf(sn.ID))
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s  (%s)\n主目录  %s\n", sn.Name, sn.ID, shortPath(a.EffectiveWorkDir(m.mgr)))
+	if extra := a.EffectiveExtraDirs(); len(extra) > 0 {
+		fmt.Fprintf(&b, "附加根  %s\n", strings.Join(extra, ", "))
+	}
+	if sn.Worktree != "" {
+		fmt.Fprintf(&b, "工作树  已隔离  %s（%s）；/worktree merge 合回，/worktree discard 丢弃\n", sn.WorktreeBranch, shortPath(sn.Worktree))
+	} else if n := len(isolatedChildren(m.mgr, sn.ID)); n > 0 {
+		fmt.Fprintf(&b, "工作树  本会话未隔离；有 %d 个已隔离的子会话，见 /worktree\n", n)
+	} else {
+		b.WriteString("工作树  未隔离，与仓库共用检出\n")
+	}
+	fmt.Fprintf(&b, "模型    %s\n审批    %s\n状态    %s", model, mode, sn.Status)
+	return b.String()
+}
+
+func (m *cliModel) cmdName(arg string) string {
+	if m.mgr == nil || m.agentID == "" {
+		return "还没有当前会话"
+	}
+	if strings.TrimSpace(arg) == "" {
+		return "用法：/name 名字"
+	}
+	if err := m.mgr.SetProfile(m.agentID, arg, ""); err != nil {
+		return err.Error()
+	}
+	return "已改名 " + arg
+}
+
+func (m *cliModel) cmdModel(arg string) string {
+	if m.mgr == nil {
+		return "没有会话内核"
+	}
+	list := m.mgr.Providers()
+	if strings.TrimSpace(arg) == "" {
+		if len(list) == 0 {
+			return "还没有已保存的模型"
+		}
+		var b strings.Builder
+		b.WriteString("模型\n")
+		for i, c := range list {
+			fmt.Fprintf(&b, "  %d  %-14s %s\n", i+1, c.Provider, c.Model)
+		}
+		return strings.TrimRight(b.String(), "\n")
+	}
+	if m.agentID == "" {
+		cfg, err := lookupCLIModel(m.mgr, arg)
+		if err != nil {
+			return err.Error()
+		}
+		m.wantModel = strings.TrimSpace(arg)
+		m.invalidateBannerCache()
+		return "已记下 " + cfg.Provider + "/" + cfg.Model + "，发出第一条任务时使用"
+	}
+	if err := applyCLIModel(m.mgr, m.agentID, arg); err != nil {
+		return err.Error()
+	}
+	cfg := m.mgr.LLMConfigFor(m.agentID)
+	m.wantModel = strings.TrimSpace(arg)
+	m.invalidateBannerCache()
+	return "已切换 " + cfg.Provider + "/" + cfg.Model
+}
+
+func (m *cliModel) cmdStop() string {
+	if m.mgr == nil || m.agentID == "" {
+		return "还没有当前会话"
+	}
+	if m.compactCancel != nil {
+		// 正在跑的是 /compact，不是一轮对话。收尾在 onCompactDone 里做。
+		m.compactAborted = true
+		m.compactCancel()
+		return "正在取消压缩，历史不会变。"
+	}
+	if !m.mgr.Stop(m.agentID) {
+		return "没有正在跑的这一轮"
+	}
+	m.busy = false
+	m.finishLiveCells()
+	return "已停止"
+}
+
+func (m *cliModel) currentAgentName() string {
+	if m.mgr != nil && m.agentID != "" {
+		if a, ok := m.mgr.Get(m.agentID); ok {
+			if name := a.Snapshot().Name; name != "" {
+				return name
+			}
+		}
+	}
+	return "Assistant"
+}
+
+var slashPickerKinds = map[string]string{
+	"/model":  "model",
+	"/resume": "resume",
+	"/undo":   "undo",
+}
+
+func (m *cliModel) tryOpenSlashPicker(slashName string) bool {
+	kind, ok := slashPickerKinds[strings.TrimSpace(slashName)]
+	if !ok {
+		return false
+	}
+	switch kind {
+	case "model":
+		return m.openModelPicker()
+	case "resume":
+		return m.openResumePicker()
+	case "mode":
+		return m.openModePicker()
+	case "undo":
+		return m.openUndoPicker()
+	}
+	return false
+}
+
+func (m *cliModel) openModelPicker() bool {
+	if m.mgr == nil {
+		return false
+	}
+	list := m.mgr.Providers()
+	if len(list) == 0 {
+		return false
+	}
+	cur := llm.Config{}
+	if view := m.sessionView(); view.HasModel {
+		cur = llm.ApplyDefaults(view.Model)
+	}
+
+	var currentItems, readyItems, offlineItems []clitui.PickerItem
+	seen := make(map[string]bool)
+
+	for _, p := range list {
+		eff := llm.ApplyDefaults(p)
+		isLocal := eff.Provider == "llamacpp" || eff.Provider == "ollama"
+		localOnline := !isLocal || probeLocalEndpoint(eff.BaseURL, 60*time.Millisecond)
+
+		models := candidateModelsForProvider(p)
+		if len(models) == 0 && eff.Model != "" {
+			models = []string{eff.Model}
+		}
+		for _, mod := range models {
+			key := eff.Provider + "/" + mod
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+
+			cfg := eff
+			cfg.Model = mod
+			isCurrent := cur.Provider == cfg.Provider && cur.Model == mod
+
+			badge := "✓ 可用"
+			hint := cfg.Provider
+			if isCurrent {
+				badge = "● 当前"
+			} else if isLocal && !localOnline {
+				badge = "⚠ 未启动"
+				hint = eff.BaseURL
+			} else if isLocal {
+				badge = "✓ 本地"
+				hint = eff.BaseURL
+			}
+
+			it := clitui.PickerItem{
+				ID:      key,
+				Label:   cfg.Provider + " / " + shortModel(mod),
+				Badge:   badge,
+				Hint:    hint,
+				Current: isCurrent,
+				Data:    cfg,
+			}
+			if isCurrent {
+				currentItems = append(currentItems, it)
+			} else if isLocal && !localOnline {
+				offlineItems = append(offlineItems, it)
+			} else {
+				readyItems = append(readyItems, it)
+			}
+		}
+	}
+
+	items := append(append(currentItems, readyItems...), offlineItems...)
+	if len(items) == 0 {
+		return false
+	}
+	m.suggest = m.suggest.Close()
+	m.picker = m.picker.Open("model", "切换模型", items)
+	return true
+}
+
+func candidateModelsForProvider(p llm.Config) []string {
+	eff := llm.ApplyDefaults(p)
+	var out []string
+	seen := make(map[string]bool)
+	add := func(names ...string) {
+		for _, n := range names {
+			n = strings.TrimSpace(n)
+			if n != "" && !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		}
+	}
+	if p.Model != "" {
+		add(p.Model)
+	}
+	switch eff.Provider {
+	case "qoder":
+		add(llm.QoderModelNames()...)
+	case "deepseek":
+		add("deepseek-chat", "deepseek-reasoner")
+	case "openai":
+		add("gpt-4o", "gpt-4.1", "gpt-4.1-mini", "o3-mini")
+	case "claude":
+		add("claude-sonnet-4-5", "claude-opus-4-1", "claude-3-5-haiku-latest")
+	case "ollama", "llamacpp":
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		if names, err := llm.ListModels(ctx, eff); err == nil {
+			add(names...)
+		}
+		cancel()
+	case llm.DoubaoCLIProvider:
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		if metas, err := llm.ListDoubaoCLIModels(ctx); err == nil {
+			for _, mt := range metas {
+				add(mt.Name)
+			}
+		}
+		cancel()
+		add(llm.DefaultDoubaoCLIModel)
+	}
+	if eff.Model != "" {
+		add(eff.Model)
+	}
+	return out
+}
+
+func (m *cliModel) openModePicker() bool {
+	if m.mgr == nil || m.mgr.Approvals() == nil {
+		return false
+	}
+	cur := m.currentPermissionMode()
+	modes := []struct {
+		mode approval.Mode
+		hint string
+	}{
+		{approval.ModeAsk, "修改文件或执行命令前弹窗询问（推荐日常开发）"},
+		{approval.ModeAuto, "工作区内文件编辑自动放行，命令仍会询问"},
+		{approval.ModeFull, "全部放开：所有工具和命令都不再询问（危险）"},
+		{approval.ModeReadOnly, "纯只读分析，禁止任何文件修改或命令执行"},
+		{approval.ModePlan, "只阅读并给出计划，不写文件、不跑会改环境的命令"},
+	}
+	items := make([]clitui.PickerItem, 0, len(modes))
+	for _, it := range modes {
+		badge := ""
+		if it.mode == cur {
+			badge = "● 当前"
+		}
+		items = append(items, clitui.PickerItem{
+			ID:      string(it.mode),
+			Label:   string(it.mode),
+			Badge:   badge,
+			Current: it.mode == cur,
+			Hint:    it.hint,
+		})
+	}
+	m.suggest = m.suggest.Close()
+	m.picker = m.picker.Open("mode", "切换写操作审批模式", items)
+	return true
+}
+
+func (m *cliModel) openResumePicker() bool {
+	if m.mgr == nil {
+		return false
+	}
+	list := cliSessionsInDir(m.mgr, m.cwd)
+	var items []clitui.PickerItem
+	for _, a := range list {
+		sn := a.Snapshot()
+		badge := ""
+		if sn.ID == m.agentID {
+			badge = "● 当前"
+		}
+		dir := shortPath(a.EffectiveWorkDir(m.mgr))
+		items = append(items, clitui.PickerItem{
+			ID:      sn.ID,
+			Label:   sn.Name,
+			Badge:   badge,
+			Current: sn.ID == m.agentID,
+			Hint:    fmt.Sprintf("%s · %d 条消息", dir, len(sn.Messages)),
+		})
+	}
+	if len(items) == 0 {
+		return false
+	}
+	m.suggest = m.suggest.Close()
+	m.picker = m.picker.Open("resume", "切换历史主对话", items)
+	return true
+}
+
+func (m *cliModel) onPickerChosen(kind string, item clitui.PickerItem) {
+	switch kind {
+	case "model":
+		cfg, ok := item.Data.(llm.Config)
+		if !ok || m.mgr == nil {
+			return
+		}
+		label := cfg.Provider
+		if cfg.Model != "" {
+			label += "/" + cfg.Model
+		}
+		m.wantModel = label
+		if m.agentID == "" {
+			m.lastErr = ""
+			m.invalidateBannerCache()
+			m.pushSystem("已记下 " + label + "，发出第一条任务时使用")
+			return
+		}
+		if err := m.mgr.SetAgentLLM(m.agentID, cfg); err != nil {
+			m.pushError(err.Error())
+			return
+		}
+		m.lastErr = ""
+		m.invalidateBannerCache()
+		m.pushSystem("已切换模型 → " + label)
+
+	case "mode":
+		m.invalidateBannerCache()
+		m.pushSystem(m.cmdMode(item.ID))
+
+	case "resume":
+		m.pushSystem(m.cmdResume(item.ID))
+	case "undo":
+		m.pushSystem(m.cmdUndo(item.ID))
+	}
+}
+
+func (m *cliModel) openUndoPicker() bool {
+	items := []clitui.PickerItem{
+		{ID: "chat", Label: "只撤对话", Hint: "文件改动保留"},
+		{ID: "files", Label: "只撤文件", Hint: "对话记录保留，文件回到本轮写入前"},
+		{ID: "both", Label: "都撤", Hint: "撤回上一轮对话和文件工具改动"},
+	}
+	m.suggest = m.suggest.Close()
+	m.picker = m.picker.Open("undo", "撤回上一轮", items)
+	return true
+}
+
+func (m *cliModel) switchToAgent(target *agent.Agent) string {
+	if target == nil {
+		return "没有这个会话"
+	}
+	sn := target.Snapshot()
+	note := ""
+	orig := target.EffectiveWorkDir(m.mgr)
+	if orig != "" && !validDir(orig) {
+		note = fmt.Sprintf("（原目录 %s 已不存在，回退到 %s）", orig, shortPath(m.cwd))
+		if m.cwd != "" {
+			_ = m.mgr.SetAgentWorkDir(sn.ID, m.cwd)
+		}
+	} else if orig != "" && validDir(orig) {
+		m.cwd = orig
+		if m.mgr != nil {
+			m.mgr.SetWorkDir(orig)
+		}
+	}
+	m.agentID = sn.ID
+	m.cells = nil
+	m.tools = nil
+	m.liveIdx = -1
+	m.thinkIdx = -1
+	m.lastAssistantIdx = -1
+	m.liveWorkAt = -1
+	m.lastErr = ""
+	m.phase = ""
+	m.prepHint = ""
+	m.approvals = m.approvals.Clear()
+	ensureAgentModelReady(m.mgr, target)
+	m.syncAgentState(target, false)
+	m.loadPendingApprovals()
+	st := target.Snapshot().Status
+	m.busy = st == agent.StatusRunning || st == agent.StatusQueued || st == agent.StatusBlocked
+	if m.busy {
+		if started := target.Snapshot().StartedAt; started > 0 {
+			m.turnStart = time.Unix(started, 0)
+		} else {
+			m.turnStart = time.Now()
+		}
+		m.phase = "waiting"
+	} else {
+		m.turnStart = time.Time{}
+	}
+	m.invalidateBannerCache()
+	m.layout()
+	return "切到 " + sn.Name + "  " + sn.ID + "（" + shortPath(m.cwd) + "）" + note
+}
+
+type sessionTab struct {
+	ID     string
+	Name   string
+	Status string
+	Child  bool
+}
+
+func (m *cliModel) conversationRootID() string {
+	if m.mgr == nil || m.agentID == "" {
+		return m.agentID
+	}
+	return m.mgr.RootID(m.agentID)
+}
+
+func (m *cliModel) sessionTabs() []sessionTab {
+	if m.mgr == nil {
+		return nil
+	}
+	mains := cliSessionsInDir(m.mgr, m.cwd)
+	root := m.conversationRootID()
+	var out []sessionTab
+	seen := map[string]bool{}
+	for _, a := range mains {
+		sn := a.Snapshot()
+		out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status)})
+		seen[sn.ID] = true
+		if sn.ID == root {
+			for _, c := range childrenOf(m.mgr, sn.ID) {
+				cs := c.Snapshot()
+				out = append(out, sessionTab{ID: cs.ID, Name: cs.Name, Status: string(cs.Status), Child: true})
+				seen[cs.ID] = true
+			}
+		}
+	}
+	if m.agentID != "" && !seen[m.agentID] {
+		if a, ok := m.mgr.Get(m.agentID); ok {
+			sn := a.Snapshot()
+			out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status), Child: sn.ParentID != ""})
+		}
+	}
+	return out
+}
+
+func childrenOf(mgr *agent.Manager, parentID string) []*agent.Agent {
+	if mgr == nil || parentID == "" {
+		return nil
+	}
+	var out []*agent.Agent
+	for _, a := range mgr.List() {
+		if a.Snapshot().ParentID == parentID {
+			out = append(out, a)
+		}
+	}
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j].Snapshot().CreatedAt < out[i].Snapshot().CreatedAt {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
+}
+
+func (m *cliModel) sessionTabBarHeight() int {
+	if len(m.sessionTabs()) == 0 {
+		return 0
+	}
+	return 1
+}
+
+// childTabPrefix 标出子会话。不用 ↳：在 Windows Terminal 和不少中文字体里看起来像 L，
+// 会把「data-workflow」读成「Ldata-workflow」。前面留空格，避免和下一个名字粘在一起。
+const childTabPrefix = "> "
+
+func (m *cliModel) sessionTabBar() string {
+	tabs := m.sessionTabs()
+	if len(tabs) == 0 || m.width <= 0 {
+		return ""
+	}
+	var styled []string
+	var plainParts []string
+	for _, tab := range tabs {
+		label := strings.TrimSpace(tab.Name)
+		if label == "" {
+			label = tab.ID
+		}
+		if tab.Child {
+			label = childTabPrefix + label
+		}
+		switch tab.Status {
+		case string(agent.StatusRunning), string(agent.StatusQueued), string(agent.StatusBlocked):
+			label += "…"
+		}
+		if tab.ID == m.agentID {
+			label = "[" + label + "]"
+			styled = append(styled, m.theme.Accent.Render(label))
+		} else {
+			styled = append(styled, m.theme.Muted.Render(label))
+		}
+		plainParts = append(plainParts, label)
+	}
+	plain := strings.Join(plainParts, "  ")
+	hintPlain := ""
+	if len(tabs) > 1 {
+		hintPlain = "  Ctrl+PgUp/PgDn 切换"
+	}
+	if clitui.TextWidth(plain+hintPlain) > m.width {
+		return fitWidth(plain, m.width)
+	}
+	out := strings.Join(styled, "  ")
+	if hintPlain != "" {
+		out += m.theme.Muted.Render(hintPlain)
+	}
+	if pad := m.width - clitui.TextWidth(plain+hintPlain); pad > 0 {
+		out += strings.Repeat(" ", pad)
+	}
+	return out
+}
+
+func (m *cliModel) cycleSessionTab(delta int) string {
+	tabs := m.sessionTabs()
+	if len(tabs) == 0 {
+		return "还没有可切换的会话"
+	}
+	if len(tabs) == 1 {
+		return "当前目录只有这一个会话。子会话出现后可用 Ctrl+PgUp/PgDn 切进去。"
+	}
+	idx := 0
+	for i, tab := range tabs {
+		if tab.ID == m.agentID {
+			idx = i
+			break
+		}
+	}
+	n := len(tabs)
+	next := tabs[(idx+delta%n+n)%n]
+	if next.ID == m.agentID {
+		return "已经在这个会话"
+	}
+	a, ok := m.mgr.Get(next.ID)
+	if !ok {
+		return "没有这个会话：" + next.Name
+	}
+	return m.switchToAgent(a)
+}
+
+func (m *cliModel) collaborationAgents() []*agent.Agent {
+	if m.mgr == nil {
+		return nil
+	}
+	root := m.conversationRootID()
+	var out []*agent.Agent
+	if root != "" {
+		if a, ok := m.mgr.Get(root); ok {
+			out = append(out, a)
+		}
+	}
+	if root != "" {
+		out = append(out, childrenOf(m.mgr, root)...)
+	}
+	return out
+}
+
+func (m *cliModel) findCollaborationAgent(arg string, list []*agent.Agent) *agent.Agent {
+	arg = strings.TrimSpace(arg)
+	if arg == "" || m.mgr == nil {
+		return nil
+	}
+	if a, ok := m.mgr.Get(arg); ok {
+		return a
+	}
+	if a, err := m.mgr.FindByName(arg); err == nil {
+		return a
+	}
+	for _, a := range list {
+		sn := a.Snapshot()
+		if sn.ID == arg || sn.Name == arg {
+			return a
+		}
+	}
+	for _, tab := range m.sessionTabs() {
+		if tab.ID == arg || tab.Name == arg {
+			if a, ok := m.mgr.Get(tab.ID); ok {
+				return a
+			}
+		}
+	}
+	var n int
+	if _, err := fmt.Sscanf(arg, "%d", &n); err == nil && n >= 1 && n <= len(list) {
+		return list[n-1]
+	}
+	return nil
+}
+
+func latestBackgroundJobName(mgr *agent.Manager, parentID string) string {
+	if mgr == nil || parentID == "" {
+		return ""
+	}
+	var best *agent.Agent
+	for _, a := range mgr.List() {
+		sn := a.Snapshot()
+		if sn.ParentID != parentID {
+			continue
+		}
+		if !strings.HasPrefix(sn.Name, "后台任务") {
+			continue
+		}
+		if best == nil || sn.CreatedAt >= best.Snapshot().CreatedAt {
+			best = a
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.Snapshot().Name
+}

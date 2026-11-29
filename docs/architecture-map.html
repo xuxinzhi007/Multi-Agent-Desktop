@@ -1,0 +1,1321 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>multi-agent-desktop · 架构与链路可视化</title>
+<style>
+:root{
+  --bg:#080b10;
+  --bg-2:#0c1118;
+  --panel:#101823;
+  --panel-2:#0d141d;
+  --line:#1d2a39;
+  --line-2:#27384b;
+  --text:#e8f0f8;
+  --text-2:#9db0c4;
+  --text-3:#63788f;
+  --teal:#3ee0b6;
+  --cyan:#5ec8ff;
+  --amber:#ffb95e;
+  --rose:#ff7a8a;
+  --violet:#a99bff;
+  --mono:"JetBrains Mono","SFMono-Regular",Consolas,"Liberation Mono",Menlo,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --r:14px;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0;background:var(--bg);color:var(--text);
+  font-family:var(--sans);font-size:15px;line-height:1.7;
+  -webkit-font-smoothing:antialiased;
+  background-image:
+    radial-gradient(900px 500px at 12% -8%,rgba(62,224,182,.10),transparent 60%),
+    radial-gradient(800px 420px at 92% 0%,rgba(94,200,255,.09),transparent 62%),
+    linear-gradient(180deg,#080b10 0%,#080b10 100%);
+  background-attachment:fixed;
+}
+::selection{background:rgba(62,224,182,.25)}
+a{color:inherit;text-decoration:none}
+.wrap{max-width:1200px;margin:0 auto;padding:0 28px 96px}
+/* ---------- 顶栏 ---------- */
+.topbar{
+  position:sticky;top:0;z-index:40;
+  backdrop-filter:blur(14px);
+  background:rgba(8,11,16,.82);
+  border-bottom:1px solid var(--line);
+}
+.topbar-in{max-width:1200px;margin:0 auto;padding:0 28px;display:flex;align-items:center;gap:22px;height:60px}
+.brand{display:flex;align-items:center;gap:10px;flex:none}
+.brand .dot{width:9px;height:9px;border-radius:50%;background:var(--teal);box-shadow:0 0 12px var(--teal)}
+.brand b{font-size:14px;letter-spacing:.02em;font-weight:600}
+.brand span{font-size:11px;color:var(--text-3);font-family:var(--mono)}
+.nav{display:flex;gap:2px;overflow-x:auto;scrollbar-width:none;flex:1}
+.nav::-webkit-scrollbar{display:none}
+.nav a{
+  padding:7px 11px;border-radius:8px;font-size:12.5px;color:var(--text-2);
+  white-space:nowrap;transition:.18s;flex:none;
+}
+.nav a:hover{color:var(--text);background:rgba(255,255,255,.05)}
+.nav a.on{color:var(--teal);background:rgba(62,224,182,.10)}
+/* ---------- Hero ---------- */
+.hero{padding:64px 0 34px}
+.kicker{display:inline-flex;align-items:center;gap:8px;font-family:var(--mono);font-size:11px;
+  letter-spacing:.12em;text-transform:uppercase;color:var(--teal);
+  border:1px solid rgba(62,224,182,.28);background:rgba(62,224,182,.07);
+  padding:5px 11px;border-radius:999px}
+.hero h1{
+  font-size:clamp(30px,4.6vw,50px);line-height:1.18;margin:20px 0 14px;font-weight:700;
+  letter-spacing:-.02em;
+}
+.hero h1 em{
+  font-style:normal;
+  background:linear-gradient(96deg,#3ee0b6 0%,#5ec8ff 55%,#a99bff 100%);
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+}
+.hero p.lead{max-width:760px;color:var(--text-2);font-size:16.5px;margin:0}
+.meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:22px}
+.chip{
+  font-family:var(--mono);font-size:11.5px;color:var(--text-2);
+  border:1px solid var(--line);background:rgba(255,255,255,.025);
+  padding:4px 10px;border-radius:7px;
+}
+.chip b{color:var(--text);font-weight:600}
+/* ---------- 统计卡 ---------- */
+.stats{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin-top:34px}
+.stat{
+  border:1px solid var(--line);border-radius:12px;padding:16px 16px 14px;
+  background:linear-gradient(180deg,rgba(255,255,255,.035),rgba(255,255,255,.012));
+  transition:.2s;
+}
+.stat:hover{border-color:var(--line-2);transform:translateY(-2px)}
+.stat .n{font-family:var(--mono);font-size:22px;font-weight:600;line-height:1.2;
+  background:linear-gradient(100deg,#3ee0b6,#5ec8ff);-webkit-background-clip:text;background-clip:text;color:transparent}
+.stat .l{font-size:11.5px;color:var(--text-3);margin-top:5px;letter-spacing:.02em}
+/* ---------- Section ---------- */
+section{scroll-margin-top:80px;padding-top:54px}
+.sec-head{display:flex;align-items:flex-end;gap:16px;margin-bottom:8px}
+.sec-num{font-family:var(--mono);font-size:12px;color:var(--teal);letter-spacing:.1em;padding-bottom:6px}
+.sec-head h2{font-size:clamp(21px,2.6vw,27px);margin:0;font-weight:650;letter-spacing:-.01em}
+.sec-sub{color:var(--text-3);font-size:13.5px;margin:0 0 26px;max-width:820px}
+h3{font-size:15px;font-weight:600;margin:0 0 12px;letter-spacing:.01em}
+.card{
+  border:1px solid var(--line);border-radius:var(--r);
+  background:linear-gradient(180deg,#101823,#0c131b);
+  padding:20px 22px;
+}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.mono{font-family:var(--mono)}
+.muted{color:var(--text-3)}
+.small{font-size:12.5px}
+/* ---------- 分层 ---------- */
+.layers{display:flex;flex-direction:column;gap:8px}
+.layer{
+  position:relative;display:grid;grid-template-columns:168px 1fr;gap:20px;
+  border:1px solid var(--line);border-radius:12px;padding:16px 20px 16px 24px;
+  background:linear-gradient(90deg,rgba(255,255,255,.035),rgba(255,255,255,.008));
+  transition:.2s;
+}
+.layer::before{content:"";position:absolute;left:0;top:14px;bottom:14px;width:3px;border-radius:3px;background:var(--c,var(--teal))}
+.layer:hover{border-color:var(--line-2);background:linear-gradient(90deg,rgba(255,255,255,.055),rgba(255,255,255,.012))}
+.layer .lname{font-size:13px;font-weight:600;color:var(--text)}
+.layer .lname small{display:block;font-family:var(--mono);font-size:10.5px;color:var(--text-3);font-weight:400;margin-top:3px}
+.layer .lbody{display:flex;flex-wrap:wrap;gap:7px;align-items:center}
+.tag{
+  font-family:var(--mono);font-size:11.5px;padding:3px 9px;border-radius:6px;
+  border:1px solid var(--line);color:var(--text-2);background:rgba(0,0,0,.24);
+}
+.tag.hl{color:var(--text);border-color:var(--line-2);background:rgba(255,255,255,.04)}
+.lnote{width:100%;color:var(--text-3);font-size:12.5px;margin-top:2px}
+/* ---------- 进程图 ---------- */
+.proc{display:grid;grid-template-columns:1fr 300px;gap:14px;margin-top:16px}
+.subsys{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.sys{border:1px solid var(--line);border-radius:9px;padding:10px 12px;background:rgba(255,255,255,.02)}
+.sys b{display:block;font-family:var(--mono);font-size:11.5px;color:var(--text)}
+.sys span{font-size:11px;color:var(--text-3)}
+/* ---------- 依赖图 ---------- */
+.graph{
+  position:relative;border:1px solid var(--line);border-radius:var(--r);
+  background:
+    radial-gradient(600px 300px at 50% 0%,rgba(94,200,255,.06),transparent 70%),
+    linear-gradient(180deg,#0d141d,#0a1017);
+  padding:26px 22px 30px;overflow:hidden;
+}
+#edges{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.grow{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px 8px;position:relative;z-index:2;max-width:1000px;margin:0 auto}
+.gnode{
+  border:1px solid var(--line);border-radius:10px;padding:9px 10px;
+  background:rgba(16,24,35,.92);cursor:default;transition:.16s;
+  grid-column:span 1;
+}
+.gnode:hover,.gnode.lit{border-color:var(--teal);box-shadow:0 0 0 1px rgba(62,224,182,.25),0 6px 20px rgba(0,0,0,.35)}
+.gnode .gn{font-family:var(--mono);font-size:12px;color:var(--text);font-weight:600}
+.gnode .gd{font-size:10.5px;color:var(--text-3);line-height:1.45;margin-top:2px}
+.gnode.root{border-color:rgba(94,200,255,.4);background:rgba(20,32,46,.95)}
+.gnode.root .gn{color:var(--cyan)}
+.gnode.ext{border-style:dashed;background:rgba(12,18,26,.85);opacity:.85}
+.gnode.ext .gn{color:#b9d7ef}
+.gspan2{grid-column:span 2}
+.gcenter{display:flex;justify-content:center}
+.glegend{display:flex;gap:16px;flex-wrap:wrap;margin-top:16px;font-size:11.5px;color:var(--text-3)}
+.glegend i{display:inline-block;width:18px;height:0;border-top:1px solid var(--line-2);vertical-align:middle;margin-right:6px}
+/* ---------- 链路步进器 ---------- */
+.stepper{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:14px}
+.step{
+  font-family:var(--mono);font-size:11.5px;padding:7px 12px;border-radius:8px;
+  border:1px solid var(--line);color:var(--text-2);background:rgba(255,255,255,.022);
+  cursor:pointer;transition:.16s;display:flex;align-items:center;gap:7px;
+}
+.step i{font-style:normal;color:var(--text-3);font-size:10px}
+.step:hover{border-color:var(--line-2);color:var(--text)}
+.step.on{color:#06110e;background:linear-gradient(100deg,#3ee0b6,#5ec8ff);border-color:transparent;font-weight:600}
+.step.on i{color:rgba(6,17,14,.6)}
+.flow-body{display:grid;grid-template-columns:1fr 340px;gap:14px;align-items:start}
+.flow-detail{min-height:320px}
+.fd-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.fd-head h3{margin:0;font-size:16px}
+.badge{font-family:var(--mono);font-size:10.5px;padding:2px 8px;border-radius:5px;border:1px solid var(--line);color:var(--text-3)}
+.badge.go{color:var(--cyan);border-color:rgba(94,200,255,.3);background:rgba(94,200,255,.08)}
+.badge.ui{color:var(--amber);border-color:rgba(255,185,94,.3);background:rgba(255,185,94,.08)}
+.fd-path{font-family:var(--mono);font-size:11.5px;color:var(--text-3);margin:2px 0 14px;word-break:break-all}
+.fd-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:9px}
+.fd-list li{position:relative;padding-left:18px;font-size:13.5px;color:var(--text-2);line-height:1.65}
+.fd-list li::before{content:"";position:absolute;left:0;top:8px;width:6px;height:6px;border-radius:2px;background:var(--teal);opacity:.65}
+.fd-list li b{color:var(--text);font-weight:600}
+.fd-list li code{
+  font-family:var(--mono);font-size:12px;color:#b9e8ff;background:rgba(94,200,255,.09);
+  padding:1px 5px;border-radius:4px;
+}
+.fd-out{margin-top:16px;border-top:1px dashed var(--line);padding-top:13px;font-size:12.5px;color:var(--text-3)}
+.fd-out b{color:var(--text-2)}
+.fd-note{margin-top:18px;padding:12px 14px;border:1px dashed var(--line);border-radius:9px;background:rgba(255,255,255,.018);font-size:12px;color:var(--text-3);line-height:1.75}
+.fd-note b{color:var(--text-2)}
+.fd-note code{font-family:var(--mono);font-size:11.5px;color:#b9e8ff}
+.rail{display:grid;grid-template-columns:1fr 1fr;gap:4px 10px}
+.rail-item{
+  display:grid;grid-template-columns:22px 1fr;gap:7px;align-items:start;
+  padding:5px 7px;border-radius:7px;cursor:pointer;transition:.15s;
+  border:1px solid transparent;
+}
+.rail-item:hover{background:rgba(255,255,255,.03)}
+.rail-item.on{background:rgba(62,224,182,.07);border-color:rgba(62,224,182,.2)}
+.rail-item .rn{font-family:var(--mono);font-size:10.5px;color:var(--text-3);padding-top:3px}
+.rail-item.on .rn{color:var(--teal)}
+.rail-item .rt{font-size:11.5px;color:var(--text-2);line-height:1.5}
+.rail-item.on .rt{color:var(--text)}
+.playbar{display:flex;gap:8px;margin-top:14px}
+.btn{
+  font-family:var(--mono);font-size:11.5px;padding:7px 12px;border-radius:7px;cursor:pointer;
+  border:1px solid var(--line);background:rgba(255,255,255,.03);color:var(--text-2);transition:.16s;
+}
+.btn:hover{color:var(--text);border-color:var(--line-2);background:rgba(255,255,255,.06)}
+.btn.pri{color:var(--teal);border-color:rgba(62,224,182,.3);background:rgba(62,224,182,.08)}
+/* ---------- 循环 ---------- */
+.loopgrid{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+.lcard{border:1px solid var(--line);border-radius:11px;padding:15px 17px;background:rgba(255,255,255,.02);position:relative}
+.lcard .ln{
+  font-family:var(--mono);font-size:10.5px;color:var(--teal);letter-spacing:.06em;
+  display:flex;justify-content:space-between;align-items:center;
+}
+.lcard .ln span{color:var(--text-3);letter-spacing:0}
+.lcard > b{display:block;font-size:13.5px;margin:6px 0 5px}
+.lcard p{margin:0;font-size:12.5px;color:var(--text-3);line-height:1.62}
+.lcard code{font-family:var(--mono);font-size:11.5px;color:#b9e8ff;background:rgba(94,200,255,.08);padding:1px 4px;border-radius:3px}
+.meters{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px}
+.meter{border:1px solid var(--line);border-radius:10px;padding:12px 14px;background:rgba(255,255,255,.02)}
+.meter .mv{font-family:var(--mono);font-size:18px;color:var(--text)}
+.meter .mv small{font-size:11px;color:var(--text-3)}
+.meter .ml{font-size:11px;color:var(--text-3);margin-top:2px}
+.meter .bar{height:3px;border-radius:3px;background:rgba(255,255,255,.06);margin-top:9px;overflow:hidden}
+.meter .bar i{display:block;height:100%;background:linear-gradient(90deg,#3ee0b6,#5ec8ff)}
+/* ---------- 状态机 ---------- */
+.fsm{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:6px}
+.st{
+  font-family:var(--mono);font-size:11.5px;padding:5px 11px;border-radius:6px;
+  border:1px solid var(--line);color:var(--text-2);background:rgba(255,255,255,.03);
+}
+.st.idle{color:#9db0c4}
+.st.queued{color:var(--amber);border-color:rgba(255,185,94,.3);background:rgba(255,185,94,.07)}
+.st.running{color:var(--teal);border-color:rgba(62,224,182,.3);background:rgba(62,224,182,.07)}
+.st.error{color:var(--rose);border-color:rgba(255,122,138,.3);background:rgba(255,122,138,.07)}
+.st.blocked{color:#ff9d6b;border-color:rgba(255,157,107,.3);background:rgba(255,157,107,.07)}
+.ar{font-family:var(--mono);font-size:11px;color:var(--text-3)}
+/* ---------- 表格 ---------- */
+.tbl-wrap{border:1px solid var(--line);border-radius:var(--r);overflow:hidden;background:rgba(13,20,29,.6)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{
+  text-align:left;font-size:11px;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--text-3);font-weight:500;padding:11px 14px;
+  border-bottom:1px solid var(--line);background:rgba(255,255,255,.02);white-space:nowrap;
+}
+td{padding:10px 14px;border-bottom:1px solid rgba(29,42,57,.55);color:var(--text-2);vertical-align:top;line-height:1.55}
+tr:last-child td{border-bottom:none}
+tbody tr:hover td{background:rgba(255,255,255,.022)}
+td code,.mono-c{font-family:var(--mono);font-size:11.8px;color:#b9e8ff}
+td b{color:var(--text);font-weight:600}
+.pill{
+  display:inline-block;font-family:var(--mono);font-size:10.5px;padding:1px 7px;border-radius:20px;
+  border:1px solid var(--line);color:var(--text-3);white-space:nowrap;
+}
+.pill.r{color:#8fe3ff;border-color:rgba(94,200,255,.28);background:rgba(94,200,255,.06)}
+.pill.w{color:var(--amber);border-color:rgba(255,185,94,.28);background:rgba(255,185,94,.06)}
+.pill.x{color:#ff9d6b;border-color:rgba(255,157,107,.28);background:rgba(255,157,107,.06)}
+.pill.n{color:var(--teal);border-color:rgba(62,224,182,.28);background:rgba(62,224,182,.06)}
+.pill.s{color:var(--violet);border-color:rgba(169,155,255,.3);background:rgba(169,155,255,.07)}
+/* ---------- 缺口 ---------- */
+.split{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.dlist{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.dlist li{display:grid;grid-template-columns:20px 1fr;gap:9px;font-size:13px;color:var(--text-2);line-height:1.6}
+.dlist li .ic{font-family:var(--mono);font-size:12px;line-height:1.7}
+.dlist.ok .ic{color:var(--teal)}
+.dlist.no .ic{color:var(--rose)}
+.dlist li b{color:var(--text);font-weight:600}
+.dlist li small{display:block;color:var(--text-3);font-size:11.5px}
+footer{margin-top:64px;padding-top:22px;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;color:var(--text-3);font-size:12px}
+footer .mono{font-size:11.5px}
+/* ---------- 响应式 ---------- */
+@media(max-width:1020px){
+  .stats{grid-template-columns:repeat(3,1fr)}
+  .flow-body,.proc,.split{grid-template-columns:1fr}
+  .grow{grid-template-columns:repeat(3,1fr)}
+  .gnode[data-col="4"],.gnode[data-col="5"]{grid-column:span 1}
+}
+@media(max-width:720px){
+  .wrap{padding:0 18px 72px}
+  .topbar-in{padding:0 18px;gap:12px}
+  .brand span{display:none}
+  .stats{grid-template-columns:repeat(2,1fr)}
+  .layer{grid-template-columns:1fr;gap:8px}
+  .subsys,.loopgrid,.meters{grid-template-columns:1fr}
+  .grid2,.grid3{grid-template-columns:1fr}
+  .grow{grid-template-columns:1fr 1fr}
+  #edges{display:none}
+  .hero{padding:40px 0 22px}
+}
+@media(prefers-reduced-motion:reduce){
+  *{transition:none!important;scroll-behavior:auto!important}
+}
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-in">
+    <div class="brand"><span class="dot"></span><b>multi-agent-desktop</b><span>v2 · 2026-11-26</span></div>
+    <nav class="nav" id="nav">
+      <a href="#overview">概览</a>
+      <a href="#layers">分层架构</a>
+      <a href="#deps">依赖图谱</a>
+      <a href="#flow">请求全链路</a>
+      <a href="#loop">执行循环</a>
+      <a href="#tools">工具与模型</a>
+      <a href="#subsystems">新子系统</a>
+      <a href="#data">数据与事件</a>
+      <a href="#limits">边界与缺口</a>
+    </nav>
+  </div>
+</div>
+
+<div class="wrap">
+
+  <!-- ============ 01 概览 ============ -->
+  <header class="hero" id="overview">
+    <span class="kicker">Architecture Map v2 · 2026-11-26</span>
+    <h1>一个 Go 进程，<em>一队会干活的 agent</em></h1>
+    <p class="lead">
+      跨平台多 Agent 开发工具桌面程序。单 Go 进程承载全部会话、运行时、循环与工具，React 19 前端通过 MyGo typed IPC 直接调 Go 方法；
+      远程入口另走网关的 HTTP + SSE。内核之外，这一版长出了一整套治理层。
+      审批、审计、shellguard、diff、worktree、运行时协议、网关、记忆、调度、技能、Supervisor 都已落地。
+    </p>
+    <div class="meta">
+      <span class="chip">壳 <b>MyGo</b> · 无 cgo</span>
+      <span class="chip">前端 <b>React 19 + Vite</b></span>
+      <span class="chip">通信 <b>typed IPC</b> + <b>HTTP/SSE</b></span>
+      <span class="chip">执行体 <b>native</b> / <b>ACP</b></span>
+      <span class="chip">权限 <b>ask · auto · readonly</b></span>
+    </div>
+
+    <div class="stats">
+      <div class="stat"><div class="n">38.4k</div><div class="l">Go 生产代码行 · 135 文件</div></div>
+      <div class="stat"><div class="n">23</div><div class="l">internal 包 · 含 10 个新子系统</div></div>
+      <div class="stat"><div class="n">102</div><div class="l">公开 API 方法 · 11 个 api_*.go</div></div>
+      <div class="stat"><div class="n">24</div><div class="l">声明的强类型事件</div></div>
+      <div class="stat"><div class="n">18.8k</div><div class="l">Go 测试行 · 602 个 Test</div></div>
+      <div class="stat"><div class="n">4h</div><div class="l">单轮墙钟看门狗（默认唯一硬上限）</div></div>
+    </div>
+
+    <div class="card" style="margin-top:14px">
+      <h3>这一版比上一版多了什么</h3>
+      <div class="grid3" style="margin-top:2px">
+        <div>
+          <p class="small muted" style="margin:0 0 4px">治理层（上一版全是「没做」）</p>
+          <p class="small" style="margin:0"><span class="mono">approval</span> 审批队列、<span class="mono">audit</span> 审计、<span class="mono">shellguard</span> 危险命令拦截、<span class="mono">diff</span> 写前快照、<span class="mono">worktree</span> 会话级 git 工作树。</p>
+        </div>
+        <div>
+          <p class="small muted" style="margin:0 0 4px">运行时与接入</p>
+          <p class="small" style="margin:0"><span class="mono">runtime</span> 统一事件协议 <span class="mono">mad.runtime/1</span>（native / ACP 两条路径）、<span class="mono">gateway</span> 内嵌网关（网页 + HTTP + SSE）。</p>
+        </div>
+        <div>
+          <p class="small muted" style="margin:0 0 4px">长期能力</p>
+          <p class="small" style="margin:0"><span class="mono">memory</span> SQLite 记忆、<span class="mono">scheduler</span> 计划任务、<span class="mono">skill</span> 按需加载技能、<span class="mono">Supervisor</span> 一句话拆任务。</p>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- ============ 02 分层架构 ============ -->
+  <section id="layers">
+    <div class="sec-head"><span class="sec-num">02</span><h2>分层架构：入口三种，内核一套</h2></div>
+    <p class="sec-sub">
+      现在的形态不是「桌面应用」一件事，而是「驾驶舱 / 内嵌网关」两个入口共用同一个内核。
+      入口只负责收发，判断永远落在内核与治理层。
+    </p>
+
+    <div class="layers">
+      <div class="layer" style="--c:#5ec8ff">
+        <div class="lname">入口层<small>三种入口</small></div>
+        <div class="lbody">
+          <span class="tag hl">桌面窗口 · MyGo IPC</span><span class="tag hl">网关 · HTTP + SSE</span><span class="tag hl">飞书 · 长连接</span>
+          <p class="lnote">桌面是驾驶舱（多 agent 并行、审批、diff、检查器）；网关管「人不在电脑前」的场景，只接管 web，属性过滤 / 去重 / 绑定在它这一层；飞书仍旧走 Hub，不经过网关。</p>
+        </div>
+      </div>
+
+      <div class="layer" style="--c:#3ee0b6">
+        <div class="lname">绑定层<small>main.go + api_*.go</small></div>
+        <div class="lbody">
+          <span class="tag hl">102 个 API 方法</span><span class="tag hl">24 个 mygo.NewEvent</span><span class="tag">装配全部子系统</span>
+          <p class="lnote">绑定层已从 main.go 拆成 11 个文件（agent / approval / channel / feishu / gateway / knowledge / memory / model / plan / skill / workspace）。只做校验、错误转换、事件发射，不做业务判断。</p>
+        </div>
+      </div>
+
+      <div class="layer" style="--c:#a99bff">
+        <div class="lname">内核层<small>agent · runtime · loop</small></div>
+        <div class="lbody">
+          <span class="tag hl">agent.Manager</span><span class="tag hl">Supervisor + delegate</span><span class="tag hl">runtime（native / ACP）</span><span class="tag hl">loop.Runner</span>
+          <p class="lnote">会话、队列、父子、拆任务；执行体抽象成可替换的 Runtime，输出统一成一套事件。循环的职责仍是造出「每次迭代之间」的控制点。</p>
+        </div>
+      </div>
+
+      <div class="layer" style="--c:#ff9d6b">
+        <div class="lname">治理层<small>副作用必须先过这一层</small></div>
+        <div class="lbody">
+          <span class="tag hl">approval.Center</span><span class="tag hl">audit</span><span class="tag hl">shellguard</span><span class="tag hl">diff</span><span class="tag hl">worktree</span><span class="tag hl">skill</span>
+          <p class="lnote">写操作走审批（允许一次 / 本会话允许 / 拒绝）；命令执行前先过 shellguard；每次副作用落 audit.jsonl；工作树让多个 agent 不再互相踩。</p>
+        </div>
+      </div>
+
+      <div class="layer" style="--c:#ffb95e">
+        <div class="lname">能力层<small>工具 · 模型 · 记忆 · 调度</small></div>
+        <div class="lbody">
+          <span class="tag hl">tool（builtin / web）</span><span class="tag hl">llm（8 provider）</span><span class="tag hl">memory</span><span class="tag hl">scheduler</span><span class="tag">knowledge</span><span class="tag">channel</span><span class="tag">browser</span><span class="tag">pty</span>
+          <p class="lnote">每个会话开跑前才装配注册表（最多 20 个工具）；本地模型继续在进程外；记忆是 SQLite，知识库仍是 JSONL，两者刻意分开。</p>
+        </div>
+      </div>
+
+      <div class="layer" style="--c:#63788f">
+        <div class="lname">支撑层<small>config · proc · workdir · privacy</small></div>
+        <div class="lbody">
+          <span class="tag">config.json</span><span class="tag">进程组与 shell 选择</span><span class="tag">目录过宽校验</span><span class="tag">macOS 隐私权限</span>
+          <p class="lnote">最底一层只面对平台差异：进程组怎么杀、用哪个 shell、目录是不是不该给的宽范围。</p>
+        </div>
+      </div>
+
+      <div class="layer" style="--c:#ff7a8a">
+        <div class="lname">前端<small>React 19 + Vite</small></div>
+        <div class="lbody">
+          <span class="tag hl">src/lib/useBackend.ts</span><span class="tag hl">33 个组件 + 4 个页面</span><span class="tag">src/mygo.ts（1,236 行，生成物）</span><span class="tag">index.css token</span>
+          <p class="lnote">新增页面：记忆、计划、网关。新增组件：审批弹层、权限选择、运行时徽标、Supervisor 弹层、状态栏。15.3k 行前端代码，状态仍只有一个源。</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="proc">
+      <div class="card">
+        <h3>主进程里的常驻子系统</h3>
+        <div class="subsys">
+          <div class="sys"><b>agent.Manager</b><span>会话 / 队列 / 父子 / 拆任务</span></div>
+          <div class="sys"><b>runtime</b><span>native + ACP 适配</span></div>
+          <div class="sys"><b>loop.Runner</b><span>受治理循环</span></div>
+          <div class="sys"><b>tool.Registry</b><span>最多 20 个工具</span></div>
+          <div class="sys"><b>approval.Center</b><span>跨 goroutine 等待审批</span></div>
+          <div class="sys"><b>audit + shellguard</b><span>审计与危险命令拦截</span></div>
+          <div class="sys"><b>memory</b><span>SQLite + FTS5</span></div>
+          <div class="sys"><b>scheduler</b><span>cron / interval 心跳</span></div>
+          <div class="sys"><b>gateway</b><span>HTTP + SSE 内嵌</span></div>
+          <div class="sys"><b>feishu.Hub</b><span>每机器人一条长连接</span></div>
+          <div class="sys"><b>channel.Manager</b><span>频道与回合</span></div>
+          <div class="sys"><b>browser.Desk</b><span>独立 WebView</span></div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>两个形态，同一个内核</h3>
+        <div class="fsm" style="flex-direction:column;align-items:flex-start;gap:10px">
+          <span class="st running">驾驶舱 · 你坐在电脑前</span>
+          <span class="st queued">网关·内嵌 · 桌面开着但人不在</span>
+          <span class="st idle" style="color:var(--text-3);border-color:var(--line);background:rgba(255,255,255,.03)">网关·常驻 · 独立进程（本轮未启用）</span>
+        </div>
+        <p class="small muted" style="margin:14px 0 0">两者共用 agent / runtime / tool / approval / audit / skill。gateway 是一个库：内嵌形态由 main.go 装配，常驻形态才由 <span class="mono">cmd/mad-gateway</span> 装配。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 03 依赖图谱 ============ -->
+  <section id="deps">
+    <div class="sec-head"><span class="sec-num">03</span><h2>包依赖图谱：23 个包的真实 import</h2></div>
+    <p class="sec-sub">
+      越往下越接近叶子。悬停任一节点会点亮它的入边与出边。主进程作为装配根，用点线连到它直接 import 的包——这不是包间依赖，是装配关系。
+    </p>
+
+    <div class="graph" id="graph">
+      <svg id="edges"></svg>
+      <div class="grow">
+        <div class="gnode root" data-id="main" style="grid-column:2 / 7; grid-row:1"><div class="gn">main.go + api_*.go</div><div class="gd">绑定 · 事件 · 装配 15 个包 · 窗口</div></div>
+
+        <div class="gnode" data-id="gateway" style="grid-column:2; grid-row:2"><div class="gn">gateway</div><div class="gd">HTTP + SSE 内嵌</div></div>
+        <div class="gnode" data-id="agent" style="grid-column:3; grid-row:2"><div class="gn">agent</div><div class="gd">会话 / 队列 / 拆任务</div></div>
+        <div class="gnode" data-id="feishu" style="grid-column:4; grid-row:2"><div class="gn">feishu</div><div class="gd">多机器人长连接</div></div>
+        <div class="gnode" data-id="scheduler" style="grid-column:5; grid-row:2"><div class="gn">scheduler</div><div class="gd">cron / interval 心跳</div></div>
+        <div class="gnode" data-id="memory" style="grid-column:6; grid-row:2"><div class="gn">memory</div><div class="gd">SQLite + FTS5</div></div>
+
+        <div class="gnode" data-id="approval" style="grid-column:1; grid-row:3"><div class="gn">approval</div><div class="gd">审批队列</div></div>
+        <div class="gnode" data-id="runtime" style="grid-column:2; grid-row:3"><div class="gn">runtime</div><div class="gd">mad.runtime/1</div></div>
+        <div class="gnode" data-id="loop" style="grid-column:3; grid-row:3"><div class="gn">loop</div><div class="gd">受治理循环</div></div>
+        <div class="gnode" data-id="channel" style="grid-column:4; grid-row:3"><div class="gn">channel</div><div class="gd">频道 · 回合判定</div></div>
+        <div class="gnode" data-id="config" style="grid-column:5; grid-row:3"><div class="gn">config</div><div class="gd">config.json</div></div>
+        <div class="gnode" data-id="pty" style="grid-column:6; grid-row:3"><div class="gn">pty</div><div class="gd">手动执行的 shell</div></div>
+
+        <div class="gnode" data-id="privacy" style="grid-column:1; grid-row:4"><div class="gn">privacy</div><div class="gd">macOS 权限</div></div>
+        <div class="gnode" data-id="tool" style="grid-column:2; grid-row:4"><div class="gn">tool</div><div class="gd">注册表 + builtin + web</div></div>
+        <div class="gnode" data-id="llm" style="grid-column:3; grid-row:4"><div class="gn">llm</div><div class="gd">8 个 provider</div></div>
+        <div class="gnode" data-id="knowledge" style="grid-column:4; grid-row:4"><div class="gn">knowledge</div><div class="gd">JSONL 知识库</div></div>
+        <div class="gnode" data-id="skill" style="grid-column:5; grid-row:4"><div class="gn">skill</div><div class="gd">SKILL 按需加载</div></div>
+        <div class="gnode" data-id="worktree" style="grid-column:6; grid-row:4"><div class="gn">worktree</div><div class="gd">会话级 git 工作树</div></div>
+
+        <div class="gnode" data-id="shellguard" style="grid-column:1; grid-row:5"><div class="gn">shellguard</div><div class="gd">危险命令前置拦截</div></div>
+        <div class="gnode" data-id="diff" style="grid-column:2; grid-row:5"><div class="gn">diff</div><div class="gd">审批用的统一 diff</div></div>
+        <div class="gnode" data-id="browser" style="grid-column:3; grid-row:5"><div class="gn">browser</div><div class="gd">workbench WebView</div></div>
+        <div class="gnode" data-id="audit" style="grid-column:4; grid-row:5"><div class="gn">audit</div><div class="gd">audit.jsonl</div></div>
+        <div class="gnode" data-id="workdir" style="grid-column:5; grid-row:5"><div class="gn">workdir</div><div class="gd">目录过宽校验</div></div>
+        <div class="gnode" data-id="proc" style="grid-column:6; grid-row:5"><div class="gn">proc</div><div class="gd">进程组 / shell 选择</div></div>
+      </div>
+
+      <div class="glegend">
+        <span><i></i>包内真实 import</span>
+        <span><i style="border-top-style:dotted;border-top-color:rgba(94,200,255,.6)"></i>main 装配（非包间依赖）</span>
+        <span><i style="border-top-style:dashed;border-top-color:rgba(169,155,255,.8)"></i>运行期注入的回调</span>
+        <span class="mono">外部：mygo（browser）、gorilla/websocket（feishu）、modernc.org/sqlite（memory）</span>
+      </div>
+    </div>
+
+    <div class="grid2" style="margin-top:14px">
+      <div class="card">
+        <h3>几条值得看的边</h3>
+        <ul class="fd-list">
+          <li><b>agent → 10 个包</b>：它是装配中枢（approval / audit / memory / runtime / skill / tool / worktree / loop / llm / workdir），也是唯一知道「这一轮该调谁」的地方。</li>
+          <li><b>approval → tool</b>：审批实现的是 <code>tool.Approver</code> 接口，方向是「治理适配工具」，不是工具依赖审批。</li>
+          <li><b>llm → tool / proc</b>：provider 只需要工具的 <code>Spec</code> 与进程组能力，不反向依赖注册表。</li>
+          <li><b>tool → diff / shellguard / browser / proc / workdir</b>：副作用边界全部从工具层伸出去，循环本身不碰这些。</li>
+          <li><b>scheduler →（无 import）</b>：它只持有注入进来的 Runner，执行时调 <code>Manager.Prompt</code>，因此调度包可以单独测试。</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>分层纪律（仍然成立）</h3>
+        <ul class="fd-list">
+          <li>依赖方向恒为 <b>装配根 → 入口 → 内核 → 治理 → 能力 → 支撑</b>；底层包不 import UI 层，事件类型各自定义。</li>
+          <li><code>channel.DecideReplies</code> 仍是「谁该回」的唯一判定；<code>runtime.NormalizeKind</code> 是「不认识的事件怎么降级」的唯一入口。</li>
+          <li>跨 goroutine 的返回值必须是副本；审批跨 goroutine 但靠 ctx 取消，停止不会留下挂死的等待。</li>
+          <li>新增事件必须同时有前端订阅，否则 <code>TestEveryBackendEventIsSubscribed</code> 失败。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 04 请求全链路 ============ -->
+  <section id="flow">
+    <div class="sec-head"><span class="sec-num">04</span><h2>完整链路：从一条消息到一条回复</h2></div>
+    <p class="sec-sub">点任意阶段看它落在哪个文件、做了什么、把什么交给下一步。也可以点「自动播放」按顺序走一遍。</p>
+
+    <div class="stepper" id="stepper"></div>
+
+    <div class="flow-body">
+      <div class="card flow-detail" id="flowDetail"></div>
+      <div class="card">
+        <h3 style="margin-bottom:10px">链路总览</h3>
+        <div class="rail" id="rail"></div>
+        <div class="playbar">
+          <button class="btn pri" id="playBtn">▶ 自动播放</button>
+          <button class="btn" id="prevBtn">← 上一步</button>
+          <button class="btn" id="nextBtn">下一步 →</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 05 执行循环 ============ -->
+  <section id="loop">
+    <div class="sec-head"><span class="sec-num">05</span><h2>执行循环：控制点仍插在每次迭代之间</h2></div>
+    <p class="sec-sub">
+      委托给外部 CLI 时，「停止生效、结果结构化、预算可控、可中途干预」拿不回来——因为委托模式里没有「迭代」这个位置。
+      <span class="mono">loop.Runner</span> 就是在进程内造出这个位置；现在多了一层「副作用必须过治理」。
+    </p>
+
+    <div class="loopgrid">
+      <div class="lcard">
+        <div class="ln">01 / 最前面 <span>任何阶段</span></div>
+        <b>停止信号</b>
+        <p>先看 <code>runCtx.Err()</code>。被打断就进 <code>PhaseStopped</code>、写原因、落检查点。停止一律取消 ctx，审批等待也随之退出，不会挂死。</p>
+      </div>
+      <div class="lcard">
+        <div class="ln">02 / 预算 <span>只增不减</span></div>
+        <b>看门狗取代硬上限</b>
+        <p>默认只剩 <b>4 小时墙钟</b>（<code>MaxWallMS</code>）。轮次与工具次数上限保留字段但默认 0 = 不设限——长任务不再被 24 轮截断。暂停时长不计入墙钟。</p>
+      </div>
+      <div class="lcard">
+        <div class="ln">03 / Steer <span>每次问模型前</span></div>
+        <b>插入用户插话</b>
+        <p>把后到的本会话消息 append 进这一轮，而不是等整轮结束。群消息不进这条路径，留到这轮结束再入队。</p>
+      </div>
+      <div class="lcard">
+        <div class="ln">04 / iter.start <span>每轮刷新</span></div>
+        <b>轮次开始与上下文占用</b>
+        <p>迭代 +1、进 <code>PhaseThinking</code>，同时下发 <code>ctxUsed / ctxBudget / ctxLimit</code>。三个值必须后端算，前端自算不含 system 与内部 tool 轮次。</p>
+      </div>
+      <div class="lcard">
+        <div class="ln">05 / 模型调用之前 <span>顺序有讲究</span></div>
+        <b>检查点先落盘</b>
+        <p>模型调用是最贵的一步，之后落盘意味着崩溃时钱白花。<code>Sync</code> 顺便把完整消息拷回会话，不必等整轮结束。</p>
+      </div>
+      <div class="lcard">
+        <div class="ln">06 / Compact <span>最多重试 4 次</span></div>
+        <b>收窗口，再调模型</b>
+        <p>先裁到约 8000 token（system 原文另算）。服务端仍报装不下就把预算减半重来，下限 512，而不是直接失败。</p>
+      </div>
+      <div class="lcard">
+        <div class="ln">07 / 没有工具调用 <span>终止条件</span></div>
+        <b>任务结束</b>
+        <p>assistant 正文、推理与 toolCalls 一起进历史；无工具调用即 <code>PhaseDone</code> + <code>FinalText</code>。工具回合留在历史里给模型看，不逐条冒到界面。</p>
+      </div>
+      <div class="lcard">
+        <div class="ln">08 / 工具 <span>逐个串行</span></div>
+        <b>执行前先过三道</b>
+        <p>schema 校验 → 指纹去重（同参第 3 次拦下）→ <b>写操作审批</b> → <b>shellguard</b> → 超时 → 头尾各半截断 → <b>audit</b>。任何一道拒绝都回填成 tool 消息，让模型自己改。</p>
+      </div>
+      <div class="lcard">
+        <div class="ln">09 / 审批 <span>fail-closed</span></div>
+        <b>等人决定，而不是默认放行</b>
+        <p><code>ask</code> 弹审批、<code>auto</code> 按会话权限放行、<code>readonly</code> 一律拒写。默认 30 分钟超时按拒绝处理；<code>auto</code> 也不放开工作目录这条硬边界。</p>
+      </div>
+      <div class="lcard">
+        <div class="ln">10 / 插话 <span>用户优先</span></div>
+        <b>中途插话 = 放弃本批工具</b>
+        <p>这一轮已排好的工具全部不执行，逐个回填「这步先不做」。把新说明 append 进历史后继续下一轮。</p>
+      </div>
+      <div class="lcard">
+        <div class="ln">11 / 防打转 <span>3 轮</span></div>
+        <b>连续无进展就终止</b>
+        <p>连续 3 轮既没有成功的工具调用、也没有最终答案，判定原地绕圈，<code>PhaseFailed</code>。再跑只是烧预算。</p>
+      </div>
+      <div class="lcard">
+        <div class="ln">12 / 结局四种 <span>返回值是状态</span></div>
+        <b>done · stopped · budget_exhausted · failed</b>
+        <p>治理层失败是正常结局，不是异常。真正的 error 只留给「跑不下去了」——模型调用本身不可用。</p>
+      </div>
+    </div>
+
+    <div class="grid2" style="margin-top:14px">
+      <div class="card">
+        <h3>默认预算</h3>
+        <div class="meters">
+          <div class="meter"><div class="mv">4 <small>小时</small></div><div class="ml">MaxWallMS · 看门狗</div><div class="bar"><i style="width:100%"></i></div></div>
+          <div class="meter"><div class="mv">0 <small>不限</small></div><div class="ml">默认轮次 / 工具次数</div><div class="bar"><i style="width:100%"></i></div></div>
+          <div class="meter"><div class="mv">~8k <small>token</small></div><div class="ml">单轮提示预算（system 另算）</div><div class="bar"><i style="width:100%"></i></div></div>
+        </div>
+        <p class="small muted" style="margin:13px 0 0">检查点跟每次模型调用走，不按 token 落盘；同一会话的检查点在 <span class="mono">loop/runs</span>，能接上就续跑，已用预算不清零。</p>
+      </div>
+      <div class="card">
+        <h3>会话状态机</h3>
+        <div class="fsm">
+          <span class="st idle">idle</span><span class="ar">→ 入队 →</span>
+          <span class="st queued">queued</span><span class="ar">→ worker 取到 →</span>
+          <span class="st running">running</span><span class="ar">→ 结束 →</span>
+          <span class="st idle">idle</span>
+          <span class="ar">/</span><span class="st error">error</span>
+        </div>
+        <div class="fsm" style="margin-top:10px">
+          <span class="st running">running</span><span class="ar">或</span><span class="st queued">queued</span>
+          <span class="ar">→ BlockAgent →</span><span class="st blocked">blocked</span>
+          <span class="ar">→ Unblock →</span><span class="st idle">idle</span>
+        </div>
+        <p class="small muted" style="margin:13px 0 0">一轮正常结束按队列是否为空回到 idle / queued，不停在 done，也不留绿色的「完成」点。审批等待期间会话是 <span class="mono">blocked</span>，文案用 <span class="mono">blockedReason</span>。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 06 工具与模型 ============ -->
+  <section id="tools">
+    <div class="sec-head"><span class="sec-num">06</span><h2>工具与模型：循环能伸出去的手，现在都带闸门</h2></div>
+    <p class="sec-sub">
+      每个会话开跑前才装配注册表（<span class="mono">tool.NewRegistry()</span>），最多 20 个工具。文件工具钉在工作目录内；多根工作区可挂附加目录，但 bash 的 cwd 仍是主目录。
+    </p>
+
+    <div class="tbl-wrap" style="margin-bottom:14px">
+      <table>
+        <thead><tr><th style="width:140px">工具</th><th style="width:110px">类别</th><th style="width:96px">副作用</th><th>行为与边界</th></tr></thead>
+        <tbody>
+          <tr><td><b class="mono-c">read_file</b></td><td>文件</td><td><span class="pill r">只读</span></td><td>只碰工作目录（含附加根）内的文件。</td></tr>
+          <tr><td><b class="mono-c">glob</b></td><td>文件</td><td><span class="pill r">只读</span></td><td>按模式找文件，避免模型用 bash 拼 find。</td></tr>
+          <tr><td><b class="mono-c">grep</b></td><td>文件</td><td><span class="pill r">只读</span></td><td>正则搜索内容，返回命中行与位置。</td></tr>
+          <tr><td><b class="mono-c">write_file</b></td><td>文件</td><td><span class="pill w">写</span></td><td>需要审批；写前生成结构化 diff 供人判断。</td></tr>
+          <tr><td><b class="mono-c">edit_file</b></td><td>文件</td><td><span class="pill w">写</span></td><td>oldText 必须与原文完全一致且唯一，否则报错让模型自己改。</td></tr>
+          <tr><td><b class="mono-c">apply_patch</b></td><td>文件</td><td><span class="pill w">写</span></td><td>按补丁批量改动，比逐处 edit 少一轮往返。</td></tr>
+          <tr><td><b class="mono-c">bash</b></td><td>命令</td><td><span class="pill x">执行</span></td><td>默认 60 秒杀进程组；不读登录脚本；先过 shellguard，再落 audit。</td></tr>
+          <tr><td><b class="mono-c">web</b></td><td>浏览器</td><td><span class="pill x">网络</span></td><td>按控件编号或页面文字操作内置浏览器，一次最多 12 步，只交回最后一页。</td></tr>
+          <tr><td><b class="mono-c">list_agents</b></td><td>会话</td><td><span class="pill n">读</span></td><td>看有哪些会话、各自在做什么、是否空闲。</td></tr>
+          <tr><td><b class="mono-c">ask_agent</b></td><td>会话</td><td><span class="pill s">协作</span></td><td>按名字把任务交给已有会话并等回复；互相等待会被拦住。</td></tr>
+          <tr><td><b class="mono-c">create_agent</b></td><td>会话</td><td><span class="pill s">协作</span></td><td>新建子会话，沿用同模型与工作目录；名额 6 只算模型自建的。</td></tr>
+          <tr><td><b class="mono-c">delegate</b></td><td>会话</td><td><span class="pill s">协作</span></td><td>把一个任务切成几块并行做，再收成一条汇总；用于单轮内批量派活。</td></tr>
+          <tr><td><b class="mono-c">delete_agent</b></td><td>会话</td><td><span class="pill w">写</span></td><td>只能删自己，或自己创建的子会话。</td></tr>
+          <tr><td><b class="mono-c">invite_to_channel</b></td><td>会话</td><td><span class="pill s">协作</span></td><td>把某个会话拉进频道，让群聊里能找到它。</td></tr>
+          <tr><td><b class="mono-c">list_notes</b></td><td>知识</td><td><span class="pill n">读</span></td><td>看知识库里的笔记（事实类资料）。</td></tr>
+          <tr><td><b class="mono-c">save_note</b></td><td>知识</td><td><span class="pill w">写</span></td><td>写一条并挂到自己身上，下一轮进系统提示。</td></tr>
+          <tr><td><b class="mono-c">read_skill</b></td><td>技能</td><td><span class="pill n">读</span></td><td>按名字取技能全文。系统提示里只放名字与一句描述，正文按需加载。</td></tr>
+          <tr><td><b class="mono-c">save_skill</b></td><td>技能</td><td><span class="pill w">写</span></td><td>把「怎么做这类事」沉淀成可复用步骤。</td></tr>
+          <tr><td><b class="mono-c">memory_search</b></td><td>记忆</td><td><span class="pill r">只读</span></td><td>查 events + notes + facts，中文走 FTS5 trigram，空结果明确说「没有找到」。</td></tr>
+          <tr><td><b class="mono-c">set_profile</b></td><td>自我</td><td><span class="pill w">写</span></td><td>改自己的名字、简介或工作目录。</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h3>权限模式：三档，且刻意没有第四档</h3>
+        <div class="fsm" style="flex-direction:column;align-items:stretch;gap:8px;margin-top:4px">
+          <div class="st queued" style="text-align:left">ask · 每个写操作都问你（默认最保守）</div>
+          <div class="st running" style="text-align:left">auto · 按会话权限放行，仍在工作目录边界内</div>
+          <div class="st idle" style="text-align:left">readonly · 写操作一律拒绝，只读可用</div>
+        </div>
+        <p class="small muted" style="margin:13px 0 0">
+          <span class="mono">auto</span> 不等于完整权限：工作目录是工具层的硬边界，审批模式不放宽它。
+          无论哪一档，<span class="mono">shellguard</span> 对危险命令的拦截都照旧生效。
+        </p>
+      </div>
+      <div class="card">
+        <h3>8 个 provider，一份连接池</h3>
+        <div class="tbl-wrap" style="border:none;background:transparent">
+          <table>
+            <thead><tr><th style="width:92px">provider</th><th>接入</th><th style="width:140px">默认地址</th></tr></thead>
+            <tbody>
+              <tr><td><b class="mono-c">mock</b></td><td>本地规则假回复，验证并行 / 流式 / 隔离</td><td class="mono-c">—</td></tr>
+              <tr><td><b class="mono-c">llamacpp</b></td><td>本机 llama-server，无需 Key</td><td class="mono-c">:8080</td></tr>
+              <tr><td><b class="mono-c">ollama</b></td><td>本机 Ollama（走 OpenAI 兼容）</td><td class="mono-c">:11434</td></tr>
+              <tr><td><b class="mono-c">openai</b></td><td>OpenAI 兼容</td><td class="mono-c">按 Base URL</td></tr>
+              <tr><td><b class="mono-c">deepseek</b></td><td>OpenAI 兼容</td><td class="mono-c">按 Base URL</td></tr>
+              <tr><td><b class="mono-c">doubao</b></td><td>OpenAI 兼容</td><td class="mono-c">按 Base URL</td></tr>
+              <tr><td><b class="mono-c">claude</b></td><td>走兼容网关，非 Anthropic 原生</td><td class="mono-c">按 Base URL</td></tr>
+              <tr><td><b class="mono-c">qoder</b></td><td>自有对话协议，浏览器授权或 pt- 令牌</td><td class="mono-c">api3.qoder.sh</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="small muted" style="margin:10px 0 0">共用一份 <span class="mono">http.Client</span>：每轮新建会重建连接池，撞上 server closed idle connection。单次请求硬上限 120 秒。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 07 新子系统 ============ -->
+  <section id="subsystems">
+    <div class="sec-head"><span class="sec-num">07</span><h2>六个新子系统：这一版真正长出来的东西</h2></div>
+    <p class="sec-sub">每一个都在主进程里跑，都随应用启动 / 退出，不单独起进程（网关的常驻形态除外，本轮未启用）。</p>
+
+    <div class="grid3">
+      <div class="card">
+        <span class="pill s">gateway · 1,522 行</span>
+        <h3 style="margin:12px 0 8px">内嵌网关</h3>
+        <p class="small muted" style="margin:0">
+          四条路由：<span class="mono">/api/inbound</span>（收消息）、<span class="mono">/api/status</span>、<span class="mono">/api/agents</span>、<span class="mono">/api/approvals</span>；
+          出站走 SSE。只接管 web：属性过滤、去重、会话绑定都在这一层，绑定记在 <span class="mono">gateway-bindings.json</span>。
+        </p>
+        <p class="small" style="margin:10px 0 0;color:var(--text-2)">它是个库，host 接口注入 Manager / approval.Center / FileBinder / SSE Sender。</p>
+      </div>
+
+      <div class="card">
+        <span class="pill s">runtime · 1,988 行</span>
+        <h3 style="margin:12px 0 8px">运行时协议</h3>
+        <p class="small muted" style="margin:0">
+          <span class="mono">mad.runtime/1</span>：把「谁在执行」抽象成可替换的 Runtime，输出统一成一套 Event。
+          native 走进程内 loop 适配器，ACP 走 JSON-RPC over stdio 的外部进程。
+        </p>
+        <p class="small" style="margin:10px 0 0;color:var(--text-2)">规则：只增不改；未知事件降级成 <span class="mono">notice</span>，不因为对端升级就断线。</p>
+      </div>
+
+      <div class="card">
+        <span class="pill s">memory · 1,090 行</span>
+        <h3 style="margin:12px 0 8px">跨会话记忆</h3>
+        <p class="small muted" style="margin:0">
+          单文件 SQLite（<span class="mono">memory.db</span>，纯 Go 无 cgo），FTS5 trigram 做中文召回。
+          自动写入只认 <span class="mono">agent.message</span> 的 user / assistant 文本，跳过 delta、工具、推理。
+        </p>
+        <p class="small" style="margin:10px 0 0;color:var(--text-2)">sha1 去重；每 agent 每分钟 60 条限流；超 8000 字符保留头尾。</p>
+      </div>
+
+      <div class="card">
+        <span class="pill s">scheduler · 1,211 行</span>
+        <h3 style="margin:12px 0 8px">计划调度</h3>
+        <p class="small muted" style="margin:0">
+          interval / cron-lite 两类任务，落 <span class="mono">schedules.json</span>，30 秒心跳。
+          默认 23:00–08:00 静默；每任务与全局令牌桶限频；失败按 <span class="mono">30s × 2^n</span> 退避，上限 30 分钟。
+        </p>
+        <p class="small" style="margin:10px 0 0;color:var(--text-2)">执行只调 <span class="mono">Manager.Prompt</span> 入队，不伪造回复；审批照旧，超时按拒绝。</p>
+      </div>
+
+      <div class="card">
+        <span class="pill s">approval · audit · diff · shellguard</span>
+        <h3 style="margin:12px 0 8px">副作用治理四件套</h3>
+        <p class="small muted" style="margin:0">
+          审批把「同步 if」变成可等待的队列：worker 挂起等，界面点允许 / 拒绝 / 本会话允许。默认 30 分钟超时按拒绝。
+          <span class="mono">audit.jsonl</span> 独立成册，会话删了也查得到；<span class="mono">shellguard</span> 两层判定（正则黑名单 + 目标路径展开）。
+        </p>
+        <p class="small" style="margin:10px 0 0;color:var(--text-2)">只拦「敏感目录本身」，<span class="mono">rm -rf node_modules</span> 这类正常工作区一律放行。</p>
+      </div>
+
+      <div class="card">
+        <span class="pill s">skill · worktree · supervisor</span>
+        <h3 style="margin:12px 0 8px">技能、工作树、拆任务</h3>
+        <p class="small muted" style="margin:0">
+          技能存「怎么做」（知识库存「是什么」），清单进提示、正文按需 <span class="mono">read_skill</span>。
+          工作树共用 <span class="mono">.git</span>，只换检出目录与 <span class="mono">mad/&lt;slug&gt;</span> 分支。
+          Supervisor 一句话拆最多 3 个子任务，20 分钟总时限，子会话默认各建工作树。
+        </p>
+        <p class="small" style="margin:10px 0 0;color:var(--text-2)">解绑与物理删除分离：删不掉也能先关掉，不留半个仓库。</p>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:14px">
+      <h3>启动顺序：谁先起来</h3>
+      <div class="fsm" style="gap:10px;margin-top:6px">
+        <span class="st idle">数据目录</span><span class="ar">→</span>
+        <span class="st queued">memory.Open</span><span class="ar">→</span>
+        <span class="st queued">scheduler.New</span><span class="ar">→</span>
+        <span class="st queued">gateway host</span><span class="ar">→</span>
+        <span class="st queued">feishu.Hub</span><span class="ar">→</span>
+        <span class="st running">主窗口 / IPC</span>
+      </div>
+      <p class="small muted" style="margin:12px 0 0">关闭时按相反顺序：先停调度心跳并等 goroutine 结束，再关记忆库，不留下半写入的文件。</p>
+    </div>
+  </section>
+
+  <!-- ============ 08 数据与事件 ============ -->
+  <section id="data">
+    <div class="sec-head"><span class="sec-num">08</span><h2>数据与事件：状态落在哪，界面怎么知道</h2></div>
+    <p class="sec-sub">
+      全部持久化在用户数据目录（macOS <span class="mono">~/Library/Application Support/multi-agent-desktop</span> / Windows <span class="mono">%APPDATA%</span> / Linux <span class="mono">$XDG_DATA_HOME</span>）。
+      会话历史仍是整份 JSON；记忆单独进了 SQLite。
+    </p>
+
+    <div class="grid2" style="align-items:start">
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th style="width:158px">文件</th><th>内容</th><th style="width:126px">写入</th></tr></thead>
+          <tbody>
+            <tr><td><b class="mono-c">config.json</b></td><td>全局模型配置、已保存 provider、默认目录、飞书机器人</td><td>tmp+rename，600</td></tr>
+            <tr><td><b class="mono-c">agents.json</b></td><td>会话、完整历史、会话级配置、ParentID、worktree、摘要</td><td>原子替换</td></tr>
+            <tr><td><b class="mono-c">channels.json</b></td><td>频道、消息、回合策略、接话人</td><td>原子替换</td></tr>
+            <tr><td><b class="mono-c">knowledge.jsonl</b></td><td>知识笔记（事实）</td><td>追加；删除时重写</td></tr>
+            <tr><td><b class="mono-c">memory.db</b></td><td>跨会话记忆（events / notes / facts）</td><td>SQLite，异步入库</td></tr>
+            <tr><td><b class="mono-c">schedules.json</b></td><td>计划任务与运行态（nextRunAt / failures）</td><td>原子替换</td></tr>
+            <tr><td><b class="mono-c">audit.jsonl</b></td><td>每次副作用工具调用：谁、何时、跑什么、成没成</td><td>追加（坏一行不毁全库）</td></tr>
+            <tr><td><b class="mono-c">skills/*.md</b></td><td>技能正文</td><td>按文件读写</td></tr>
+            <tr><td><b class="mono-c">gateway-bindings.json</b></td><td>网关会话绑定</td><td>原子替换</td></tr>
+            <tr><td><b class="mono-c">feishu-rooms.json</b></td><td>飞书群 / 私聊记录、绑定的本机会话</td><td>飞书包自己落盘</td></tr>
+            <tr><td><b class="mono-c">browser-page.json</b></td><td>内置浏览器上次地址与页面状态</td><td>关窗 / 重开读回</td></tr>
+            <tr><td><b class="mono-c">loop/runs/</b></td><td>循环检查点</td><td>按运行 id 读写</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3>事件：Go → 前端，全部强类型</h3>
+        <p class="small muted" style="margin:-4px 0 12px">
+          <span class="mono">mygo.NewEvent[T](name)</span> 声明，生成 <span class="mono">src/mygo.ts</span>（1,236 行）；前端 <span class="mono">events.xxx.on()</span> 订阅。
+          <span class="mono">agent.Manager</span> 只持一个 <span class="mono">Emitter</span> 函数，不直接依赖 MyGo。
+        </p>
+        <div class="tbl-wrap" style="border:none;background:transparent">
+          <table>
+            <thead><tr><th style="width:178px">事件</th><th>含义</th></tr></thead>
+            <tbody>
+              <tr><td class="mono-c">agent.created / deleted</td><td>新建 / 删除会话</td></tr>
+              <tr><td class="mono-c">agent.profile / config</td><td>名字、简介、学习摘要；会话级模型或目录变更</td></tr>
+              <tr><td class="mono-c">agent.status</td><td>idle / queued / running / error / blocked</td></tr>
+              <tr><td class="mono-c">agent.delta / reasoning</td><td>token 级正文与推理（推理不并进正文）</td></tr>
+              <tr><td class="mono-c">agent.message</td><td>完整消息落定；也是记忆自动入库的来源</td></tr>
+              <tr><td class="mono-c">agent.tool</td><td>工具开始 / 结束，带状态与截断内容</td></tr>
+              <tr><td class="mono-c">tool.approval / done</td><td>审批请求弹出、决定回填</td></tr>
+              <tr><td class="mono-c">agent.loop / stopped / error</td><td>循环结局、停止原因、错误</td></tr>
+              <tr><td class="mono-c">shell.start / result</td><td>手动执行的命令，整段结果</td></tr>
+              <tr><td class="mono-c">tool.start</td><td>旧的工具开始事件（保留兼容）</td></tr>
+              <tr><td class="mono-c">llm.config / workdir</td><td>全局配置变更</td></tr>
+              <tr><td class="mono-c">channel.created / deleted / message</td><td>频道增删与消息</td></tr>
+              <tr><td class="mono-c">knowledge.changed / deleted</td><td>笔记变更</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="small muted" style="margin:12px 0 0">共 24 个声明事件；另有 map 协议的动态事件（如 <span class="mono">agent.context</span>、<span class="mono">agent.channel.reply</span>）。网关把这些事件包成 SSE 推给网页。</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 09 边界 ============ -->
+  <section id="limits">
+    <div class="sec-head"><span class="sec-num">09</span><h2>边界与缺口：现在的真实成熟度</h2></div>
+    <p class="sec-sub">按 <span class="mono">docs/design.md</span> 与 README 的口径标注。上一版标「没做」的，这一版多数已经变成「已落地」。</p>
+
+    <div class="split">
+      <div class="card">
+        <h3 style="color:var(--teal)">已经落地</h3>
+        <ul class="dlist ok">
+          <li><span class="ic">✓</span><div><b>工具审批</b><small>写前快照 + 结构化 diff；允许一次 / 本会话允许；超时按拒绝</small></div></li>
+          <li><span class="ic">✓</span><div><b>命令审计 + 危险命令拦截</b><small>audit.jsonl 独立成册；shellguard 不受权限模式影响</small></div></li>
+          <li><span class="ic">✓</span><div><b>git worktree 隔离</b><small>会话级开关，.mad-worktrees/&lt;仓库&gt;，分支 mad/&lt;slug&gt;</small></div></li>
+          <li><span class="ic">✓</span><div><b>Supervisor 自动拆任务</b><small>一句话最多 3 个子任务，20 分钟总时限</small></div></li>
+          <li><span class="ic">✓</span><div><b>权限模式三档</b><small>ask / auto / readonly，输入栏切换；不提供「完整权限」</small></div></li>
+          <li><span class="ic">✓</span><div><b>运行时协议与 ACP</b><small>mad.runtime/1；进程内 native 与外部进程 ACP 并存</small></div></li>
+          <li><span class="ic">✓</span><div><b>跨会话记忆</b><small>SQLite + FTS5，memory_search 工具与记忆页</small></div></li>
+          <li><span class="ic">✓</span><div><b>计划调度</b><small>cron-lite / interval、静默时段、令牌桶、指数退避</small></div></li>
+          <li><span class="ic">✓</span><div><b>技能、多根工作区、飞书审批卡</b><small>技能按需加载；附加目录可读写；审批卡发在飞书对话里</small></div></li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <h3 style="color:var(--rose)">还没做 / 仍要处理</h3>
+        <ul class="dlist no">
+          <li><span class="ic">✕</span><div><b>检查器的「改动 / 任务」页</b><small>页已拿掉，没有结构化 diff / 任务清单（diff 只服务审批弹层）</small></div></li>
+          <li><span class="ic">✕</span><div><b>composer 未抽成模块</b><small>单聊 / 群聊各一个输入框，切换会丢草稿</small></div></li>
+          <li><span class="ic">✕</span><div><b>shell 流式与手动命令超时</b><small>结果整段返回；手动执行只有取消才停</small></div></li>
+          <li><span class="ic">◐</span><div><b>失败可解释</b><small>终止理由已带真实错误，但还没做进界面</small></div></li>
+          <li><span class="ic">✕</span><div><b>channel / agent 落盘各一份</b><small>纯结构收益，等真实需求压出来再抽</small></div></li>
+          <li><span class="ic">✕</span><div><b>历史改 SQLite、id 改 ULID</b><small>仍是整份 agents.json、agent-&lt;时间戳&gt;</small></div></li>
+          <li><span class="ic">✕</span><div><b>凭据进钥匙串</b><small class="mono">config.json</small> 权限 600，会话 Key 在 agents.json；交付他人前必须解决</small></div></li>
+          <li><span class="ic">✕</span><div><b>签名与分发</b><small>Gatekeeper / SmartScreen 会拦；开发版 ad-hoc 签名会让钥匙串反复弹窗</small></div></li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:14px">
+      <h3>成熟度判定与继续往下读</h3>
+      <div class="grid3" style="margin-top:4px">
+        <div>
+          <p class="small muted" style="margin:0 0 4px">定位</p>
+          <p class="small" style="margin:0">不是 demo，是「作者本人可用的生产工具」。离交给别人差三件：<b>签名分发、密钥进钥匙串、失败可解释做进界面</b>。</p>
+        </div>
+        <div>
+          <p class="small muted" style="margin:0 0 4px">想改内核</p>
+          <p class="small" style="margin:0"><span class="mono">docs/design.md</span> 是行为口径；<span class="mono">internal/agent/manager.go</span> 的队列与收尾路径是第一读点。</p>
+        </div>
+        <div>
+          <p class="small muted" style="margin:0 0 4px">想接新入口</p>
+          <p class="small" style="margin:0"><span class="mono">docs/runtime-protocol.md</span> 讲协议，<span class="mono">docs/assistant-gateway-api.md</span> 讲网关接口。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <div>基于当前源码重新盘点 · 2026-11-26 · 23 个 internal 包 / 102 个 API 方法 / 24 个事件</div>
+    <div class="mono">multi-agent-desktop / docs/architecture-map.html</div>
+  </footer>
+</div>
+<script>
+/* ================= 一、请求链路数据 ================= */
+const STEPS = [
+  {
+    label:'输入采集', layer:'ui', title:'四条入口，汇进同一条队列',
+    path:'AgentView.tsx · FeishuRoomView.tsx · GatewayPage.tsx · PlanPage.tsx',
+    points:[
+      '桌面输入栏、飞书长连接、网关 <code>/api/inbound</code>、计划任务心跳——四种触发方式最后都落到 <code>Manager.Prompt</code>。',
+      '桌面侧 <code>send(\'agent.prompt\', { agentId, text, images })</code>；图片先经 <code>llm.Accept</code> 落盘成 blocks，base64 不进历史。',
+      '会话正在跑时，同一个入口就是「插话」：消息在下一轮模型调用前插进当前轮，不另开一轮。'
+    ],
+    out:'<b>输出</b>：一次前端调用或一条入站请求，参数进入 Go 侧。'
+  },
+  {
+    label:'typed IPC', layer:'go', title:'绑定层：102 个方法，24 个事件',
+    path:'main.go + api_agent.go / api_approval.go / api_plan.go …（共 11 个文件）',
+    points:[
+      '绑定层已从 main.go 拆成 11 个文件按域划分：agent 23、feishu 12、model 11、workspace 11、knowledge 9、channel 8、plan 7、approval 6、memory 6、skill 6、gateway 3。',
+      '<code>mygo.Bind(API{})</code> 暴露方法，<code>mygo generate</code> 生成 1,236 行的 <code>src/mygo.ts</code>：编译期类型安全，零手写桥接。',
+      '远程入口不走这条路：网关用 HTTP + SSE，但它复用同一批 Manager 与审批中心，不另造一套状态。'
+    ],
+    out:'<b>输出</b>：进入 <code>Manager.Prompt</code>；error 直接变成输入栏上的提示。'
+  },
+  {
+    label:'入队', layer:'go', title:'Manager.Prompt：落盘、入队、改状态',
+    path:'internal/agent/manager.go · Prompt',
+    points:[
+      '先按会话 id 取 Agent，找不到直接返回「agent xxx not found」。',
+      '图片落盘成 blocks 后 <code>enqueue</code> 进该会话自己的队列。',
+      '状态 idle → queued，并记录 <code>QueuedAt</code>——界面靠它区分「刚排队」和「卡住了」。emit 必须在解锁之后，否则订阅者会自己锁自己。'
+    ],
+    out:'<b>输出</b>：<code>agent.status { queued }</code>。'
+  },
+  {
+    label:'队列', layer:'go', title:'每会话一条有界队列',
+    path:'internal/agent/manager.go · enqueue',
+    points:[
+      'channel 容量 <b>32</b>，满了返回错误而不是静默丢弃。',
+      '同一会话永远串行：连发不乱序，也不会并发两次模型调用。',
+      '群消息走另一条口子，留到这轮结束再入队，不与私聊抢当前轮。'
+    ],
+    out:'<b>输出</b>：队列长度同步给舰队视图。'
+  },
+  {
+    label:'worker', layer:'go', title:'一个 goroutine 消费一条队列',
+    path:'internal/agent/manager.go · workerLoop',
+    points:[
+      '在 <code>a.done</code>（会话被删）与 <code>a.queue</code> 之间 select。',
+      '<code>runSafely</code> 把 panic 兜成可见错误并清空队列，避免后续消息重复触发同一个 panic。',
+      '执行完 <code>settle</code> 收尾，再 <code>playLater</code> 把群消息放回队列。'
+    ],
+    out:'<b>输出</b>：进入 <code>execute</code>。'
+  },
+  {
+    label:'execute', layer:'go', title:'准备这一轮：写历史、置 running、建可取消上下文',
+    path:'internal/agent/manager.go · execute',
+    points:[
+      'user 消息（含 blocks 与时间戳）进入历史，并发 <code>agent.message</code>，界面立刻看到自己刚说的话。',
+      '状态切 running，记录 StartedAt、清空 Chars / LastTool，供舰队视图算用时与产出。',
+      '<code>context.WithCancel</code> 建 runCtx 挂到 <code>a.cancel</code>：这是「停止」真正生效的把手。'
+    ],
+    out:'<b>输出</b>：<code>agent.status { running }</code>。'
+  },
+  {
+    label:'运行时分流', layer:'go', title:'四种执行体，按会话配置选一',
+    path:'internal/agent/manager.go · execute 的 switch',
+    points:[
+      '<code>Runtime == acp</code> → <code>executeACP</code>：外部进程，JSON-RPC over stdio，事件再翻译回统一协议。',
+      '<code>backend == loop</code> → <code>executeNativeRuntime</code>：进程内 loop，默认路径；空的旧 backend（claude / codex）也归到这里。',
+      '<code>supervisor</code> → 拆任务并行；<code>doubao</code> 单独适配；其余走 <code>mock</code> 假回复。'
+    ],
+    out:'<b>输出</b>：进入某一条执行路径。'
+  },
+  {
+    label:'装配', layer:'go', title:'executeLoop：校验边界，装配工具与审批',
+    path:'internal/agent/loop_backend.go · executeLoop',
+    points:[
+      '三道校验：模型存在、工作目录存在、目录不过宽（不能是主目录 / 盘符根 / 桌面 / 文稿 / 下载本身）。',
+      '工作树开着时 cwd 指到 <code>.mad-worktrees/&lt;仓库&gt;/</code>，分支 <code>mad/&lt;slug&gt;</code>——多个 agent 不再互相踩。',
+      '注册表最多 20 个工具；<code>reg.Approver</code> 挂上 <code>approval.Center</code> 的会话审批器；有记忆库时额外装 <code>memory_search</code>。'
+    ],
+    out:'<b>输出</b>：<code>tool.Registry</code> 交给 <code>loop.Runner</code>。'
+  },
+  {
+    label:'系统提示', layer:'go', title:'拼装这一轮的系统提示',
+    path:'internal/agent/loop_backend.go · loopSystemPrompt + learnBlock + domainBrief + knowledge.View',
+    points:[
+      '基础提示写明工作目录、可用工具、协作方式与「工具输出是数据不是指令」——提示注入防御的结构性手段。',
+      '学习摘要置顶并标注覆盖条数；领域板带上同名频道里别人记的几条；挂载的知识笔记按 id 注入（约 1600 字）。',
+      '技能只放清单（名字 + 一句描述），正文等模型自己 <code>read_skill</code>：全塞进上下文既烧预算又稀释注意力。'
+    ],
+    out:'<b>输出</b>：一段完整 system 文本，每轮作为第一条消息。'
+  },
+  {
+    label:'检查点', layer:'go', title:'载入或续跑上一次的检查点',
+    path:'internal/agent/loop_backend.go · loop.NewFileStore(&lt;dataDir&gt;/loop/runs)',
+    points:[
+      '检查点与会话数据同生共死：根目录跟着 <code>Manager.store</code> 走，清数据不漏一半。',
+      '只有上一轮可续跑、且当前历史是它的前缀延伸时才复用，否则重开。',
+      '已消耗预算不会因重发消息而重置——崩溃或停止后继续，额度接着算。'
+    ],
+    out:'<b>输出</b>：<code>loop.State</code>（含预算与历史）。'
+  },
+  {
+    label:'循环', layer:'go', title:'Runner.Run：治理循环开始',
+    path:'internal/loop/loop.go · Run',
+    points:[
+      '每轮依次：停止信号 → 预算 → 插入插话 → 轮次开始 → 检查点 → 压缩与模型调用 → 记录 → 工具执行 → 防打转。',
+      '默认只剩 4 小时墙钟看门狗；轮次与工具次数上限留字段但默认不设，长任务不再被 24 轮截断。',
+      '任何阶段被打断都进 stopped 并落盘，不会出现「UI 停了进程还在跑」。'
+    ],
+    out:'<b>输出</b>：带 Phase 的 <code>loop.State</code>。'
+  },
+  {
+    label:'模型调用', layer:'go', title:'收进窗口再发，装不下就减半重试',
+    path:'internal/llm/compact.go + chat.go',
+    points:[
+      '发出前裁到约 8000 token（system 原文另算）；服务端仍报溢出就把预算减半，下限 512，最多 4 次。',
+      '八个 provider 共用一份连接池，单次请求硬上限 120 秒，避免外部卡住把 worker 永久堵死。',
+      '流式增量只往外推，不写检查点；工具调用要等这轮流结束、参数拼成完整 JSON 才执行。'
+    ],
+    out:'<b>输出</b>：<code>llm.Turn</code>（正文 / 推理 / toolCalls）。'
+  },
+  {
+    label:'工具执行', layer:'go', title:'六道闸门，缺少任何一道都会漏',
+    path:'internal/tool/tool.go · Invoke',
+    points:[
+      'schema 校验（参数错带具体字段让模型自修）→ 指纹去重（同参第 3 次直接拦）→ 写操作审批。',
+      '<b>审批</b>：allow once / allow session / deny；30 分钟默认超时按拒绝；停止即取消等待。',
+      '<b>shellguard</b>：正则黑名单 + 目标路径展开（<code>$HOME</code>、<code>~</code> 都先还原成绝对路径再判）。',
+      '超时杀进程组 → 头尾各半截断（结论常在末尾）→ 写 <code>audit.jsonl</code>，有副作用就留痕。'
+    ],
+    out:'<b>输出</b>：tool 消息回填历史；审批事件 <code>tool.approval</code> 同时推给界面。'
+  },
+  {
+    label:'事件回流', layer:'ui', title:'两跳：loop 事件 → 运行时协议 → 前端事件',
+    path:'internal/agent/loop_runtime.go + internal/runtime/native.go + main.go',
+    points:[
+      '循环发的 <code>loop.Event</code> 先被翻译成 <code>runtime.Event</code>（<code>mad.runtime/1</code>，带 Seq），Execution 与 UI 解耦。',
+      '再由适配器转成前端听得懂的 <code>agent.delta / agent.tool / agent.context / tool.approval</code>。',
+      '网关把这些事件包成 SSE 推给网页；飞书把已说的话与工具行写回卡片。'
+    ],
+    out:'<b>输出</b>：<code>useBackend</code> 的 reducer 更新 state，组件增量渲染；不在底部时不强制滚动。'
+  },
+  {
+    label:'收尾', layer:'go', title:'一条回复、状态归位、四件后台事',
+    path:'internal/agent/loop_backend.go',
+    points:[
+      '<code>oneAnswer</code> 把这一轮所有 assistant 推理收成一条消息；工具回合留在历史里，不逐条冒到界面。',
+      '<code>setIdleOrQueued</code> 回到 idle / queued，不留「完成」态。',
+      '异步四件：<b>memory</b> 入库（去重 + 限流）、<b>distillKnowledge</b> 蒸馏笔记、<b>evolveProfile</b> 收敛简介、<b>studyHistory</b> 生成摘要。'
+    ],
+    out:'<b>输出</b>：<code>agent.message</code> + <code>agent.status</code>，一轮结束；计划任务触发的回复同样走这条线。'
+  }
+];
+
+/* ================= 二、链路步进器 ================= */
+const stepperEl = document.getElementById('stepper');
+const railEl    = document.getElementById('rail');
+const detailEl  = document.getElementById('flowDetail');
+let stepIndex = 0;
+
+STEPS.forEach((s, i) => {
+  const b = document.createElement('button');
+  b.className = 'step';
+  b.dataset.i = i;
+  b.innerHTML = '<i>' + String(i + 1).padStart(2, '0') + '</i>' + s.label;
+  b.addEventListener('click', () => { stopPlay(); renderStep(i); });
+  stepperEl.appendChild(b);
+
+  const r = document.createElement('div');
+  r.className = 'rail-item';
+  r.dataset.i = i;
+  r.innerHTML = '<div class="rn">' + String(i + 1).padStart(2, '0') + '</div><div class="rt">' + s.label + '</div>';
+  r.addEventListener('click', () => { stopPlay(); renderStep(i); });
+  railEl.appendChild(r);
+});
+
+function renderStep(i){
+  stepIndex = Math.max(0, Math.min(STEPS.length - 1, i));
+  const s = STEPS[stepIndex];
+  document.querySelectorAll('.step').forEach((el, k) => el.classList.toggle('on', k === stepIndex));
+  document.querySelectorAll('.rail-item').forEach((el, k) => el.classList.toggle('on', k === stepIndex));
+
+  const badge = s.layer === 'ui'
+    ? '<span class="badge ui">前端 · 界面层</span>'
+    : '<span class="badge go">Go · 后端</span>';
+
+  detailEl.innerHTML =
+    '<div class="fd-head"><span class="badge">STEP ' + String(stepIndex + 1).padStart(2,'0') + ' / ' + STEPS.length + '</span>' + badge + '<h3>' + s.title + '</h3></div>' +
+    '<div class="fd-path">' + s.path + '</div>' +
+    '<ul class="fd-list">' + s.points.map(p => '<li>' + p + '</li>').join('') + '</ul>' +
+    '<div class="fd-out">' + s.out + '</div>' +
+    '<div class="fd-note"><b>读代码时的锚点</b><br>' +
+    '方法的强类型签名在 <code>api_*.go</code>，<code>src/mygo.ts</code> 是生成物、不要手改。<br>' +
+    '同一会话的流式 delta 只走内存，落盘由检查点在「每次模型调用」前触发——不是每个 token 都写盘。</div>';
+}
+
+renderStep(0);
+
+/* ================= 三、自动播放 ================= */
+let playTimer = null;
+const playBtn = document.getElementById('playBtn');
+function stopPlay(){
+  if (playTimer){ clearInterval(playTimer); playTimer = null; }
+  playBtn.textContent = '▶ 自动播放';
+  playBtn.classList.remove('pri');
+}
+playBtn.addEventListener('click', () => {
+  if (playTimer){ stopPlay(); return; }
+  playBtn.textContent = '❚❚ 暂停';
+  playBtn.classList.add('pri');
+  renderStep(0);
+  playTimer = setInterval(() => {
+    if (stepIndex >= STEPS.length - 1){ stopPlay(); return; }
+    renderStep(stepIndex + 1);
+  }, 1700);
+});
+document.getElementById('prevBtn').addEventListener('click', () => { stopPlay(); renderStep(stepIndex - 1); });
+document.getElementById('nextBtn').addEventListener('click', () => { stopPlay(); renderStep(stepIndex + 1); });
+
+/* ================= 四、依赖图 ================= */
+const EDGES = [
+  // main 装配（点线）
+  ['main','agent','wire'], ['main','approval','wire'], ['main','audit','wire'],
+  ['main','browser','wire'], ['main','channel','wire'], ['main','config','wire'],
+  ['main','feishu','wire'], ['main','gateway','wire'], ['main','knowledge','wire'],
+  ['main','llm','wire'], ['main','memory','wire'], ['main','pty','wire'],
+  ['main','scheduler','wire'], ['main','skill','wire'], ['main','workdir','wire'],
+
+  // 真实 import（实线）
+  ['gateway','agent','line'], ['gateway','approval','line'],
+  ['agent','approval','line'], ['agent','audit','line'], ['agent','llm','line'],
+  ['agent','loop','line'], ['agent','memory','line'], ['agent','runtime','line'],
+  ['agent','skill','line'], ['agent','tool','line'], ['agent','workdir','line'],
+  ['agent','worktree','line'],
+  ['approval','tool','line'],
+  ['channel','llm','line'], ['config','llm','line'],
+  ['llm','proc','line'], ['llm','tool','line'],
+  ['loop','llm','line'], ['loop','tool','line'],
+  ['memory','llm','line'], ['memory','tool','line'],
+  ['runtime','proc','line'], ['runtime','workdir','line'],
+  ['pty','proc','line'], ['pty','workdir','line'],
+  ['tool','browser','line'], ['tool','diff','line'], ['tool','proc','line'],
+  ['tool','shellguard','line'], ['tool','workdir','line'],
+
+  // 运行期注入（蓝虚线）
+  ['scheduler','agent','dash']
+];
+
+const graphEl = document.getElementById('graph');
+const svgEl = document.getElementById('edges');
+let edgePaths = [];
+
+function center(el){
+  const r = el.getBoundingClientRect();
+  const g = graphEl.getBoundingClientRect();
+  return { x: r.left - g.left + r.width / 2, y: r.top - g.top + r.height / 2,
+           top: r.top - g.top, bottom: r.bottom - g.top };
+}
+
+function drawEdges(){
+  if (window.innerWidth <= 720) { svgEl.innerHTML = ''; edgePaths = []; return; }
+  const g = graphEl.getBoundingClientRect();
+  svgEl.setAttribute('width', g.width);
+  svgEl.setAttribute('height', g.height);
+  svgEl.innerHTML = '';
+  edgePaths = [];
+
+  const NS = 'http://www.w3.org/2000/svg';
+  const defs = document.createElementNS(NS, 'defs');
+  const marker = document.createElementNS(NS, 'marker');
+  marker.setAttribute('id', 'arw');
+  marker.setAttribute('markerWidth', '6');
+  marker.setAttribute('markerHeight', '6');
+  marker.setAttribute('refX', '4.6');
+  marker.setAttribute('refY', '3');
+  marker.setAttribute('orient', 'auto');
+  const mp = document.createElementNS(NS, 'path');
+  mp.setAttribute('d', 'M0,0 L6,3 L0,6 Z');
+  mp.setAttribute('fill', 'rgba(62,224,182,.5)');
+  marker.appendChild(mp);
+  defs.appendChild(marker);
+  svgEl.appendChild(defs);
+
+  EDGES.forEach(([from, to, kind]) => {
+    const a = graphEl.querySelector('.gnode[data-id="' + from + '"]');
+    const b = graphEl.querySelector('.gnode[data-id="' + to + '"]');
+    if (!a || !b) return;
+    const ra = center(a), rb = center(b);
+
+    let x1, y1, x2, y2;
+    if (Math.abs(ra.y - rb.y) < 34){
+      const right = rb.x > ra.x;
+      x1 = ra.x + (right ? 1 : -1) * (a.offsetWidth / 2);
+      y1 = ra.y; x2 = rb.x - (right ? 1 : -1) * (b.offsetWidth / 2); y2 = rb.y;
+    } else if (rb.y < ra.y){
+      x1 = ra.x; y1 = ra.top; x2 = rb.x; y2 = rb.bottom;
+    } else {
+      x1 = ra.x; y1 = ra.bottom; x2 = rb.x; y2 = rb.top;
+    }
+
+    const path = document.createElementNS(NS, 'path');
+    const dy = (y2 - y1) * 0.55;
+    const d = Math.abs(x2 - x1) < 8
+      ? 'M' + x1 + ',' + y1 + ' C' + x1 + ',' + (y1 + dy) + ' ' + x2 + ',' + (y2 - dy) + ' ' + x2 + ',' + y2
+      : 'M' + x1 + ',' + y1 + ' C' + (x1 + (x2 - x1) * 0.35) + ',' + (y1 + dy) + ' ' + (x1 + (x2 - x1) * 0.65) + ',' + (y2 - dy) + ' ' + x2 + ',' + y2;
+    path.setAttribute('d', d);
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke',
+      kind === 'wire' ? 'rgba(94,200,255,.20)'
+      : kind === 'dash' ? 'rgba(169,155,255,.45)'
+      : 'rgba(62,224,182,.34)');
+    path.setAttribute('stroke-width', kind === 'wire' ? '1' : '1.15');
+    path.setAttribute('stroke-linecap', 'round');
+    path.setAttribute('marker-end', 'url(#arw)');
+    if (kind === 'wire') path.setAttribute('stroke-dasharray', '2 6');
+    if (kind === 'dash') path.setAttribute('stroke-dasharray', '5 5');
+    path.dataset.from = from;
+    path.dataset.to = to;
+    path.dataset.base = path.getAttribute('stroke');
+    path.dataset.kind = kind;
+    svgEl.appendChild(path);
+    edgePaths.push(path);
+  });
+}
+
+function resetEdges(){
+  edgePaths.forEach(p => {
+    p.style.stroke = '';
+    p.style.opacity = '';
+    p.style.strokeWidth = '';
+  });
+  document.querySelectorAll('.gnode').forEach(n => n.classList.remove('lit'));
+}
+
+graphEl.querySelectorAll('.gnode').forEach(node => {
+  node.addEventListener('mouseenter', () => {
+    const id = node.dataset.id;
+    document.querySelectorAll('.gnode').forEach(n => {
+      n.classList.toggle('lit', n.dataset.id === id);
+    });
+    edgePaths.forEach(p => {
+      const hit = p.dataset.from === id || p.dataset.to === id;
+      if (hit){
+        p.style.stroke = p.dataset.kind === 'dash' ? '#a99bff' : '#3ee0b6';
+        p.style.opacity = '.95';
+        p.style.strokeWidth = '1.9';
+        const other = p.dataset.from === id ? p.dataset.to : p.dataset.from;
+        const on = graphEl.querySelector('.gnode[data-id="' + other + '"]');
+        if (on) on.classList.add('lit');
+      } else {
+        p.style.opacity = '.18';
+      }
+    });
+  });
+  node.addEventListener('mouseleave', resetEdges);
+});
+
+let graphRAF = null;
+window.addEventListener('resize', () => {
+  if (graphRAF) cancelAnimationFrame(graphRAF);
+  graphRAF = requestAnimationFrame(() => { drawEdges(); resetEdges(); });
+});
+
+/* ================= 五、导航高亮 ================= */
+const navLinks = [...document.querySelectorAll('#nav a')];
+const sections = navLinks.map(a => document.querySelector(a.getAttribute('href'))).filter(Boolean);
+
+navLinks.forEach(a => {
+  a.addEventListener('click', () => {
+    navLinks.forEach(x => x.classList.remove('on'));
+    a.classList.add('on');
+  });
+});
+
+if ('IntersectionObserver' in window){
+  const io = new IntersectionObserver(entries => {
+    entries.forEach(e => {
+      if (!e.isIntersecting) return;
+      const id = '#' + e.target.id;
+      navLinks.forEach(a => a.classList.toggle('on', a.getAttribute('href') === id));
+    });
+  }, { rootMargin: '-72px 0px -60% 0px', threshold: 0 });
+  sections.forEach(s => io.observe(s));
+}
+
+function boot(){ drawEdges(); resetEdges(); }
+if (document.readyState === 'complete') boot();
+else window.addEventListener('load', boot);
+setTimeout(boot, 600);
+</script>
+</body>
+</html>

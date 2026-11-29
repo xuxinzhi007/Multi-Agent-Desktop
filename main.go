@@ -2,29 +2,83 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 
 	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/approval"
+	"multi-agent-desktop/internal/audit"
 	"multi-agent-desktop/internal/channel"
+	"multi-agent-desktop/internal/config"
+	"multi-agent-desktop/internal/feishu"
+	"multi-agent-desktop/internal/gateway"
+	gwhost "multi-agent-desktop/internal/gateway/host"
 	"multi-agent-desktop/internal/knowledge"
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/mcp"
+	"multi-agent-desktop/internal/memory"
+	"multi-agent-desktop/internal/plugin"
+	"multi-agent-desktop/internal/proc"
 	"multi-agent-desktop/internal/pty"
+	"multi-agent-desktop/internal/scheduler"
+	"multi-agent-desktop/internal/skill"
+	"multi-agent-desktop/internal/tool"
+	"multi-agent-desktop/internal/tool/builtin"
+	"multi-agent-desktop/internal/workdir"
 )
 
-// Sidecar 暴露给前端的 API。`mygo generate` 会生成 typed TS client。
-type Sidecar struct {
-	mgr      *agent.Manager
-	runner   *pty.Runner
-	channels *channel.Manager
-	kb       knowledge.Store
-	win      *mygo.Window
+// API 是暴露给前端的全部能力。`mygo generate` 据此生成 typed TS client。
+// 这是单进程应用的后端服务层，所有方法通过 mygo.Bind 直接被前端调用。
+type API struct {
+	mgr       *agent.Manager
+	runner    *pty.Runner
+	channels  *channel.Manager
+	kb        knowledge.Store
+	settings  *config.Store
+	bot       *feishu.Hub
+	gw        *gwhost.Host
+	win       *mygo.Window
+	imageDir  string
+	shellMu   sync.Mutex
+	shellBusy map[string]bool
+	// 设备授权是两段式：先拿验证码给用户看，再等他确认。
+	authMu sync.Mutex
+	auths  map[string]feishu.DeviceAuth
+	// ownerProbes 防止启动时为同一个机器人重复问 WhoAmI。
+	ownerMu     sync.Mutex
+	ownerProbes map[string]bool
+	// 图片下载结果缓存一小会儿，避免界面反复轮询重复下载。
+	mediaMu sync.Mutex
+	media   map[string]mediaBlob
+	// feishuPick 记每个飞书会话上次由哪个 agent 处理。
+	// 连发消息时复用同一个执行体，否则历史会散在不同 agent 上，用户看到的就是接不上。
+	feishuPick struct {
+		mu     sync.Mutex
+		byChat map[string]string
+	}
+	// keepAwakeMu 保护 keepAwakeOff：设置页「保持唤醒」开关持有的释放句柄。
+	keepAwakeMu  sync.Mutex
+	keepAwakeOff func()
+}
+
+// mediaBlob 是一条消息里的图片转成的 data URL。
+type mediaBlob struct {
+	url string
+	at  time.Time
 }
 
 // Agent 是前端可见的会话视图。
@@ -32,6 +86,9 @@ type Agent = AgentView
 
 // LLMConfig 是模型配置。
 type LLMConfig = llm.Config
+
+// ACPConfig 是外部 ACP Agent 的启动配置。
+type ACPConfig = agent.ACPConfig
 
 // PromptRequest 是一次对话请求。
 type PromptRequest = agent.PromptRequest
@@ -51,34 +108,113 @@ type CreateAgentRequest struct {
 	Role string `json:"role"`
 }
 
+// AgentRuntimeRequest 是设置会话运行时的参数。
+type AgentRuntimeRequest struct {
+	AgentID string   `json:"agentId"`
+	Runtime string   `json:"runtime"` // native | acp
+	Name    string   `json:"name,omitempty"`
+	Command string   `json:"command,omitempty"`
+	Args    []string `json:"args,omitempty"`
+	Env     []string `json:"env,omitempty"`
+	Trace   bool     `json:"trace,omitempty"`
+}
+
+// SupervisorRequest 是新建「自动拆任务」会话的参数。
+type SupervisorRequest struct {
+	Name    string `json:"name"`
+	Role    string `json:"role"`
+	Goal    string `json:"goal"`
+	WorkDir string `json:"workDir"`
+}
+
 // Events 推给前端。
 var (
 	AgentCreated = mygo.NewEvent[Agent]("agent.created")
+	AgentProfile = mygo.NewEvent[Agent]("agent.profile")
 	AgentDeleted = mygo.NewEvent[string]("agent.deleted")
 	AgentStatus  = mygo.NewEvent[StatusEvent]("agent.status")
 	AgentDelta   = mygo.NewEvent[DeltaEvent]("agent.delta")
 	AgentMessage = mygo.NewEvent[MessageEvent]("agent.message")
 	AgentError   = mygo.NewEvent[ErrorEvent]("agent.error")
 	ToolStart    = mygo.NewEvent[ToolStartEvent]("tool.start")
-	ShellStart   = mygo.NewEvent[ShellEvent]("shell.start")
-	ShellResult_ = mygo.NewEvent[ShellResultEvent]("shell.result")
-	LLMConfigEvt = mygo.NewEvent[LLMConfig]("llm.config")
-	WorkDirEvt   = mygo.NewEvent[WorkDirEvent]("workdir")
+	// loop 内工具调用与运行结局。循环真的在跑，界面必须能看到，
+	// 否则「停止」和「预算用尽」都只发生在后台，用户完全无感。
+	AgentTool = mygo.NewEvent[AgentToolEvent]("agent.tool")
+	// 写意图：谁要改哪些文件，在落盘之前广播。并行的会话（含浏览器第二个窗口）
+	// 靠它看见"有人正在改这个文件"，而不是等覆盖发生才发现。
+	FileIntent     = mygo.NewEvent[FileIntentEvent]("agent.file.intent")
+	AgentReasoning = mygo.NewEvent[AgentReasoningEvent]("agent.reasoning")
+	AgentLoop      = mygo.NewEvent[AgentLoopEvent]("agent.loop")
+	AgentStopped   = mygo.NewEvent[AgentStoppedEvent]("agent.stopped")
+	AgentSteer     = mygo.NewEvent[SteerEvent]("agent.steer")
+	ShellStart     = mygo.NewEvent[ShellEvent]("shell.start")
+	ShellOutput    = mygo.NewEvent[ShellOutputEvent]("shell.output")
+	ShellResult_   = mygo.NewEvent[ShellResultEvent]("shell.result")
+	LLMConfigEvt   = mygo.NewEvent[LLMConfig]("llm.config")
+	WorkDirEvt     = mygo.NewEvent[WorkDirEvent]("workdir")
 
 	// 会话级配置变更：携带完整 AgentView，前端整体替换即可。
 	AgentConfig = mygo.NewEvent[AgentView]("agent.config")
-	// 频道事件（由 Sidecar 直接 Emit，不走 emitToWindow 的 map 协议）。
+	// 频道事件（由 API 直接 Emit，不走 emitToWindow 的 map 协议）。
 	ChannelCreated = mygo.NewEvent[channel.Channel]("channel.created")
+	ChannelDeleted = mygo.NewEvent[string]("channel.deleted")
 	ChannelMessage = mygo.NewEvent[channel.Message]("channel.message")
 	// 知识库事件。
 	KnowledgeChanged = mygo.NewEvent[knowledge.Note]("knowledge.changed")
 	KnowledgeDeleted = mygo.NewEvent[string]("knowledge.deleted")
+	// 写操作审批：卡片出现、卡片结束。后端还会用 ListApprovals 补状态，
+	// 保证界面刷新/重开后不会漏掉正在等的那一张。
+	ToolApproval     = mygo.NewEvent[ApprovalView]("tool.approval")
+	ToolApprovalDone = mygo.NewEvent[ApprovalDone]("tool.approval.done")
 )
+
+// ApprovalView 是一张等待用户决定的写操作卡片。
+type ApprovalView struct {
+	ID        string `json:"id"`
+	AgentID   string `json:"agentId"`
+	AgentName string `json:"agentName"`
+	Tool      string `json:"tool"`
+	Title     string `json:"title"`
+	Detail    string `json:"detail"`
+	Diff      string `json:"diff,omitempty"`
+	CreatedAt int64  `json:"createdAt"`
+	// Root 是这次调用命中的工作区根；「以后都允许」按 工具 + 这个根 记忆。
+	Root string `json:"root,omitempty"`
+	// Sig 是 bash 的命令族签名；文件工具为空。
+	Sig string `json:"sig,omitempty"`
+	// Why 说明为什么现在要问（当前权限档 + 这次为什么不能自动放行）。
+	Why string `json:"why,omitempty"`
+	// RootAgentID / RootAgentName 是申请方所属的根会话；子会话申请时与 AgentID 不同。
+	RootAgentID   string `json:"rootAgentId,omitempty"`
+	RootAgentName string `json:"rootAgentName,omitempty"`
+	ParentID      string `json:"parentId,omitempty"`
+}
+
+// ApprovalDone 是一张审批卡已经有结果。
+type ApprovalDone struct {
+	ID       string `json:"id"`
+	Allow    bool   `json:"allow"`
+	Remember bool   `json:"remember,omitempty"`
+	Project  bool   `json:"project,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+func toApprovalView(v approval.View) ApprovalView {
+	return ApprovalView{
+		ID: v.ID, AgentID: v.AgentID, AgentName: v.AgentName,
+		Tool: v.Tool, Title: v.Title, Detail: v.Detail, Diff: v.Diff,
+		CreatedAt: v.CreatedAt, Root: v.Root, Sig: v.Sig,
+		Why: v.Why, RootAgentID: v.RootAgentID, RootAgentName: v.RootAgentName,
+		ParentID: v.ParentID,
+	}
+}
 
 // StatusEvent 是 agent 状态变化。
 type StatusEvent struct {
 	ID     string `json:"id"`
 	Status string `json:"status"`
+	// Busy 非空时，这个会话正在该群里回答。
+	Busy string `json:"busy,omitempty"`
 }
 
 // ToolStartEvent 是工具调用开始。
@@ -89,10 +225,64 @@ type ToolStartEvent struct {
 	Target  string `json:"target"`
 }
 
+// AgentReasoningEvent 是思考模式这一轮的推理文本。
+type AgentReasoningEvent struct {
+	ID        string `json:"id"`
+	Reasoning string `json:"reasoning"`
+}
+
+// FileIntentEvent 是一次写操作的意图（审批已通过、尚未落盘）。
+type FileIntentEvent struct {
+	AgentID   string   `json:"agentId"`
+	AgentName string   `json:"agentName"`
+	Tool      string   `json:"tool"`
+	Paths     []string `json:"paths"`
+	At        int64    `json:"at"`
+}
+
+// AgentToolEvent 是一次 loop 内工具调用的开始或结束。
+type AgentToolEvent struct {
+	ID      string `json:"id"`
+	CallID  string `json:"callId,omitempty"`
+	Tool    string `json:"tool"`
+	Phase   string `json:"phase"` // start | end
+	Status  string `json:"status,omitempty"`
+	Content string `json:"content,omitempty"`
+	// DurationMS / Path / Diff 只有 end 阶段有：CLI 用它显示耗时与改动。
+	DurationMS int    `json:"durationMs,omitempty"`
+	Path       string `json:"path,omitempty"`
+	Diff       string `json:"diff,omitempty"`
+}
+
+// AgentLoopEvent 是循环的一次结局（done / failed）。
+type AgentLoopEvent struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	Iter   int    `json:"iter"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// AgentStoppedEvent 记录「为什么停」。用户按停止和预算用尽是两回事，
+// 界面要能说清是哪一种，否则用户不知道为什么没跑完。
+type AgentStoppedEvent struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
+	Iter   int    `json:"iter"`
+	Used   int    `json:"used"`
+}
+
+// SteerEvent 是用户在一轮还在跑时插话后立刻可见的回应：停下、接管或旁边先答一句。
+type SteerEvent struct {
+	ID     string `json:"id"`
+	Intent string `json:"intent"`
+	Text   string `json:"text"`
+}
+
 // DeltaEvent 是流式输出片段。
 type DeltaEvent struct {
-	ID    string `json:"id"`
-	Delta string `json:"delta"`
+	ID        string `json:"id"`
+	Delta     string `json:"delta"`
+	ChannelID string `json:"channelId,omitempty"`
 }
 
 // MessageEvent 是一条完整消息。
@@ -101,6 +291,8 @@ type MessageEvent struct {
 	Message   llm.Message `json:"message"`
 	TokensIn  int         `json:"tokensIn,omitempty"`
 	TokensOut int         `json:"tokensOut,omitempty"`
+	// Aside 表示这是主任务还在跑时对旁问的单独回答，不能当成这一轮已经结束。
+	Aside bool `json:"aside,omitempty"`
 }
 
 // ErrorEvent 是错误。
@@ -115,6 +307,13 @@ type ShellEvent struct {
 	Command string `json:"command"`
 }
 
+// ShellOutputEvent 是命令还在跑时的一段 stdout/stderr。
+type ShellOutputEvent struct {
+	AgentID string `json:"agentId"`
+	Command string `json:"command"`
+	Chunk   string `json:"chunk"`
+}
+
 // ShellResultEvent 是命令结果。
 type ShellResultEvent struct {
 	AgentID string      `json:"agentId"`
@@ -125,69 +324,6 @@ type ShellResultEvent struct {
 // WorkDirEvent 是工作目录变更。
 type WorkDirEvent struct {
 	Dir string `json:"dir"`
-}
-
-// MiniAgentStatus 是迷你悬浮窗显示的 agent 状态。
-type MiniAgentStatus struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Color         string `json:"color"`
-	Status        string `json:"status"`
-	Task          string `json:"task,omitempty"`          // 当前任务摘要
-	StartedAt     int64  `json:"startedAt,omitempty"`     // 本轮开始时间（Unix 秒）
-	LastTool      string `json:"lastTool,omitempty"`      // 最近一次工具调用
-	Chars         int    `json:"chars,omitempty"`         // 本轮已生成字符数
-	BlockedReason string `json:"blockedReason,omitempty"` // 在等人的原因
-	ErrMsg        string `json:"errMsg,omitempty"`        // 真实错误内容
-}
-
-// MiniStatus 是迷你窗的完整状态。
-type MiniStatus struct {
-	Agents []MiniAgentStatus `json:"agents"`
-}
-
-// MiniStatusEvent 事件，推给悬浮窗。
-var MiniStatusEvent = mygo.NewEvent[MiniStatus]("mini.status")
-
-// buildMiniStatus 从 Manager 构建迷你窗状态。
-func buildMiniStatus(mgr *agent.Manager) MiniStatus {
-	list := mgr.List()
-	out := make([]MiniAgentStatus, 0, len(list))
-	for _, a := range list {
-		// Snapshot 在 agent 锁内拷贝，避免与 worker 竞争
-		sn := a.Snapshot()
-		out = append(out, MiniAgentStatus{
-			ID:            sn.ID,
-			Name:          sn.Name,
-			Color:         sn.Color,
-			Status:        string(sn.Status),
-			Task:          extractTask(a),
-			StartedAt:     sn.StartedAt,
-			LastTool:      sn.LastTool,
-			Chars:         sn.Chars,
-			BlockedReason: sn.BlockedReason,
-			ErrMsg:        sn.LastError,
-		})
-	}
-	return MiniStatus{Agents: out}
-}
-
-// extractTask 提取 agent 当前任务摘要。
-func extractTask(a *agent.Agent) string {
-	if a.Status != "running" && a.Status != "queued" {
-		return ""
-	}
-	// 从最后一条 user 消息提取
-	for i := len(a.Messages) - 1; i >= 0; i-- {
-		if a.Messages[i].Role == "user" {
-			text := a.Messages[i].Content
-			if len(text) > 40 {
-				return text[:40] + "…"
-			}
-			return text
-		}
-	}
-	return ""
 }
 
 // ListAgents 返回所有会话。
@@ -202,30 +338,120 @@ type AgentView struct {
 	Messages  []llm.Message `json:"messages"`
 	QueueLen  int           `json:"queueLen"`
 	Backend   string        `json:"backend"`
-	WorkDir   string        `json:"workDir"`
-	LLM       *LLMConfig    `json:"llm,omitempty"`
-	Knowledge []string      `json:"knowledge,omitempty"`
+	// Runtime 是执行体：native（进程内 loop）或 acp（外部进程）。空数据按 native 输出。
+	Runtime string     `json:"runtime"`
+	ACP     *ACPConfig `json:"acp,omitempty"`
+	// 运行时连接状态（只读、不落盘）："" | starting | running | idle | error。
+	RuntimeState string `json:"runtimeState,omitempty"`
+	RuntimeError string `json:"runtimeError,omitempty"`
+	WorkDir      string `json:"workDir"`
+	// ExtraDirs 是附加目录：文件工具可读写，shell 的 cwd 仍是 WorkDir。
+	ExtraDirs []string   `json:"extraDirs,omitempty"`
+	LLM       *LLMConfig `json:"llm,omitempty"`
+	Knowledge []string   `json:"knowledge,omitempty"`
 	// BlockedReason 是「在等人」的原因，仅 status == "blocked" 时有值
 	BlockedReason string `json:"blockedReason,omitempty"`
+
+	// 以下为本轮运行时指标，监控台据此显示「跑了多久 / 产出多少 / 在用什么工具」。
+	StartedAt int64 `json:"startedAt,omitempty"`
+	// QueuedAt 是进入排队的时刻。界面靠它区分「刚排队」和「卡住了」——
+	// 两者长得一样，但前者等就行，后者必须重启。
+	QueuedAt int64  `json:"queuedAt,omitempty"`
+	LastTool string `json:"lastTool,omitempty"`
+	Chars    int    `json:"chars,omitempty"`
+	// Busy 非空时，这个会话正在该群里回答。
+	Busy string `json:"busy,omitempty"`
+	// Last 是最后一句非 system 内容，截断后给列表用。
+	Last string `json:"last,omitempty"`
+	// SeesImages 表示这个会话当前的模型能看图。界面不再用它提前结束发图。
+	SeesImages bool `json:"seesImages,omitempty"`
+	// Proposal 是一轮结束后建议改成的简介。
+	Proposal string `json:"proposal,omitempty"`
+	// ParentID 是创建它的会话。空表示用户自己建的。
+	ParentID string `json:"parentId,omitempty"`
+	// Depth 是派活的嵌套层数。用户自己建的会话为 0。
+	Depth int `json:"depth,omitempty"`
+	// Worktree 非空时，这个会话在独立 git 工作树里工作（路径 + 分支）。
+	Worktree       string `json:"worktree,omitempty"`
+	WorktreeBranch string `json:"worktreeBranch,omitempty"`
+	// CtxCovered 是已经压缩成摘要的更早消息条数。这些消息还在对话里，
+	// 只是不再原样发给模型。0 表示没压过。
+	CtxCovered int `json:"ctxCovered,omitempty"`
+}
+
+// WorktreeOpResult 是合回或丢弃一次隔离工作树的结果。
+type WorktreeOpResult struct {
+	Agent       AgentView `json:"agent"`
+	Action      string    `json:"action"`
+	Message     string    `json:"message"`
+	Merged      bool      `json:"merged,omitempty"`
+	FastForward bool      `json:"fastForward,omitempty"`
+	Branch      string    `json:"branch,omitempty"`
+	Into        string    `json:"into,omitempty"`
+	Conflicts   []string  `json:"conflicts,omitempty"`
 }
 
 func toAgentView(a *agent.Agent) AgentView {
 	// Snapshot 在 agent 锁内拷贝，避免与 worker 的 append 竞争。
 	s := a.Snapshot()
 	return AgentView{
-		ID:            s.ID,
-		Name:          s.Name,
-		Role:          s.Role,
-		Color:         s.Color,
-		Status:        string(s.Status),
-		CreatedAt:     s.CreatedAt,
-		Messages:      s.Messages,
-		QueueLen:      s.QueueLen,
-		Backend:       s.Backend,
-		WorkDir:       s.WorkDir,
-		LLM:           s.LLMCfg,
-		Knowledge:     s.Knowledge,
-		BlockedReason: s.BlockedReason,
+		ID:             s.ID,
+		Name:           s.Name,
+		Role:           s.Role,
+		Color:          s.Color,
+		Status:         string(s.Status),
+		CreatedAt:      s.CreatedAt,
+		Messages:       s.Messages,
+		QueueLen:       s.QueueLen,
+		Backend:        s.Backend,
+		Runtime:        viewRuntime(s.Runtime),
+		ACP:            s.ACP.Copy(),
+		RuntimeState:   s.RuntimeState(),
+		RuntimeError:   s.RuntimeError(),
+		WorkDir:        s.WorkDir,
+		ExtraDirs:      append([]string(nil), s.ExtraDirs...),
+		LLM:            llm.RedactedPtr(s.LLMCfg),
+		Knowledge:      s.Knowledge,
+		BlockedReason:  s.BlockedReason,
+		StartedAt:      s.StartedAt,
+		LastTool:       s.LastTool,
+		Chars:          s.Chars,
+		Busy:           s.BusyPlace,
+		ParentID:       s.ParentID,
+		Depth:          s.Depth,
+		Worktree:       s.Worktree,
+		WorktreeBranch: s.WorktreeBranch,
+		SeesImages:     seesModel(s.LLMCfg),
+		Proposal:       s.Proposal,
+		CtxCovered:     s.Compacted(),
+	}
+}
+
+// viewRuntime 把落盘的运行时字符串收成前端视图值；空/非法一律回 native。
+func viewRuntime(r string) string {
+	if r == agent.RuntimeACP {
+		return agent.RuntimeACP
+	}
+	return agent.RuntimeNative
+}
+
+func seesModel(cfg *llm.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	return llm.SeesImages(cfg.Provider, cfg.Model)
+}
+
+func mapInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	default:
+		return 0
 	}
 }
 
@@ -240,21 +466,43 @@ func agentViewFromMap(m map[string]any) AgentView {
 	v.Status, _ = m["status"].(string)
 	v.Backend, _ = m["backend"].(string)
 	v.WorkDir, _ = m["workDir"].(string)
+	if raw, ok := m["extraDirs"].([]string); ok {
+		v.ExtraDirs = append([]string(nil), raw...)
+	} else if raw, ok := m["extraDirs"].([]any); ok {
+		for _, x := range raw {
+			if str, ok := x.(string); ok {
+				v.ExtraDirs = append(v.ExtraDirs, str)
+			}
+		}
+	}
+	v.Worktree, _ = m["worktree"].(string)
+	v.WorktreeBranch, _ = m["worktreeBranch"].(string)
 	if ids, ok := m["knowledge"].([]string); ok {
 		v.Knowledge = ids
 	}
 	v.BlockedReason, _ = m["blockedReason"].(string)
+	if s, ok := m["runtime"].(string); ok {
+		v.Runtime = viewRuntime(s)
+	} else {
+		v.Runtime = agent.RuntimeNative
+	}
+	v.ACP = acpConfigFromMap(m["acp"])
+	v.RuntimeState, _ = m["runtimeState"].(string)
+	v.RuntimeError, _ = m["runtimeError"].(string)
+	v.Proposal, _ = m["proposal"].(string)
+	v.ParentID, _ = m["parentId"].(string)
+	v.Depth = mapInt(m["depth"])
+	v.CtxCovered = mapInt(m["ctxCovered"])
 	switch lc := m["llmCfg"].(type) {
 	case *llm.Config:
-		v.LLM = lc
+		v.LLM = llm.RedactedPtr(lc)
 	case llm.Config:
-		cfg := lc
+		cfg := llm.Redacted(lc)
 		v.LLM = &cfg
 	case map[string]any: // 防御：负载经过一次 JSON 编解码
 		cfg := llm.Config{}
 		cfg.Provider, _ = lc["provider"].(string)
 		cfg.BaseURL, _ = lc["baseUrl"].(string)
-		cfg.APIKey, _ = lc["apiKey"].(string)
 		cfg.Model, _ = lc["model"].(string)
 		v.LLM = &cfg
 	}
@@ -279,338 +527,556 @@ func agentViewFromMap(m map[string]any) AgentView {
 	} else {
 		v.Messages = []llm.Message{}
 	}
+	v.SeesImages = seesModel(v.LLM)
 	return v
 }
 
-func (s *Sidecar) ListAgents() []AgentView {
-	list := s.mgr.List()
-	out := make([]AgentView, len(list))
-	for i, a := range list {
-		out[i] = toAgentView(a)
-	}
-	return out
-}
-
-// CreateAgent 新建一个 agent。
-func (s *Sidecar) CreateAgent(req CreateAgentRequest) AgentView {
-	a := s.mgr.Create("", req.Name, req.Role)
-	return toAgentView(a)
-}
-
-// DeleteAgent 删除一个 agent，并从所有频道成员中剔除。
-func (s *Sidecar) DeleteAgent(id string) bool {
-	ok := s.mgr.Delete(id)
-	if ok {
-		s.channels.RemoveMember(id)
-	}
-	return ok
-}
-
-// StopAgent 停止一个 agent 的推理并清空队列。
-func (s *Sidecar) StopAgent(id string) bool {
-	return s.mgr.Stop(id)
-}
-
-// BlockAgent 把 agent 标记为「在等人」（工具审批等），悬浮条会显示红色提示。
-func (s *Sidecar) BlockAgent(id, reason string) error {
-	return s.mgr.SetBlocked(id, reason)
-}
-
-// UnblockAgent 解除「在等人」状态。
-func (s *Sidecar) UnblockAgent(id string) error {
-	return s.mgr.Unblock(id)
-}
-
-// RouteAgent 从一个 agent 发消息给另一个 agent（agent 主动协作）。
-func (s *Sidecar) RouteAgent(fromId, toId, text string) error {
-	return s.mgr.Route(fromId, toId, text)
-}
-
-// CreateChannel 新建频道。
-func (s *Sidecar) CreateChannel(name string, members []string) channel.Channel {
-	ch := s.channels.Create("", name, members)
-	ChannelCreated.Emit(s.win, *ch)
-	return *ch
-}
-
-// ListChannels 返回所有频道。
-func (s *Sidecar) ListChannels() []channel.Channel {
-	list := s.channels.List()
-	out := make([]channel.Channel, len(list))
-	for i, ch := range list {
-		out[i] = *ch
-	}
-	return out
-}
-
-// SendToChannel 发消息到频道，并触发相关成员 agent。
-// @提及优先：被 @ 的成员必须回复，其他成员根据角色相关性判断。
-// 成员回复通过 PromptRequest.ChannelID 路由回频道。
-func (s *Sidecar) SendToChannel(channelId, fromId, fromName, text string) error {
-	// 1. 广播消息到频道
-	msg, recipients, err := s.channels.Broadcast(channelId, fromId, fromName, text)
-	if err != nil {
-		return err
-	}
-
-	// 2. 推消息到前端
-	ChannelMessage.Emit(s.win, *msg)
-
-	// 3. 获取频道和策略
-	ch, ok := s.channels.Get(channelId)
-	if !ok {
-		return fmt.Errorf("channel %s not found", channelId)
-	}
-	policy := ch.Policy
-	if policy == "" {
-		policy = channel.PolicyDiscuss
-	}
-
-	// 4. 构建 transcript（共享上下文）
-	// 排除刚 AddMessage 进去的本条，否则同一句话在 prompt 里出现两次
-	prior := ch.Messages
-	if len(prior) > 0 && prior[len(prior)-1].ID == msg.ID {
-		prior = prior[:len(prior)-1]
-	}
-	transcript := channel.BuildTranscript(prior, 2000) // 2000 字符预算
-
-	// 5. 决定谁回复
-	// 规则：被 @ 的必须回；没人被 @ 时（discuss）选 1 个最相关的成员，
-	// 避免「10 成员 = 10 倍成本」和「没人回」两个极端。
-	var deliveries []channel.Delivery
-	var errs []string
-
-	// 先看有没有人本文件被点名
-	mentions := channel.ParseMentions(text)
-	addressed := make(map[string]bool)
-	for _, agentId := range recipients {
-		if a, ok := s.mgr.Get(agentId); ok {
-			for _, m := range mentions {
-				if m == a.Name || m == agentId || m == "all" {
-					addressed[agentId] = true
-					break
-				}
-			}
+// acpConfigFromMap 从 emitter 负载重建 ACP 配置；负载畸形时返回 nil，不 panic。
+func acpConfigFromMap(raw any) *ACPConfig {
+	switch c := raw.(type) {
+	case *agent.ACPConfig:
+		return c.Copy()
+	case agent.ACPConfig:
+		return c.Copy()
+	case map[string]any:
+		cfg := &ACPConfig{}
+		cfg.Name, _ = c["name"].(string)
+		cfg.Command, _ = c["command"].(string)
+		cfg.Trace, _ = c["trace"].(bool)
+		cfg.Args = toStringSlice(c["args"])
+		cfg.Env = toStringSlice(c["env"])
+		if cfg.Command == "" && cfg.Name == "" && len(cfg.Args) == 0 && len(cfg.Env) == 0 {
+			return nil
 		}
-	}
-
-	// 没人被点名且在 discuss 模式：挑一个角色最相关的
-	var runnerUp string
-	if len(addressed) == 0 && policy != channel.PolicyDirect {
-		bestScore := -1
-		for _, agentId := range recipients {
-			a, ok := s.mgr.Get(agentId)
-			if !ok {
-				continue
-			}
-			score := 0
-			if channel.RoleRelevant(text, a.Role) {
-				score = 2
-			}
-			if strings.Contains(strings.ToLower(text), strings.ToLower(a.Name)) {
-				score += 3
-			}
-			if score > bestScore {
-				bestScore = score
-				runnerUp = agentId
-			}
-		}
-		// 全都不相关时，也让第一个成员兜底，避免消息石沉大海
-		if runnerUp == "" && len(recipients) > 0 {
-			runnerUp = recipients[0]
-		}
-	}
-
-	for _, agentId := range recipients {
-		a, ok := s.mgr.Get(agentId)
-		if !ok {
-			reason := fmt.Sprintf("agent %s not found", agentId)
-			errs = append(errs, reason)
-			deliveries = append(deliveries, channel.Delivery{
-				AgentID: agentId,
-				Status:  "failed",
-				Reason:  reason,
-			})
-			continue
-		}
-
-		// 判断是否应该回复
-		shouldReply, reason := channel.ShouldReply(policy, *msg, agentId, a.Name, a.Role)
-		if !shouldReply && agentId == runnerUp {
-			shouldReply = true
-			reason = "discuss 模式 · 最优匹配"
-		}
-		if !shouldReply && len(addressed) > 0 && !addressed[agentId] {
-			reason = "未被点名"
-		}
-
-		if !shouldReply {
-			deliveries = append(deliveries, channel.Delivery{
-				AgentID: agentId,
-				Status:  "skipped",
-				Reason:  reason,
-			})
-			fmt.Printf("[channel] %s 跳过: %s\n", a.Name, reason)
-			continue
-		}
-
-		// 组装 prompt：transcript + 本轮消息
-		prompt := fmt.Sprintf("%s\n[user] %s: %s", transcript.Render(), fromName, text)
-
-		err := s.mgr.Prompt(context.Background(), agent.PromptRequest{
-			AgentID:   agentId,
-			Text:      prompt,
-			ChannelID: channelId, // 回复写回频道，不再靠字符串标记
-		})
-		if err != nil {
-			errs = append(errs, err.Error())
-			deliveries = append(deliveries, channel.Delivery{
-				AgentID: agentId,
-				Status:  "failed",
-				Reason:  err.Error(),
-			})
-		} else {
-			deliveries = append(deliveries, channel.Delivery{
-				AgentID: agentId,
-				Status:  "delivered",
-			})
-			fmt.Printf("[channel] %s 已投递\n", a.Name)
-		}
-	}
-
-	// 6. 更新消息的投递记录，并重发一次事件让前端拿到
-	msg.Deliveries = deliveries
-	if err := s.channels.UpdateMessage(*msg); err != nil {
-		log.Printf("update message deliveries: %v", err)
-	} else {
-		// 重发同一 ID 的事件；前端按 ID 去重并覆盖旧记录
-		ChannelMessage.Emit(s.win, *msg)
-	}
-
-	if len(errs) > 0 {
-		return fmt.Errorf("部分成员未能接收: %s", strings.Join(errs, "; "))
+		return cfg
 	}
 	return nil
 }
 
-// isRelevantToRole 判断消息是否与角色相关。
-// CreateCLIAgent 新建一个 CLI backend 的 agent。
-func (s *Sidecar) CreateCLIAgent(name, role, backend string) AgentView {
-	a := s.mgr.CreateWithBackend("", name, role, backend)
-	return toAgentView(a)
-}
-
-// PromptAgent 发消息并流式回流。
-func (s *Sidecar) PromptAgent(req PromptRequest) error {
-	return s.mgr.Prompt(context.Background(), req)
-}
-
-// RunShell 执行 shell 命令。
-func (s *Sidecar) RunShell(req ShellRequest) {
-	go func() {
-		ShellStart.Emit(s.win, ShellEvent{AgentID: req.AgentID, Command: req.Command})
-		res := s.runner.Run(context.Background(), req.Command)
-		ShellResult_.Emit(s.win, ShellResultEvent{
-			AgentID: req.AgentID,
-			Command: req.Command,
-			Result:  res,
-		})
-	}()
-}
-
-// GetLLMConfig 返回当前模型配置。
-func (s *Sidecar) GetLLMConfig() LLMConfig {
-	return s.mgr.LLMConfig()
-}
-
-// SetLLMConfig 切换模型配置。
-func (s *Sidecar) SetLLMConfig(cfg LLMConfig) LLMConfig {
-	s.mgr.SetLLMConfig(cfg)
-	LLMConfigEvt.Emit(s.win, cfg)
-	return cfg
-}
-
-// ListModels 返回指定配置下可用的模型列表。
-func (s *Sidecar) ListModels(cfg LLMConfig) ([]string, error) {
-	return llm.ListModels(context.Background(), cfg)
-}
-
-// GetWorkDir 返回工作目录。
-func (s *Sidecar) GetWorkDir() string {
-	return s.runner.Dir()
-}
-
-// SetWorkDir 切换全局 shell 工作目录（新建会话的默认值）。
-func (s *Sidecar) SetWorkDir(dir string) string {
-	s.runner.SetDir(dir)
-	WorkDirEvt.Emit(s.win, WorkDirEvent{Dir: dir})
-	return dir
-}
-
-// SetAgentWorkDir 设置某个会话自己的工作目录（会话级，不影响其他会话）。
-func (s *Sidecar) SetAgentWorkDir(agentId, dir string) (AgentView, error) {
-	if err := s.mgr.SetAgentWorkDir(agentId, dir); err != nil {
-		return AgentView{}, err
+func toStringSlice(raw any) []string {
+	switch list := raw.(type) {
+	case []string:
+		return append([]string(nil), list...)
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, x := range list {
+			if s, ok := x.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
 	}
-	a, ok := s.mgr.Get(agentId)
-	if !ok {
-		return AgentView{}, fmt.Errorf("agent %s not found", agentId)
-	}
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, v)
-	return v, nil
+	return nil
 }
 
-// SetAgentLLM 设置某个会话自己的模型配置（会话级，不影响其他会话）。
-func (s *Sidecar) SetAgentLLM(agentId string, cfg LLMConfig) (AgentView, error) {
-	if err := s.mgr.SetAgentLLM(agentId, cfg); err != nil {
-		return AgentView{}, err
+const agentMessagePage = 40
+
+func messageTail(msgs []llm.Message, limit int) []llm.Message {
+	if limit <= 0 || limit > 80 {
+		limit = agentMessagePage
 	}
-	a, ok := s.mgr.Get(agentId)
-	if !ok {
-		return AgentView{}, fmt.Errorf("agent %s not found", agentId)
+	if len(msgs) > limit {
+		msgs = msgs[len(msgs)-limit:]
 	}
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, v)
-	return v, nil
+	return append([]llm.Message(nil), msgs...)
 }
 
-// GetAgentConfig 返回某个会话实际生效的模型配置（含全局回落）。
-func (s *Sidecar) GetAgentConfig(agentId string) LLMConfig {
-	return s.mgr.LLMConfigFor(agentId)
+func lastSentence(msgs []llm.Message) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Role == "system" || strings.TrimSpace(m.Content) == "" {
+			continue
+		}
+		s := strings.TrimSpace(m.Content)
+		if n := strings.IndexByte(s, '\n'); n >= 0 {
+			s = s[:n]
+		}
+		s = visibleLine(strings.Join(strings.Fields(s), " "))
+		r := []rune(s)
+		if len(r) > 48 {
+			return string(r[:48]) + "…"
+		}
+		return s
+	}
+	return ""
 }
 
-// ListModelsFor 用会话级配置拉取可用模型列表。
-// mock / 未配置 BaseURL 时就地短路，不发起无意义网络请求。
-func (s *Sidecar) ListModelsFor(agentId string, cfg LLMConfig) ([]string, error) {
-	if cfg.Provider == "" {
-		cfg = s.mgr.LLMConfigFor(agentId)
+func visibleLine(s string) string {
+	s = strings.TrimSpace(s)
+	for i := 0; i < 6; i++ {
+		if !(strings.HasPrefix(s, "[from ") || strings.HasPrefix(s, "[to ") || strings.HasPrefix(s, "[ch-") ||
+			strings.HasPrefix(s, "[user]") || strings.HasPrefix(s, "[assistant]") || strings.HasPrefix(s, "[system]")) {
+			break
+		}
+		j := strings.IndexByte(s, ']')
+		if j < 0 {
+			break
+		}
+		if strings.HasPrefix(s, "[ch-") {
+			id := s[4:j]
+			if id == "" {
+				break
+			}
+			digits := true
+			for _, r := range id {
+				if r < '0' || r > '9' {
+					digits = false
+					break
+				}
+			}
+			if !digits {
+				break
+			}
+		}
+		s = strings.TrimSpace(s[j+1:])
 	}
-	if cfg.Provider == "" || cfg.Provider == "mock" {
-		return []string{"mock"}, nil
+	if k := strings.IndexAny(s, ":："); k > 0 && k <= 24 && !strings.Contains(s[:k], "\n") {
+		rest := s[k:]
+		_, size := utf8.DecodeRuneInString(rest)
+		rest = strings.TrimSpace(rest[size:])
+		if rest != "" {
+			s = rest
+		}
 	}
-	if cfg.BaseURL == "" {
-		return nil, llm.ErrNotConfigured
+	return s
+}
+
+func catalogView(v AgentView) AgentView {
+	v.Last = lastSentence(v.Messages)
+	v.Messages = []llm.Message{}
+	return v
+}
+
+// ModelChoice 是模型列表里的一项。
+//
+// 只给模型名和一个可点击的完整配置：用户不需要理解「provider / baseUrl /
+// apiKey / model」这四层结构，他只想「换个模型」。
+type ModelChoice struct {
+	Model    string `json:"model"`
+	Provider string `json:"provider"`
+	BaseURL  string `json:"baseUrl,omitempty"`
+	// Local 表示本地服务，不需要 Key
+	Local bool `json:"local"`
+	// Current 标记当前正在用的那个
+	Current bool `json:"current"`
+	// Ready 表示这一项现在就能用（凭据齐 / 本地服务）
+	Ready bool `json:"ready"`
+	// Reasoning 表示这个模型能思考。Qoder 用账号拉到的目录，没有目录时用内置表。
+	Reasoning bool `json:"reasoning"`
+	// Efforts 是这次拿到的思考档位。没有档位就不给界面编一套。
+	Efforts []string `json:"efforts,omitempty"`
+	Note    string   `json:"note,omitempty"`
+}
+
+func providerLabel(p string) string {
+	switch p {
+	case "llamacpp":
+		return "本地 llama.cpp"
+	case "ollama":
+		return "本地 Ollama"
+	case "deepseek":
+		return "DeepSeek"
+	case "openai":
+		return "OpenAI"
+	case "claude":
+		return "Claude"
+	case "qoder":
+		return "Qoder"
+	case "doubao":
+		return "豆包（方舟 API）"
+	case "doubao-cli":
+		return "豆包 CLI（本机）"
 	}
-	return llm.ListModels(context.Background(), cfg)
+	return p
+}
+
+var knownProviderIDs = []string{"llamacpp", "ollama", "deepseek", "openai", "claude", "qoder", "doubao", "doubao-cli"}
+
+func knownProvider(id string) bool {
+	for _, p := range knownProviderIDs {
+		if p == id {
+			return true
+		}
+	}
+	return false
+}
+
+// ProviderEndpoint 是设置里的一条厂商连接：保存过没有、现在是否生效、加载到哪些模型。
+type ProviderEndpoint struct {
+	Provider string   `json:"provider"`
+	BaseURL  string   `json:"baseUrl,omitempty"`
+	HasKey   bool     `json:"hasKey"`
+	Saved    bool     `json:"saved"`
+	OK       bool     `json:"ok"`
+	Reason   string   `json:"reason,omitempty"`
+	Quota    string   `json:"quota,omitempty"`
+	Models   []string `json:"models,omitempty"`
+}
+
+func providerHasKey(list []llm.Config, id string) bool {
+	for _, p := range list {
+		if p.Provider == id && p.APIKey != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func upsertProviderList(list []llm.Config, cfg llm.Config) []llm.Config {
+	next := make([]llm.Config, 0, len(list)+1)
+	replaced := false
+	for _, p := range list {
+		if p.Provider == cfg.Provider {
+			next = append(next, cfg)
+			replaced = true
+			continue
+		}
+		next = append(next, p)
+	}
+	if !replaced {
+		next = append(next, cfg)
+	}
+	return next
+}
+
+func reasonOf(err error) string {
+	if errors.Is(err, llm.ErrNotConfigured) {
+		return "未配置"
+	}
+	return "连不上服务，先启动它"
+}
+
+func ifStr(cond bool, s string) string {
+	if cond {
+		return s
+	}
+	return ""
+}
+
+// PrivacyGrant 是一项系统权限现在的状态。state 为 yes、no 或 unknown。
+type PrivacyGrant struct {
+	Kind  string `json:"kind"`
+	State string `json:"state"`
+}
+
+// FeishuView 是设置页看到的一个飞书机器人。Secret 不回传。
+type FeishuView struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Enabled     bool   `json:"enabled"`
+	AppID       string `json:"appId"`
+	HasSecret   bool   `json:"hasSecret"`
+	HasUser     bool   `json:"hasUser"`
+	AgentID     string `json:"agentId"`
+	MentionOnly bool   `json:"mentionOnly"`
+	// OwnerOpenID 是审批卡的会话 owner；ApproverOpenIDs 是额外白名单。
+	// 两者都为空时审批一律拒绝，需要先授权一次飞书身份或手填 open_id。
+	OwnerOpenID     string   `json:"ownerOpenId,omitempty"`
+	ApproverOpenIDs []string `json:"approverOpenIds,omitempty"`
+	Status          string   `json:"status"`
+	Detail          string   `json:"detail,omitempty"`
+	// UserName 是用户身份授权后问到的人名。
+	UserName string `json:"userName,omitempty"`
+	// UserExpire 是用户令牌到期时间（Unix 秒），0 表示没授权过。
+	UserExpire int64 `json:"userExpire,omitempty"`
+	// UserRead 是「用户身份现在能读到什么」的一次实测结论。
+	UserRead string `json:"userRead,omitempty"`
+}
+
+// FeishuSave 是设置页提交的一个机器人。AppSecret 为空表示沿用已保存的值。ID 为空表示新建。
+type FeishuSave struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Enabled     bool   `json:"enabled"`
+	AppID       string `json:"appId"`
+	AppSecret   string `json:"appSecret"`
+	AgentID     string `json:"agentId"`
+	MentionOnly bool   `json:"mentionOnly"`
+	// OwnerOpenID / ApproverOpenIDs 留空表示沿用已保存的值。
+	OwnerOpenID     string   `json:"ownerOpenId,omitempty"`
+	ApproverOpenIDs []string `json:"approverOpenIds,omitempty"`
+}
+
+// FeishuScopeView 是这个机器人还缺的飞书权限。
+// FeishuScopeItem 是一项权限的检查结果，界面上逐条列出来。
+type FeishuScopeItem struct {
+	Name     string `json:"name"`
+	Ask      string `json:"ask"`
+	Why      string `json:"why,omitempty"`
+	OK       bool   `json:"ok"`
+	Optional bool   `json:"optional,omitempty"`
+}
+
+type FeishuScopeView struct {
+	OK      bool     `json:"ok"`
+	Missing []string `json:"missing,omitempty"`
+	URL     string   `json:"url,omitempty"`
+	Detail  string   `json:"detail,omitempty"`
+	// Granted 是已经拿到的全部权限名，「当前有哪些」用它。
+	Granted []string `json:"granted,omitempty"`
+	// Items 是逐项检查结果，界面上按必需/可选分组显示。
+	Items []FeishuScopeItem `json:"items,omitempty"`
+	// MissingWhy 和 Missing 一一对应，说明缺了会出现什么现象。
+	MissingWhy []string `json:"missingWhy,omitempty"`
+}
+
+func scopeItems(rep feishu.ScopeReport) []FeishuScopeItem {
+	src := feishu.ScopeItems(rep)
+	out := make([]FeishuScopeItem, 0, len(src))
+	for _, it := range src {
+		out = append(out, FeishuScopeItem{Name: it.Name, Ask: it.Ask, Why: it.Why, OK: it.OK, Optional: it.Optional})
+	}
+	return out
+}
+
+func scopeView(rep feishu.ScopeReport) FeishuScopeView {
+	view := FeishuScopeView{
+		OK:         rep.OK,
+		Missing:    rep.Missing,
+		URL:        rep.URL,
+		Granted:    rep.Granted,
+		MissingWhy: rep.MissingWhy,
+		Items:      scopeItems(rep),
+	}
+	if !rep.OK {
+		view.Detail = "还有必需的权限没开通，开通后要发布版本，飞书才会放行。"
+	}
+	return view
+}
+
+func feishuConfig(cfg config.FeishuBot) feishu.Config {
+	return feishu.Config{
+		Enabled:         cfg.Enabled,
+		AppID:           cfg.AppID,
+		AppSecret:       cfg.AppSecret,
+		AgentID:         cfg.AgentID,
+		MentionOnly:     cfg.MentionOnly,
+		UserAccess:      cfg.UserAccess,
+		UserRefresh:     cfg.UserRefresh,
+		UserExpire:      cfg.UserExpire,
+		AllowChats:      cfg.AllowChats,
+		OwnerOpenID:     cfg.OwnerOpenID,
+		ApproverOpenIDs: cfg.ApproverOpenIDs,
+		OnUserRefresh:   persistUserToken(cfg.ID),
+	}
+}
+
+// persistUserToken 在用户令牌被自动刷新时写回配置。
+// 不写回去的话，进程重启后又拿到过期的令牌，只能重新授权。
+func persistUserToken(botID string) func(string, string, int64) {
+	return func(access, refresh string, expire int64) {
+		if botRefresher != nil {
+			botRefresher(botID, access, refresh, expire)
+		}
+	}
+}
+
+// botRefresher 由 API 初始化时接上，避免 feishuConfig 依赖整个 API。
+var botRefresher func(botID, access, refresh string, expire int64)
+
+// skillStore 是技能库，界面和 agent 工具共用同一份。
+var skillStore *skill.Store
+
+// FeishuAuthView 是一次设备授权要展示给用户的东西。
+// 用户在浏览器里确认 user_code 之后，才能把令牌取回来。
+type FeishuAuthView struct {
+	URL       string `json:"url"`
+	Code      string `json:"code"`
+	ExpiresIn int    `json:"expiresIn"`
+}
+
+// probeUserRead 用用户身份试读一次群消息，把结论做成一句能直接看的说明。
+//
+// 授权本身成功不代表能读群：可能这个账号不在任何群里，
+// 也可能重定向 URL 没配好。与其让用户等半天，不如现在就说清。
+func probeUserRead(ctx context.Context, cfg config.FeishuBot) string {
+	c := feishu.Cred{
+		AppID: cfg.AppID, Secret: cfg.AppSecret,
+		UserToken: cfg.UserAccess, UserRefresh: cfg.UserRefresh, UserExpire: cfg.UserExpire,
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	chats, err := feishu.ListChatsAs(probeCtx, c)
+	if err != nil {
+		return "用户身份已授权，但列群失败：" + err.Error()
+	}
+	var groups int
+	var first string
+	for _, ch := range chats {
+		if ch.Kind == "p2p" {
+			continue
+		}
+		groups++
+		if first == "" {
+			first = ch.ID
+		}
+	}
+	if groups == 0 {
+		return "用户身份已授权。这个账号当前不在任何群里，群消息暂时没有可读的。"
+	}
+	if first == "" {
+		return fmt.Sprintf("用户身份已授权，能看到 %d 个群。", groups)
+	}
+	lines, err := feishu.HistoryAs(probeCtx, c, first, 0)
+	if err != nil {
+		if scope := strings.TrimSpace(err.Error()); strings.Contains(scope, "need scope") {
+			return "用户身份已授权，但读群消息仍缺权限：" + scope
+		}
+		return "用户身份已授权，但读群消息失败：" + err.Error()
+	}
+	return fmt.Sprintf("用户身份已授权，能读 %d 个群的消息（刚试读了 %d 条）。", groups, len(lines))
+}
+
+// ProviderStatus 描述一个 provider 在当前设置下是否可用。
+// 前端据此把「没配好的 provider」标出来，而不是等用户点了才报错。
+type ProviderStatus struct {
+	ID       string `json:"id"`
+	Ready    bool   `json:"ready"`
+	Reason   string `json:"reason,omitempty"`
+	Model    string `json:"model,omitempty"`
+	BaseURL  string `json:"baseUrl,omitempty"`
+	HasKey   bool   `json:"hasKey"`
+	IsGlobal bool   `json:"isGlobal"`
 }
 
 // SystemInfo 描述运行环境。
 type SystemInfo struct {
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
-	GoVersion string `json:"goVersion"`
-	MyGo      bool   `json:"mygo"`
+	OS         string `json:"os"`
+	Arch       string `json:"arch"`
+	GoVersion  string `json:"goVersion"`
+	MyGo       bool   `json:"mygo"`
+	BuildStamp string `json:"buildStamp"`
+	// Version 是打包时写进应用的版本号。界面不再写死一个字符串。
+	Version string `json:"version"`
+	// StaleBuild 为 true 表示源码比运行中的进程新：
+	// 用户的改动还没生效，必须重启，否则看到的现象不代表当前代码。
+	StaleBuild bool  `json:"staleBuild"`
+	SourceTime int64 `json:"sourceTime,omitempty"`
 }
 
-// Info 返回系统信息。
-func (s *Sidecar) Info() SystemInfo {
-	return SystemInfo{
-		OS:        runtime.GOOS,
-		Arch:      runtime.GOARCH,
-		GoVersion: runtime.Version(),
-		MyGo:      true,
+var processStartedAt = time.Now().Unix()
+
+// BuildStamp 在编译时注入，用来确认「界面跑的是哪一版后端」。
+//
+// 反复出现「代码改了但现象没变」的排查困境：mygo dev 只热重载前端，
+// Go 改动必须重启进程才会重新编译。没有指纹时，无法区分
+// 「修复无效」和「跑的是旧二进制」，只能靠猜。
+// 用 `mygo build -ldflags "-X main.BuildStamp=$(date +%s)"` 注入；
+// 开发时默认取进程启动时间也算一个可比较的参照。
+var BuildStamp = "dev"
+
+// StaleBuild 检查源码是否比本进程更新。
+//
+// 反复出现「代码改了但现象没变」：`mygo dev` 只热重载前端，
+// Go 改动要重启进程才会重新编译。没有这个检查时，唯一的判断办法
+// 是让用户手动重启碰运气，而重启后现象若仍然存在，
+// 又分不清是「修复无效」还是「还是旧版」。
+//
+// 只比 .go 文件的修改时间，不碰二进制本身：开发时二进制在
+// 临时目录，路径不稳定；源码是本进程正在跑的这份代码的源头。
+func StaleBuild() (bool, int64) {
+	self, err := os.Executable()
+	if err != nil {
+		return false, 0
 	}
+	exeInfo, err := os.Stat(self)
+	if err != nil {
+		return false, 0
+	}
+	exeTime := exeInfo.ModTime()
+
+	wd, err := os.Getwd()
+	if err != nil {
+		return false, 0
+	}
+	// 打包后的 GUI 进程工作目录经常是 / 或用户主目录。
+	// 从那里往下走会撞上桌面、文稿、下载，系统按文件夹逐个弹权限。
+	if !sourceTree(wd) {
+		return false, 0
+	}
+
+	var newest time.Time
+	_ = filepath.WalkDir(wd, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		// 只看源码树，跳过 node_modules / .mygo / .git 这些噪音目录
+		if d.IsDir() {
+			name := d.Name()
+			if name == "node_modules" || name == ".git" || name == ".mygo" || name == "test-results" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		if fi, err := d.Info(); err == nil && fi.ModTime().After(newest) {
+			newest = fi.ModTime()
+		}
+		return nil
+	})
+	if newest.IsZero() {
+		return false, 0
+	}
+	return newest.After(exeTime), newest.UnixMilli()
+}
+
+// sourceTree 只认开发时的源码目录。安装后的进程停在 / 或主目录时返回 false，
+// 避免为了比对 .go 修改时间去扫用户的桌面和文稿。
+func sourceTree(dir string) bool {
+	if dir == "" || dir == "/" || dir == "." {
+		return false
+	}
+	home, err := os.UserHomeDir()
+	if err == nil && dir == home {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, "go.mod"))
+	return err == nil
+}
+
+// Diagnostics 是一次链路自检的结果。
+//
+// 为什么要这个：用户反馈「发出去一直排队」时，可能的原因有五六种
+// （backend 配错、模型连不上、worker 死了、事件没派发、跑的是旧二进制）。
+// 光看界面分不出是哪一种，只能靠猜和反复重启。
+// 这里把每一项直接测出来摆在一起。
+type Diagnostics struct {
+	BuildStamp string `json:"buildStamp"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	HasKey     bool   `json:"hasKey"`
+	ModelOK    bool   `json:"modelOk"`
+	ModelErr   string `json:"modelErr,omitempty"`
+	ModelReply string `json:"modelReply,omitempty"`
+	// StaleBuild 表示源码比运行中的进程新 —— 这时看到的现象不代表当前代码
+	StaleBuild bool        `json:"staleBuild"`
+	Agents     []AgentDiag `json:"agents"`
+	Loops      []LoopDiag  `json:"loops"`
+	CheckedAt  int64       `json:"checkedAt"`
+}
+
+// AgentDiag 是单个 agent 的运行状态摘要。
+type AgentDiag struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Backend      string `json:"backend"`
+	Status       string `json:"status"`
+	QueueLen     int    `json:"queueLen"`
+	MessageCount int    `json:"messageCount"`
+	LastError    string `json:"lastError,omitempty"`
+}
+
+// LoopDiag 是某个 agent 的循环检查点状态，用于判断「停在哪一轮、为什么停」。
+type LoopDiag struct {
+	AgentID    string `json:"agentId"`
+	Phase      string `json:"phase"`
+	Iteration  int    `json:"iteration"`
+	UsedIter   int    `json:"usedIter"`
+	UsedTools  int    `json:"usedTools"`
+	StopReason string `json:"stopReason,omitempty"`
+	Checkpoint int64  `json:"checkpointAt"`
 }
 
 // ---- 知识库 ----
@@ -621,195 +1087,33 @@ type KnowledgeNote = knowledge.Note
 // KnowledgeQuery 是知识库查询条件。
 type KnowledgeQuery = knowledge.Query
 
-// UpsertNote 新增或覆盖一条知识笔记。
-func (s *Sidecar) UpsertNote(n KnowledgeNote) (KnowledgeNote, error) {
-	if s.kb == nil {
-		return KnowledgeNote{}, fmt.Errorf("知识库未初始化")
-	}
-	saved, err := s.kb.Upsert(n)
-	if err != nil {
-		return KnowledgeNote{}, err
-	}
-	KnowledgeChanged.Emit(s.win, saved)
-	return saved, nil
+// channelFeed 把频道经理接到会话内核的邀请名单上（ChannelRoster）。
+type channelFeed struct {
+	ch  *channel.Manager
+	api *API
 }
 
-// QueryNotes 按 scope / tags / 文本查询笔记。
-func (s *Sidecar) QueryNotes(q KnowledgeQuery) []KnowledgeNote {
-	if s.kb == nil {
-		return []KnowledgeNote{}
-	}
-	out := s.kb.Query(q)
-	if out == nil {
-		return []KnowledgeNote{}
-	}
-	return out
-}
-
-// DeleteNote 删除一条笔记。
-func (s *Sidecar) DeleteNote(id string) bool {
-	if s.kb == nil {
-		return false
-	}
-	ok := s.kb.Delete(id)
-	if ok {
-		KnowledgeDeleted.Emit(s.win, id)
-	}
-	return ok
-}
-
-// SearchNotes 全文搜索笔记。
-func (s *Sidecar) SearchNotes(text string, limit int) []KnowledgeNote {
-	if s.kb == nil {
-		return []KnowledgeNote{}
-	}
-	notes := s.kb.Query(knowledge.Query{})
-	return knowledge.SearchNotes(notes, text, limit)
-}
-
-// MatchNotesForAgent 根据 agent 角色匹配相关知识。
-func (s *Sidecar) MatchNotesForAgent(agentId string) []KnowledgeNote {
-	if s.kb == nil {
-		return []KnowledgeNote{}
-	}
-	a, ok := s.mgr.Get(agentId)
-	if !ok {
-		return []KnowledgeNote{}
-	}
-	notes := s.kb.Query(knowledge.Query{})
-	return knowledge.MatchNotesForAgent(a.Role, notes)
-}
-
-// ListNotesByTag 按标签列出笔记。
-func (s *Sidecar) ListNotesByTag(tag string) []KnowledgeNote {
-	if s.kb == nil {
-		return []KnowledgeNote{}
-	}
-	notes := s.kb.Query(knowledge.Query{})
-	return knowledge.ListNotesByTag(notes, tag)
-}
-
-// AttachNoteToAgent 把一条笔记作为 system message 注入指定会话，
-// 后续对话会把它作为上下文。返回更新后的会话视图。
-func (s *Sidecar) AttachNoteToAgent(noteId, agentId string) (AgentView, error) {
-	if s.kb == nil {
-		return AgentView{}, fmt.Errorf("知识库未初始化")
-	}
-	// 检查笔记存在
-	notes := s.kb.Query(knowledge.Query{})
-	found := false
-	for _, n := range notes {
-		if n.ID == noteId {
-			found = true
-			break
+// emitChannelMessage 把频道消息送给主窗口。
+func emitChannelMessage(msg channel.Message, wins ...*mygo.Window) {
+	sent := make([]*mygo.Window, 0, len(wins))
+	for _, w := range wins {
+		if w == nil || w.IsDestroyed() {
+			continue
 		}
-	}
-	if !found {
-		return AgentView{}, fmt.Errorf("note %s not found", noteId)
-	}
-
-	// 附加到 agent 的 Knowledge 列表（幂等）
-	if err := s.mgr.AttachNote(agentId, noteId); err != nil {
-		return AgentView{}, err
-	}
-
-	a, _ := s.mgr.Get(agentId)
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, v)
-	return v, nil
-}
-
-// DetachNoteFromAgent 从 agent 移除知识笔记。
-func (s *Sidecar) DetachNoteFromAgent(noteId, agentId string) (AgentView, error) {
-	if s.kb == nil {
-		return AgentView{}, fmt.Errorf("知识库未初始化")
-	}
-	if err := s.mgr.DetachNote(agentId, noteId); err != nil {
-		return AgentView{}, err
-	}
-	a, _ := s.mgr.Get(agentId)
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, v)
-	return v, nil
-}
-
-// GetAgentKnowledge 返回 agent 附加的知识笔记 ID 列表。
-func (s *Sidecar) GetAgentKnowledge(agentId string) []string {
-	return s.mgr.GetKnowledge(agentId)
-}
-
-// SetAlwaysOnTop 控制窗口置顶（悬浮）。
-func (s *Sidecar) SetAlwaysOnTop(v bool) bool {
-	if s.win != nil {
-		s.win.SetAlwaysOnTop(v)
-	}
-	return v
-}
-
-// IsAlwaysOnTop 返回窗口是否置顶。
-func (s *Sidecar) IsAlwaysOnTop() bool {
-	if s.win == nil {
-		return false
-	}
-	return s.win.IsAlwaysOnTop()
-}
-
-// PickDirectory 弹出原生目录选择对话框。
-func (s *Sidecar) PickDirectory() string {
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Title:       "选择工作目录",
-		Directory:   true,
-		ButtonLabel: "选择",
-	})
-	if err != nil || len(paths) == 0 {
-		return ""
-	}
-	return paths[0]
-}
-
-// ToggleMiniWindow 显示/隐藏迷你悬浮窗。
-func (s *Sidecar) ToggleMiniWindow(show bool) bool {
-	if miniWindowRef != nil {
-		if show {
-			miniWindowRef.Show()
-			// 隐藏主窗口
-			if s.win != nil {
-				s.win.Hide()
-			}
-		} else {
-			miniWindowRef.Hide()
-			// 显示主窗口
-			if s.win != nil {
-				s.win.Show()
+		dup := false
+		for _, prev := range sent {
+			if prev == w {
+				dup = true
+				break
 			}
 		}
+		if dup {
+			continue
+		}
+		sent = append(sent, w)
+		ChannelMessage.Emit(w, msg)
 	}
-	return show
 }
-
-// FocusAgent 聚焦主窗口并切换到指定 agent。
-func (s *Sidecar) FocusAgent(agentId string) {
-	if s.win != nil {
-		s.win.Show()
-		s.win.Focus()
-	}
-	if miniWindowRef != nil {
-		miniWindowRef.Hide()
-	}
-	// 发送事件让前端切换 agent
-	AgentFocused.Emit(s.win, AgentFocusedEvent{AgentID: agentId})
-}
-
-// AgentFocusedEvent 是聚焦 agent 事件。
-type AgentFocusedEvent struct {
-	AgentID string `json:"agentId"`
-}
-
-// AgentFocused 事件。
-var AgentFocused = mygo.NewEvent[AgentFocusedEvent]("agent.focused")
-
-// miniWindowRef 包级引用，main 里赋值。
-var miniWindowRef *mygo.Window
 
 // getStr 从 map 安全取 string。
 func getStr(m map[string]any, key string) string {
@@ -864,7 +1168,8 @@ func toAgentStatus(data any) (StatusEvent, bool) {
 	if id == "" || st == "" {
 		return StatusEvent{}, false
 	}
-	return StatusEvent{ID: id, Status: st}, true
+	busy, _ := m["busy"].(string)
+	return StatusEvent{ID: id, Status: st, Busy: busy}, true
 }
 
 func toAgentDelta(data any) (DeltaEvent, bool) {
@@ -878,7 +1183,201 @@ func toAgentDelta(data any) (DeltaEvent, bool) {
 	if id == "" {
 		return DeltaEvent{}, false
 	}
-	return DeltaEvent{ID: id, Delta: delta}, true
+	return DeltaEvent{ID: id, Delta: delta, ChannelID: getStr(m, "channelId")}, true
+}
+
+func toAgentReasoning(data any) (AgentReasoningEvent, bool) {
+	m, ok := data.(map[string]any)
+	if !ok {
+		return AgentReasoningEvent{}, false
+	}
+	id, _ := m["id"].(string)
+	reasoning, _ := m["reasoning"].(string)
+	if id == "" || reasoning == "" {
+		return AgentReasoningEvent{}, false
+	}
+	return AgentReasoningEvent{ID: id, Reasoning: reasoning}, true
+}
+
+func toApprovalEvent(data any) (ApprovalView, bool) {
+	switch v := data.(type) {
+	case approval.View:
+		return toApprovalView(v), true
+	case map[string]any:
+		id, _ := v["id"].(string)
+		if id == "" {
+			return ApprovalView{}, false
+		}
+		out := ApprovalView{
+			ID:            id,
+			AgentID:       str(v["agentId"]),
+			AgentName:     str(v["agentName"]),
+			Tool:          str(v["tool"]),
+			Title:         str(v["title"]),
+			Detail:        str(v["detail"]),
+			Diff:          str(v["diff"]),
+			Root:          str(v["root"]),
+			Sig:           str(v["sig"]),
+			Why:           str(v["why"]),
+			RootAgentID:   str(v["rootAgentId"]),
+			RootAgentName: str(v["rootAgentName"]),
+			ParentID:      str(v["parentId"]),
+		}
+		out.CreatedAt, _ = v["createdAt"].(int64)
+		return out, true
+	}
+	return ApprovalView{}, false
+}
+
+func toApprovalDone(data any) (ApprovalDone, bool) {
+	switch v := data.(type) {
+	case approval.Done:
+		return ApprovalDone{ID: v.ID, Allow: v.Allow, Remember: v.Remember, Project: v.Project, Reason: v.Reason}, v.ID != ""
+	case ApprovalDone:
+		return v, v.ID != ""
+	case map[string]any:
+		id, _ := v["id"].(string)
+		if id == "" {
+			return ApprovalDone{}, false
+		}
+		out := ApprovalDone{ID: id, Reason: str(v["reason"])}
+		out.Allow = asBool(v["allow"])
+		out.Remember = asBool(v["remember"])
+		out.Project = asBool(v["project"])
+		return out, true
+	}
+	return ApprovalDone{}, false
+}
+
+func approvalDoneID(data any) (string, bool) {
+	if d, ok := toApprovalDone(data); ok {
+		return d.ID, true
+	}
+	if s, ok := data.(string); ok && s != "" {
+		return s, true
+	}
+	return "", false
+}
+
+func asBool(v any) bool {
+	switch t := v.(type) {
+	case bool:
+		return t
+	case string:
+		return t == "true" || t == "1"
+	default:
+		return false
+	}
+}
+
+func str(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+func toAgentTool(data any) (AgentToolEvent, bool) {
+	m, ok := data.(map[string]any)
+	if !ok {
+		return AgentToolEvent{}, false
+	}
+	id, _ := m["id"].(string)
+	tool, _ := m["tool"].(string)
+	phase, _ := m["phase"].(string)
+	if id == "" || tool == "" || phase == "" {
+		return AgentToolEvent{}, false
+	}
+	status, _ := m["status"].(string)
+	content, _ := m["content"].(string)
+	callID, _ := m["callId"].(string)
+	path, _ := m["path"].(string)
+	diff, _ := m["diff"].(string)
+	duration := 0
+	switch v := m["durationMs"].(type) {
+	case float64:
+		duration = int(v)
+	case int:
+		duration = v
+	case int64:
+		duration = int(v)
+	}
+	return AgentToolEvent{
+		ID: id, CallID: callID, Tool: tool, Phase: phase,
+		Status: status, Content: content,
+		DurationMS: duration, Path: path, Diff: diff,
+	}, true
+}
+
+func toFileIntent(data any) (FileIntentEvent, bool) {
+	m, ok := data.(map[string]any)
+	if !ok {
+		return FileIntentEvent{}, false
+	}
+	v := FileIntentEvent{}
+	v.AgentID, _ = m["agentId"].(string)
+	v.AgentName, _ = m["agentName"].(string)
+	v.Tool, _ = m["tool"].(string)
+	if at, ok := m["at"].(int64); ok {
+		v.At = at
+	}
+	switch paths := m["paths"].(type) {
+	case []string:
+		v.Paths = paths
+	case []any:
+		for _, p := range paths {
+			if s, ok := p.(string); ok {
+				v.Paths = append(v.Paths, s)
+			}
+		}
+	}
+	if v.AgentID == "" || len(v.Paths) == 0 {
+		return FileIntentEvent{}, false
+	}
+	return v, true
+}
+
+func toAgentLoop(data any) (AgentLoopEvent, bool) {
+	m, ok := data.(map[string]any)
+	if !ok {
+		return AgentLoopEvent{}, false
+	}
+	id, _ := m["id"].(string)
+	kind, _ := m["kind"].(string)
+	if id == "" || kind == "" {
+		return AgentLoopEvent{}, false
+	}
+	iter, _ := m["iter"].(int)
+	reason, _ := m["reason"].(string)
+	return AgentLoopEvent{ID: id, Kind: kind, Iter: iter, Reason: reason}, true
+}
+
+func toAgentStopped(data any) (AgentStoppedEvent, bool) {
+	m, ok := data.(map[string]any)
+	if !ok {
+		return AgentStoppedEvent{}, false
+	}
+	id, _ := m["id"].(string)
+	if id == "" {
+		return AgentStoppedEvent{}, false
+	}
+	reason, _ := m["reason"].(string)
+	iter, _ := m["iter"].(int)
+	used, _ := m["used"].(int)
+	return AgentStoppedEvent{ID: id, Reason: reason, Iter: iter, Used: used}, true
+}
+
+func toAgentSteer(data any) (SteerEvent, bool) {
+	m, ok := data.(map[string]any)
+	if !ok {
+		log.Printf("emit: agent.steer: unexpected payload type %T", data)
+		return SteerEvent{}, false
+	}
+	id, _ := m["id"].(string)
+	intent, _ := m["intent"].(string)
+	text, _ := m["text"].(string)
+	if id == "" || text == "" {
+		return SteerEvent{}, false
+	}
+	return SteerEvent{ID: id, Intent: intent, Text: text}, true
 }
 
 func toAgentMessage(data any) (MessageEvent, bool) {
@@ -898,6 +1397,9 @@ func toAgentMessage(data any) (MessageEvent, bool) {
 	}
 	if to, ok := m["tokensOut"].(int); ok {
 		evt.TokensOut = to
+	}
+	if aside, ok := m["aside"].(bool); ok {
+		evt.Aside = aside
 	}
 	return evt, true
 }
@@ -953,21 +1455,102 @@ func toAgentChannelReply(data any) (AgentChannelReply, bool) {
 	}, true
 }
 
-// emitToWindow 把 agent 事件派发到主窗口/迷你窗；win 为 nil 时只做负载解析（便于测试）。
-func emitToWindow(win, miniWin *mygo.Window, mgr *agent.Manager, chMgr *channel.Manager, event string, data any) {
+// notifyBlocked / notifyError 走系统通知中心。
+//
+// 应用不常在前台，把「有东西在等你」塞在窗口角落的活动流里没人会看到。
+// 用系统通知，用户离开应用也能收到；点通知由 mygo 的 OnNotificationClick
+// 回到应用（见 main 里的注册）。
+// notificationsEnabled 由 main 置为 true；测试里保持 false，避免真弹系统通知。
+var notificationsEnabled bool
+
+func notifyBlocked(agentName, reason string) {
+	if !notificationsEnabled || agentName == "" {
+		return
+	}
+	if reason == "" {
+		reason = "有任务需要你确认"
+	}
+	n := mygo.NewNotification(mygo.NotificationOptions{
+		ID:       "blocked-" + agentName,
+		Title:    agentName + " 在等你",
+		Body:     reason,
+		Group:    "multi-agent-desktop",
+		Subtitle: "Agent 需要你的输入才能继续",
+	})
+	if err := n.Show(); err != nil {
+		log.Printf("notification: %v", err)
+	}
+}
+
+func notifyError(agentName, msg string) {
+	if !notificationsEnabled || agentName == "" || msg == "" {
+		return
+	}
+	n := mygo.NewNotification(mygo.NotificationOptions{
+		ID:    "error-" + agentName,
+		Title: agentName + " 出错了",
+		Body:  msg,
+		Group: "multi-agent-desktop",
+	})
+	if err := n.Show(); err != nil {
+		log.Printf("notification: %v", err)
+	}
+}
+
+// emitSpyHook 仅测试用：拿到每条派发往前端的事件名与负载，
+// 用来断言「发消息真的产生并派发了回复事件」。
+var emitSpyHook func(event string, data any)
+
+// emitSpyMu 保护 emitSpyHook：worker goroutine 读取的同时测试会写入，裸包级变量会被 -race 判为数据竞争。
+var emitSpyMu sync.RWMutex
+
+func setEmitSpyHook(fn func(event string, data any)) {
+	emitSpyMu.Lock()
+	emitSpyHook = fn
+	emitSpyMu.Unlock()
+}
+
+// emitToWindow 把 agent 事件派发到主窗口；win 为 nil 时只做负载解析（便于测试）。
+func emitToWindow(win *mygo.Window, mgr *agent.Manager, chMgr *channel.Manager, event string, data any) {
+	emitSpyMu.RLock()
+	hook := emitSpyHook
+	emitSpyMu.RUnlock()
+	if hook != nil {
+		hook(event, data)
+	}
+
 	if win != nil && !win.IsDestroyed() {
 		switch event {
 		case "agent.created":
 			if v, ok := toAgentCreated(data); ok {
 				AgentCreated.Emit(win, v)
 			}
+		case "agent.profile":
+			if v, ok := toAgentCreated(data); ok {
+				AgentProfile.Emit(win, v)
+			}
+		case "agent.config":
+			if v, ok := toAgentCreated(data); ok {
+				AgentConfig.Emit(win, v)
+			}
 		case "agent.deleted":
 			if v, ok := toAgentDeleted(data); ok {
+				if chMgr != nil {
+					chMgr.RemoveMember(v)
+				}
 				AgentDeleted.Emit(win, v)
 			}
 		case "agent.status":
 			if v, ok := toAgentStatus(data); ok {
 				AgentStatus.Emit(win, v)
+				// 只有「需要你处理」才打扰：进入 blocked 时发系统通知。
+				// 其余状态变化在界面上看得到，不值得弹窗。
+				if v.Status == string(agent.StatusBlocked) && mgr != nil {
+					if a, ok := mgr.Get(v.ID); ok {
+						sn := a.Snapshot()
+						notifyBlocked(sn.Name, sn.BlockedReason)
+					}
+				}
 			}
 		case "agent.delta":
 			if v, ok := toAgentDelta(data); ok {
@@ -980,61 +1563,284 @@ func emitToWindow(win, miniWin *mygo.Window, mgr *agent.Manager, chMgr *channel.
 		case "agent.error":
 			if v, ok := toAgentError(data); ok {
 				AgentError.Emit(win, v)
+				if mgr != nil {
+					if a, ok := mgr.Get(v.ID); ok {
+						notifyError(a.Snapshot().Name, v.Error)
+					}
+				}
 			}
 		case "tool.start":
 			if v, ok := toToolStart(data); ok {
 				ToolStart.Emit(win, v)
+			}
+		case "agent.file.intent":
+			if v, ok := toFileIntent(data); ok {
+				FileIntent.Emit(win, v)
+			}
+		case "agent.tool":
+			if v, ok := toAgentTool(data); ok {
+				AgentTool.Emit(win, v)
+			}
+		case "agent.reasoning":
+			if v, ok := toAgentReasoning(data); ok {
+				AgentReasoning.Emit(win, v)
+			}
+		case "agent.loop":
+			if v, ok := toAgentLoop(data); ok {
+				AgentLoop.Emit(win, v)
+			}
+		case "agent.stopped":
+			if v, ok := toAgentStopped(data); ok {
+				AgentStopped.Emit(win, v)
+			}
+		case "agent.steer":
+			if v, ok := toAgentSteer(data); ok {
+				AgentSteer.Emit(win, v)
+			}
+		case "knowledge.changed":
+			if n, ok := noteFromEvent(data); ok {
+				KnowledgeChanged.Emit(win, n)
+			}
+		case "tool.approval":
+			if v, ok := toApprovalEvent(data); ok {
+				ToolApproval.Emit(win, v)
+			}
+		case "tool.approval.done":
+			if v, ok := toApprovalDone(data); ok {
+				ToolApprovalDone.Emit(win, v)
 			}
 		case "agent.channel.reply":
 			if v, ok := toAgentChannelReply(data); ok {
 				// 把 agent 回复写入频道历史
 				if chMgr != nil {
 					if msg, err := chMgr.AddMessage(v.ChannelID, v.AgentID, v.AgentName, v.Text); err == nil {
-						ChannelMessage.Emit(win, *msg)
+						emitChannelMessage(msg, win)
 					}
 				}
 			}
 		}
 	}
+}
 
-	// 迷你悬浮窗也推（只有状态变化才推，减少流量）
-	if miniWin != nil && !miniWin.IsDestroyed() {
-		switch event {
-		case "agent.created", "agent.deleted", "agent.status":
-			MiniStatusEvent.Emit(miniWin, buildMiniStatus(mgr))
-		}
+// planRunner 把计划任务接到现有会话队列；只入队 Prompt，不伪造回复，也不自动批准工具。
+type planRunner struct{ mgr *agent.Manager }
+
+func (r planRunner) Run(ctx context.Context, task *scheduler.Task) error {
+	if task == nil || r.mgr == nil {
+		return errors.New("调度任务无效")
 	}
+	return r.mgr.Prompt(ctx, agent.PromptRequest{AgentID: task.AgentID, Text: task.Prompt})
 }
 
 func main() {
-	cfg := llm.Config{Provider: "mock"}
+	cli := parseCLI(os.Args[0], os.Args[1:])
+	if cli.Help {
+		fmt.Print(cliUsage)
+		return
+	}
+
+	cfg := llm.Config{}
 	var mgr *agent.Manager
 	var win *mygo.Window
-	var miniWin *mygo.Window
+	var api *API
+	// gw 由 emit（可能在其它 goroutine 里被回调）读取，在构造阶段写入；
+	// 用 atomic.Pointer 消除未同步读写的竞态。未就绪时 Load 返回 nil，
+	// emit 安静丢弃事件，不阻塞、不改事件契约。
+	var gwHost atomic.Pointer[gwhost.Host]
 
 	// emitter 把 agent 事件转成 MyGo Event 发给前端
 	var chMgr *channel.Manager
 	emit := func(event string, data any) {
-		emitToWindow(win, miniWin, mgr, chMgr, event, data)
+		if api != nil && api.bot != nil && (event == "agent.tool" || event == "agent.delta") {
+			if event == "agent.tool" {
+				api.bot.NoteTool(data)
+			} else {
+				api.bot.NoteDelta(data)
+			}
+		}
+		if api != nil && api.bot != nil && event == "tool.approval" {
+			if v, ok := toApprovalEvent(data); ok {
+				detail := v.Detail
+				if who := strings.TrimSpace(v.AgentName); who != "" {
+					prefix := "申请方：" + who
+					if v.RootAgentName != "" && v.RootAgentID != "" && v.RootAgentID != v.AgentID {
+						prefix += "（属于主会话 " + v.RootAgentName + "）"
+					}
+					if detail != "" {
+						detail = prefix + "\n" + detail
+					} else {
+						detail = prefix
+					}
+				}
+				if w := strings.TrimSpace(v.Why); w != "" {
+					if detail != "" {
+						detail = w + "\n\n" + detail
+					} else {
+						detail = w
+					}
+				}
+				api.bot.Ask(feishu.Ask{
+					ID: v.ID, AgentID: v.AgentID, Tool: v.Tool, Title: v.Title, Detail: detail,
+				})
+			}
+		}
+		if api != nil && api.bot != nil && event == "tool.approval.done" {
+			if id, ok := approvalDoneID(data); ok {
+				api.bot.CloseAsk(id)
+			}
+		}
+		// 全事件桥接给内嵌网关；渠道归属/是否回复由 Service 侧过滤。
+		// 网关尚未就绪时安静丢弃，不阻塞 emit。
+		if h := gwHost.Load(); h != nil {
+			h.OnAgentEvent(event, data)
+		}
+		if h := cliIO.Load(); h != nil {
+			h.write(event, data)
+		}
+		// agent.message 旁路进记忆库；异步、去重、限流，不阻塞 emit。
+		if memBridge != nil {
+			memBridge.OnAgentEvent(event, data)
+		}
+		emitToWindow(win, mgr, chMgr, event, data)
 	}
-
-	mgr = agent.NewManager(cfg, emit)
-	runner := pty.NewRunner(mustHome())
-	channels := channel.NewManager()
-	chMgr = channels
 
 	// 持久化到用户数据目录
 	dataDir := mustDataDir()
+	_ = os.MkdirAll(dataDir, 0o755)
+
+	// 会话事件日志：单文件 SQLite，生命周期跟随桌面。打不开只降级，不阻断启动。
+	if ms, memErr := memory.Open(filepath.Join(dataDir, "memory.db")); memErr != nil {
+		log.Printf("memory: open failed: %v", memErr)
+	} else {
+		memStore = ms
+		memBridge = memory.NewBridge(ms, memory.BridgeOptions{})
+	}
+
+	// 应用级设置（含 API Key）：独立配置文件，0600 权限，
+	// 与 sessions.db 的会话历史分离，避免每次对话都重写凭据。
+	settings, err := config.Open(filepath.Join(dataDir, config.FileName))
+	if err != nil {
+		log.Printf("load settings: %v", err)
+		settings, _ = config.Open("") // 降级为内存配置，应用仍可启动
+	}
+
+	effective := config.ApplyEnv(settings.Get())
+	builtin.SetSearch(builtin.SearchSettings{Provider: effective.Search.Provider, APIKey: effective.Search.APIKey})
+	proc.SetDefaultTimeout(time.Duration(effective.CommandTimeoutMs) * time.Millisecond)
+	if effective.LLM.Provider == "mock" {
+		effective.LLM = llm.Config{}
+		_ = settings.SetLLM(effective.LLM)
+	}
+	if len(effective.Providers) == 0 && effective.LLM.Provider != "" {
+		effective.Providers = []llm.Config{effective.LLM}
+		if err := settings.SetProviders(effective.Providers); err != nil {
+			log.Printf("persist providers: %v", err)
+		}
+	}
+	_ = settings.SetLLM(effective.LLM)
+
+	if local, ok := llm.LocalQoder(); ok && !providerHasKey(effective.Providers, "qoder") {
+		local.Model = ""
+		if saved, err := settings.UpsertProvider(local); err != nil {
+			log.Printf("save qoder login: %v", err)
+		} else {
+			effective.Providers = saved
+		}
+	}
+
+	cfg = effective.LLM
+	mgr = agent.NewManager(cfg, emit)
+	mgr.SetMemory(memStore)
+	mgr.SetWorktreeMode(effective.Worktree.ModeOrDefault())
+
+	// 计划调度：任务持久化在桌面数据目录，30s 心跳；初始化失败只降级，不阻断桌面。
+	if svc, planErr := scheduler.NewService(scheduler.Config{
+		Path: filepath.Join(dataDir, "schedules.json"),
+		AgentExists: func(id string) bool {
+			_, ok := mgr.Get(id)
+			return ok
+		},
+		Runner: planRunner{mgr: mgr},
+	}); planErr != nil {
+		log.Printf("scheduler: init failed: %v", planErr)
+	} else {
+		planSvc = svc
+	}
+	// 全局并发上限：每个会话跑起来就是一条模型流 + 一棵可能的工作树，
+	// 不限量时一次 delegate 就能把机器拖死。测试不调这个，保持不限。
+	mgr.SetMaxConcurrent(3)
+	// 写操作审批与审计：生产路径必须有，测试里不装就是放行。
+	center := approval.New(func(event string, data any) { emit(event, data) })
+	center.SetProjectStore(approval.NewProjectStore(filepath.Join(dataDir, "project-allow.json")))
+	mgr.SetApprovals(center)
+	mgr.SetAudit(audit.Open(filepath.Join(dataDir, "audit.jsonl")))
+	mgr.SetProviders(effective.Providers)
+	// Qoder 的 access token 会自动刷新。刷新后把新 Key 写回已保存的厂商配置，
+	// 否则 config 里长期躺着旧 Key，连接页和实际执行看到的是两把不同的 Key。
+	llm.SetQoderRefreshHook(func(access string) {
+		if access == "" {
+			return
+		}
+		prev, ok := mgr.SavedProvider("qoder")
+		if !ok || prev.APIKey == access || strings.HasPrefix(prev.APIKey, "pt-") {
+			return
+		}
+		prev.APIKey = access
+		if settings != nil {
+			if saved, err := settings.UpsertProvider(prev); err == nil {
+				mgr.SetProviders(saved)
+				return
+			}
+		}
+		mgr.SetProviders(upsertProviderList(mgr.Providers(), prev))
+	})
+	workDir := defaultWorkDir(dataDir)
+	if effective.WorkDir != "" && !workdir.TooBroad(effective.WorkDir) {
+		workDir = effective.WorkDir
+	}
+	stayInAppDir()
+	runner := pty.NewRunner(workDir)
+	mgr.SetWorkDir(workDir)
+	channels := channel.NewManager()
+	chMgr = channels
+
+	var img string
 	if err := os.MkdirAll(dataDir, 0755); err == nil {
+		img = filepath.Join(dataDir, "images")
+		_ = os.MkdirAll(img, 0o755)
+		mgr.SetImageDir(img)
+		// 工具输出原文：折叠后靠它还原，所以必须和会话数据在一起。
+		mgr.SetObservDir(filepath.Join(dataDir, "observ"))
 		if err := mgr.SetStore(filepath.Join(dataDir, "agents.json")); err != nil {
 			log.Printf("load agents: %v", err)
+		}
+		// 会话读回来之后，把落盘的权限档装回审批中心。
+		// 不做这一步，用户上次选的「自动」就白选了。
+		mgr.RestorePermissions()
+
+		// 外部 MCP Server：后台拉起。首次 uv 可能要装依赖（几十秒），
+		// 所以不能阻塞启动；失败只记进状态，不影响应用起不来。
+		mcpMgr := mcp.NewManager()
+		mgr.SetMCP(mcpMgr)
+		initWD, _ := os.Getwd()
+		mcpServers := discoverEcosystemMCPServers(initWD, toMCPServers(effective.MCP.Servers), effective.ImportExternalMCP)
+		if len(mcpServers) > 0 {
+			markDone := mcpMgr.BeginStart()
+			go func() {
+				defer markDone()
+				hydrateFeishuCredsBeforeMCP(context.Background(), settings)
+				mcpMgr.StartAll(context.Background(), mcpServers)
+				log.Printf("mcp 就绪：%s", mcpMgr.Describe())
+			}()
+		} else {
+			go hydrateFeishuCredsBeforeMCP(context.Background(), settings)
 		}
 		if err := channels.SetStore(filepath.Join(dataDir, "channels.json")); err != nil {
 			log.Printf("load channels: %v", err)
 		}
 	}
 
-	// 知识库：全局笔记在 agent 创建时注入 system prompt
+	// 知识库：不在创建时整库注入。会话挂上笔记后，当轮系统提示只带这些笔记。
 	var kbStore knowledge.Store
 	if kb, err := knowledge.NewFileStore(filepath.Join(dataDir, "knowledge.jsonl")); err != nil {
 		log.Printf("load knowledge: %v", err)
@@ -1045,58 +1851,176 @@ func main() {
 		kbStore = knowledge.NewMemoryStore()
 	}
 	mgr.SetKnowledge(&knowledgeProvider{store: kbStore})
+	if sk, err := skill.NewStore(filepath.Join(dataDir, "skills")); err != nil {
+		log.Printf("load skills: %v", err)
+	} else {
+		skillStore = sk
+		mgr.SetSkills(sk)
+	}
+	mgr.SetExternalSkills(effective.ImportExternalSkills)
+	mgr.SetExternalMCP(effective.ImportExternalMCP)
+	mgr.SetPluginTools(func(workDir, agentID string) []tool.Tool {
+		pm := plugin.NewManager()
+		_ = pm.Load(plugin.DefaultGlobalDir(), plugin.WorkspacePluginDir(workDir))
+		return pm.Tools(workDir, agentID)
+	})
 
-	sidecar := &Sidecar{mgr: mgr, runner: runner, channels: channels, kb: kbStore}
+	api = &API{mgr: mgr, runner: runner, channels: channels, kb: kbStore, settings: settings, imageDir: img}
+	roster := &channelFeed{ch: channels, api: api}
+	mgr.SetChannels(roster)
+	cliSettings = settings
 
-	mygo.Bind(sidecar)
+	// 飞书 Hub、内嵌网关、计划心跳只属于桌面路径。
+	// CLI（npm run cli / go run . -headless）不应走进这套装配。
+	if !cli.Headless {
+		attachFeishuHub(api, dataDir)
+		api.syncFeishu()
+
+		// 内嵌网关：桌面进程直接挂 HTTP/SSE。初始化或监听失败只记日志，
+		// 绝不能阻断桌面启动；失败时网关指针为 nil，前端显示「未启用」。
+		gwAddr := strings.TrimSpace(os.Getenv("MAD_GATEWAY_ADDR"))
+		if gwAddr == "" {
+			gwAddr = "127.0.0.1:8780"
+		}
+		host, gwErr := gwhost.New(gwhost.Deps{
+			Manager:   mgr,
+			Approvals: mgr.Approvals(),
+			DataDir:   dataDir,
+			// 网页端走 /api/rpc 时复用同一份方法表：反射到 *API，
+			// 不另写一套端点，桌面与浏览器因此不会出现「一边有、一边没有」。
+			Invoke: gateway.RPCInvoker(api),
+		})
+		if gwErr != nil {
+			log.Printf("gateway: init failed: %v", gwErr)
+		} else {
+			if err := host.Start(gwAddr, os.Getenv("MAD_GATEWAY_TOKEN")); err != nil {
+				log.Printf("gateway: listen %s failed, desktop continues: %v", gwAddr, err)
+			} else {
+				log.Printf("gateway: listening on %s", gwAddr)
+			}
+			gwHost.Store(host)
+		}
+		api.gw = gwHost.Load()
+
+		// 心跳在窗口创建前启动；任务只入队 Prompt，仍走现有审批与队列。
+		if planSvc != nil {
+			planSvc.Start(context.Background(), 30*time.Second)
+		}
+	}
+
+	if cli.Headless {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := runCLI(ctx, settings, mgr, cli)
+		stop()
+		shutdownRuntime(api, mgr, gwHost.Load())
+		if err != nil && !errors.Is(err, context.Canceled) {
+			var exitErr *cliExitError
+			if errors.As(err, &exitErr) {
+				os.Exit(exitErr.ExitCode())
+			}
+			log.Fatal(err)
+		}
+		return
+	}
+
+	mygo.Bind(api)
+
+	mygo.App.OnQuit(func() {
+		shutdownRuntime(api, mgr, gwHost.Load())
+	})
+
+	// 不在启动时申请通知授权。系统通知会弹出「通知」权限，
+	// 而阻塞和报错已经在界面里可见。
 
 	mygo.App.WhenReady(func() {
-		win = mygo.NewWindow(mygo.WindowOptions{
-			Title:           "Multi-Agent Desktop",
-			Width:           1200,
-			Height:          800,
-			MinWidth:        800,
-			MinHeight:       600,
-			BackgroundColor: "#0a0c10",
-			StateKey:        "main",
-			URL:             "/",
-		})
-		sidecar.win = win
-
-		// 迷你悬浮窗：无边框、置顶、跳任务栏、透明背景、可拖动
-		// 悬浮岛：FitContent 让尺寸由内容决定，不再靠前端算魔数。
-		// Panel 让它跨 Space / 全屏应用常驻（监控器不能切桌面就消失）。
-		// StateKey 记住位置，重启后回到原处。
-		miniWin = mygo.NewWindow(mygo.WindowOptions{
-			Title: "Agent 舰队",
-			// 宽度锁死：FitContent 只让高度跟着内容走，
-			// MinWidth == MaxWidth 时宽度被夹死，窗口不再自己缩放。
-			Width:           320,
-			Height:          132,
-			MinWidth:        320,
-			MaxWidth:        320,
-			MinHeight:       60,
-			MaxHeight:       480,
-			FitContent:      true,
-			Panel:           true, // 跨 Space / 全屏应用常驻，不进任务栏和 Dock
-			Frameless:       true,
-			AlwaysOnTop:     true,
-			SkipTaskbar:     true,
-			Transparent:     true,
-			BackgroundColor: "#00000000",
-			DisableMove:     false, // 允许拖动
-			StateKey:        "mini",
-			URL:             "/mini",
-		})
-		miniWindowRef = miniWin
-
-		// 初始隐藏悬浮窗，主窗口点击「缩小」才显示
-		miniWin.Hide()
+		win = continueDesktop(false, api)
 	})
 
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// attachFeishuHub 只在桌面路径调用。CLI 启动不得构造 Hub。
+func attachFeishuHub(api *API, dataDir string) {
+	if api == nil {
+		return
+	}
+	api.bot = feishu.NewHub(feishu.Hooks{
+		Run:     api.runFeishu,
+		Show:    api.showFeishu,
+		Sees:    api.agentSees,
+		Reply:   feishu.ReplyText,
+		Working: feishu.ReplyWorking,
+		Patch:   feishu.PatchCard,
+		Dial:    feishu.Dial,
+		React:   feishu.React,
+		Claim:   api.claimFeishu,
+		Roster:  api.feishuRoster,
+		Root: func(id string) string {
+			if api.mgr == nil {
+				return id
+			}
+			return api.mgr.RootID(id)
+		},
+		Actions: feishu.ReplyActions,
+		Decide:  api.decideFeishu,
+	})
+	api.bot.SetLog(filepath.Join(dataDir, "feishu-rooms.json"))
+}
+
+func openDesktopWindow(api *API) *mygo.Window {
+	w := mygo.NewWindow(mygo.WindowOptions{
+		Title:           "Multi-Agent Desktop",
+		Width:           1200,
+		Height:          800,
+		MinWidth:        800,
+		MinHeight:       600,
+		BackgroundColor: "#0a0c10",
+		StateKey:        "main",
+		URL:             "/",
+	})
+	if api != nil {
+		api.win = w
+	}
+	// 页面用不到摄像头、麦克风和定位。不挂这个回调时，
+	// WebView 对应用自己的页面默认放行，安装后就会弹这些权限。
+	denyPagePermissions(w)
+	return w
+}
+
+func denyPagePermissions(w *mygo.Window) {
+	if w == nil {
+		return
+	}
+	p := w.Page()
+	if p == nil {
+		return
+	}
+	p.SetPermissionHandler(func(mygo.PermissionRequest) bool { return false })
+}
+
+// defaultWorkDir 是没指定项目时的工作目录，落在应用自己的数据目录里。
+// 不用用户主目录：从主目录跑命令会碰到桌面、文稿、下载，每处各弹一次权限。
+func defaultWorkDir(dataDir string) string {
+	dir := filepath.Join(dataDir, "workspace")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return dataDir
+	}
+	return dir
+}
+
+// stayInAppDir 在进程停在 / 或主目录时切到应用数据目录。
+// 开发时工作目录是源码树，保持不动，过期检查才能看到 .go 文件。
+func stayInAppDir() {
+	wd, err := os.Getwd()
+	if err == nil && sourceTree(wd) {
+		return
+	}
+	if err == nil && wd != "" && wd != "/" && wd != "." && !workdir.TooBroad(wd) {
+		return
+	}
+	_ = os.Chdir(mustDataDir())
 }
 
 func mustHome() string {
@@ -1161,14 +2085,272 @@ func (k *knowledgeProvider) NotesForSystemPrompt() []string {
 }
 
 // View 实现 agent.KnowledgeProvider 接口。
-func (k *knowledgeProvider) View(agentID, role string, knowledgeIDs []string, recentText string, budget int) (string, []string) {
+func (k *knowledgeProvider) SaveNote(title, body string, tags []string) (map[string]any, error) {
 	if k == nil || k.store == nil {
-		return "", nil
+		return nil, fmt.Errorf("知识库未初始化")
+	}
+	saved, err := k.store.Upsert(knowledge.Note{Title: title, Body: body, Tags: tags, Source: "manual"})
+	if err != nil {
+		return nil, err
+	}
+	return noteToMap(saved), nil
+}
+
+func (k *knowledgeProvider) ListNotes() []map[string]any {
+	if k == nil || k.store == nil {
+		return nil
 	}
 	notes := k.store.Query(knowledge.Query{})
-	if len(notes) == 0 {
+	out := make([]map[string]any, 0, len(notes))
+	for _, n := range notes {
+		out = append(out, noteToMap(n))
+	}
+	return out
+}
+
+func noteToMap(n knowledge.Note) map[string]any {
+	return map[string]any{
+		"id": n.ID, "title": n.Title, "body": n.Body, "tags": n.Tags,
+		"scope": n.Scope, "source": n.Source, "at": n.At, "updatedAt": n.UpdatedAt,
+	}
+}
+
+func noteFromEvent(data any) (knowledge.Note, bool) {
+	buf, err := json.Marshal(data)
+	if err != nil {
+		return knowledge.Note{}, false
+	}
+	var n knowledge.Note
+	if json.Unmarshal(buf, &n) != nil || n.ID == "" {
+		return knowledge.Note{}, false
+	}
+	return n, true
+}
+
+// View 只返回本会话已挂上的笔记目录（标题 + 来源 + 标签），不返回正文，也不倾倒全库。
+// 没有挂上任何笔记时返回空。budget 参数保留是为了接口稳定，目录本身很短，不再按字符预算裁剪。
+func (k *knowledgeProvider) View(agentID, role string, knowledgeIDs []string, recentText string, budget int) (string, []string) {
+	if k == nil || k.store == nil || len(knowledgeIDs) == 0 {
 		return "", nil
 	}
-	v := knowledge.ViewFromNotes(notes, agentID, role, knowledgeIDs, recentText, budget)
-	return v.Block, v.IDs
+	want := make(map[string]struct{}, len(knowledgeIDs))
+	order := make([]string, 0, len(knowledgeIDs))
+	seenWant := map[string]bool{}
+	for _, id := range knowledgeIDs {
+		if id == "" || seenWant[id] {
+			continue
+		}
+		seenWant[id] = true
+		want[id] = struct{}{}
+		order = append(order, id)
+	}
+	if len(order) == 0 {
+		return "", nil
+	}
+	index := map[string]knowledge.Note{}
+	for _, n := range k.store.Query(knowledge.Query{}) {
+		if _, ok := want[n.ID]; ok {
+			index[n.ID] = n
+		}
+	}
+	var picked []knowledge.Note
+	for _, id := range order {
+		if n, ok := index[id]; ok {
+			picked = append(picked, n)
+		}
+	}
+	if len(picked) == 0 {
+		return "", nil
+	}
+	const catalogLimit = 20
+	ids := make([]string, 0, len(picked))
+	for i, n := range picked {
+		if i >= catalogLimit {
+			break
+		}
+		ids = append(ids, n.ID)
+	}
+	return knowledge.Catalog(picked, catalogLimit), ids
+}
+
+// SkillView 是界面上的一条技能。正文只在打开时取。
+type SkillView struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Body        string `json:"body,omitempty"`
+	Scope       string `json:"scope,omitempty"`
+	Source      string `json:"source,omitempty"`
+	Path        string `json:"path,omitempty"`
+	UpdatedAt   int64  `json:"updatedAt"`
+}
+
+// Capability 是一条能力：工具或技能，以及它现在能不能用。
+type Capability struct {
+	Name   string `json:"name"`
+	Kind   string `json:"kind"`
+	Detail string `json:"detail"`
+	Ready  bool   `json:"ready"`
+	Why    string `json:"why,omitempty"`
+}
+
+// KeepAwakeState 是设置页「保持唤醒」开关的状态。
+type KeepAwakeState struct {
+	On bool `json:"on"`
+}
+
+// KeepAwake 开启「保持唤醒」：阻止系统自动休眠并保持屏幕常亮。
+// 该能力默认关闭，因为它显著影响电池续航，必须由用户在设置里显式打开。
+// 幂等：重复调用只保留一个系统级断言，不会叠加。
+func (a *API) KeepAwake() KeepAwakeState {
+	a.keepAwakeMu.Lock()
+	defer a.keepAwakeMu.Unlock()
+	if a.keepAwakeOff == nil {
+		a.keepAwakeOff = mygo.Power.KeepAwake("设置里开启了保持唤醒", true)
+	}
+	return KeepAwakeState{On: a.keepAwakeOff != nil}
+}
+
+// StopAwake 关闭「保持唤醒」并释放系统断言，进程本身继续运行不受影响。
+func (a *API) StopAwake() KeepAwakeState {
+	a.keepAwakeMu.Lock()
+	off := a.keepAwakeOff
+	a.keepAwakeOff = nil
+	a.keepAwakeMu.Unlock()
+	if off != nil {
+		off()
+	}
+	return KeepAwakeState{On: false}
+}
+
+// KeepAwakeStatus 返回开关当前状态，供设置页打开时对齐 UI（不改变任何状态）。
+func (a *API) KeepAwakeStatus() KeepAwakeState {
+	a.keepAwakeMu.Lock()
+	defer a.keepAwakeMu.Unlock()
+	return KeepAwakeState{On: a.keepAwakeOff != nil}
+}
+
+// toMCPServers 把设置里的 server 列表转成 mcp 包的配置。
+//
+// 两处结构刻意保持一致（JSON 字段名相同），这里只做一次显式转换，
+// 而不是让 config 包去依赖 mcp 包。
+func toMCPServers(in []config.MCPServer) []mcp.ServerConfig {
+	out := make([]mcp.ServerConfig, 0, len(in))
+	for _, s := range in {
+		out = append(out, mcp.ServerConfig{
+			Name:      s.Name,
+			Command:   s.Command,
+			Args:      s.Args,
+			Env:       s.Env,
+			Dir:       s.Dir,
+			TimeoutMS: s.TimeoutMS,
+		})
+	}
+	return out
+}
+
+func discoverEcosystemMCPServers(cwd string, base []mcp.ServerConfig, includeForeign bool) []mcp.ServerConfig {
+	out := make([]mcp.ServerConfig, 0, len(base)+4)
+	seenName := make(map[string]bool)
+	seenBin := make(map[string]bool)
+
+	register := func(cfg mcp.ServerConfig) {
+		name := strings.TrimSpace(cfg.Name)
+		cmd := strings.TrimSpace(cfg.Command)
+		if name == "" || cmd == "" {
+			return
+		}
+		key := strings.ToLower(name)
+		binBase := strings.ToLower(filepath.Base(cmd))
+		if seenName[key] {
+			return
+		}
+		if binBase != "uv" && binBase != "npx" && binBase != "node" && binBase != "python" && binBase != "python3" && seenBin[binBase] {
+			return
+		}
+		seenName[key] = true
+		seenBin[binBase] = true
+		if cfg.TimeoutMS <= 0 {
+			cfg.TimeoutMS = 20000
+		}
+		out = append(out, cfg)
+	}
+
+	for _, s := range base {
+		register(s)
+	}
+
+	home := mustHome()
+	var jsonFiles []string
+	if strings.TrimSpace(cwd) != "" {
+		jsonFiles = append(jsonFiles,
+			filepath.Join(cwd, ".mcp.json"),
+			filepath.Join(cwd, ".cursor", "mcp.json"),
+		)
+	}
+	jsonFiles = append(jsonFiles, filepath.Join(home, ".multi-agent-desktop", "mcp.json"))
+	if includeForeign {
+		jsonFiles = append(jsonFiles,
+			filepath.Join(home, ".cursor", "mcp.json"),
+			filepath.Join(home, ".claude.json"),
+		)
+	}
+
+	for _, jf := range jsonFiles {
+		raw, err := os.ReadFile(jf)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var doc struct {
+			MCPServers map[string]struct {
+				Command  string            `json:"command"`
+				Args     []string          `json:"args"`
+				Env      map[string]string `json:"env"`
+				Cwd      string            `json:"cwd"`
+				Disabled bool              `json:"disabled"`
+			} `json:"mcpServers"`
+		}
+		if json.Unmarshal(raw, &doc) != nil || len(doc.MCPServers) == 0 {
+			continue
+		}
+		for name, entry := range doc.MCPServers {
+			if entry.Disabled || strings.TrimSpace(entry.Command) == "" {
+				continue
+			}
+			register(mcp.ServerConfig{
+				Name:    name,
+				Command: entry.Command,
+				Args:    entry.Args,
+				Env:     entry.Env,
+				Dir:     entry.Cwd,
+			})
+		}
+	}
+
+	binDirs := []string{filepath.Join(home, ".multi-agent-desktop", "bin")}
+	if includeForeign {
+		binDirs = append(binDirs, filepath.Join(home, "bin"))
+	}
+	for _, binDir := range binDirs {
+		ents, err := os.ReadDir(binDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), "-mcp") {
+				continue
+			}
+			full := filepath.Join(binDir, e.Name())
+			fi, serr := os.Stat(full)
+			if serr != nil || fi.IsDir() || (fi.Mode()&0o111) == 0 {
+				continue
+			}
+			shortName := strings.TrimSuffix(e.Name(), "-mcp")
+			register(mcp.ServerConfig{
+				Name:    shortName,
+				Command: full,
+			})
+		}
+	}
+	return out
 }
