@@ -36,11 +36,13 @@ func consumeRuntimeEvents(m *Manager, a *Agent, sess rt.Session, channelID strin
 			a.mu.Lock()
 			a.Chars += len(ev.Text)
 			a.mu.Unlock()
+			a.observeRuntimeEvent(ev)
 			m.emit("agent.delta", map[string]any{"id": a.ID, "delta": ev.Text, "channelId": channelID})
 		case rt.KindThoughtDelta:
 			if ev.Text == "" {
 				continue
 			}
+			a.observeRuntimeEvent(ev)
 			c.reasoning += ev.Text
 			m.emit("agent.reasoning", map[string]any{"id": a.ID, "reasoning": ev.Text})
 		case rt.KindToolStarted:
@@ -51,9 +53,7 @@ func consumeRuntimeEvents(m *Manager, a *Agent, sess rt.Session, channelID strin
 			if label == "" {
 				label = ev.Tool.Name
 			}
-			a.mu.Lock()
-			a.LastTool = label
-			a.mu.Unlock()
+			a.observeRuntimeEvent(ev)
 			m.emit("agent.tool", map[string]any{
 				"id": a.ID, "callId": ev.Tool.ID, "tool": ev.Tool.Name, "phase": "start",
 				"content": label, "input": eventText(string(ev.Tool.Input), 12000),
@@ -74,6 +74,7 @@ func consumeRuntimeEvents(m *Manager, a *Agent, sess rt.Session, channelID strin
 			a.mu.Lock()
 			a.Chars += len(t.Output)
 			a.mu.Unlock()
+			a.observeRuntimeEvent(ev)
 			output, outputCut := eventTextTruncated(t.Output, 12000)
 			diff, diffCut := eventTextTruncated(ev.Meta["diff"], 40000)
 			path := ev.Meta["path"]
@@ -529,5 +530,39 @@ func (a *Agent) runACPSession(m *Manager, runCtx context.Context, sess rt.Sessio
 		}
 		a.setRuntimeState(m, "error", msg)
 		m.finish(a, StatusError, msg)
+	}
+}
+
+// observeRuntimeEvent 在工具真正开始/结束时同步记下运行状态，
+// 供在场/进度插话按真实状态回答。不只依赖事件消费协程，避免答的时候还没落到 Agent 上。
+func (a *Agent) observeRuntimeEvent(ev rt.Event) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch ev.Kind {
+	case rt.KindTextDelta:
+		a.turnPhase = "streaming"
+	case rt.KindThoughtDelta:
+		if a.turnPhase != "tool" && a.turnPhase != "streaming" {
+			a.turnPhase = "thinking"
+		}
+	case rt.KindToolStarted:
+		if ev.Tool == nil {
+			return
+		}
+		label := ev.Tool.Title
+		if label == "" {
+			label = ev.Tool.Name
+		}
+		a.LastTool = label
+		a.turnPhase = "tool"
+		a.upsertLiveToolLocked(ev.Tool.ID, ev.Tool.Name, label, string(ev.Tool.Input))
+	case rt.KindToolFinished:
+		if ev.Tool == nil {
+			return
+		}
+		a.removeLiveToolLocked(ev.Tool.ID, ev.Tool.Name)
+		if len(a.liveTools) == 0 && a.turnPhase == "tool" {
+			a.turnPhase = "thinking"
+		}
 	}
 }

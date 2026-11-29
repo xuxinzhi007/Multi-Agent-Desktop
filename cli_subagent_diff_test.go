@@ -53,7 +53,7 @@ func TestCLIShowsSubAgentEditsInParentTranscript(t *testing.T) {
 	if m.phase != "subagent" {
 		t.Fatalf("子任务还在跑，phase = %q, want subagent", m.phase)
 	}
-	if out := m.cmdAgents(); !strings.Contains(out, "就地修改") {
+	if out := m.cmdAgents(""); !strings.Contains(out, "就地修改") {
 		t.Fatalf("/agents 没标出就地修改：%q", out)
 	}
 }

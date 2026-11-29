@@ -31,6 +31,8 @@ func (m *cliModel) cmdNew(name string) string {
 	m.busy = false
 	m.liveIdx = -1
 	m.thinkIdx = -1
+	m.lastAssistantIdx = -1
+	m.liveWorkAt = -1
 	m.tools = nil
 	m.approvals = m.approvals.Clear()
 	m.lastErr = ""
@@ -48,7 +50,7 @@ func (m *cliModel) cmdResume(arg string) string {
 			return "这个目录还没有会话。用 /new 新建，或先发一条任务。"
 		}
 		var b strings.Builder
-		b.WriteString("会话\n")
+		b.WriteString("主会话（进入子会话用标签或 /agents）\n")
 		for _, a := range list {
 			sn := a.Snapshot()
 			mark := " "
@@ -76,27 +78,9 @@ func (m *cliModel) cmdResume(arg string) string {
 		}
 	}
 	if target == nil {
-		return "没有这个会话：" + arg
+		return "没有这个会话：" + arg + "。进入子会话请用会话标签或 /agents <名字>。"
 	}
-	sn := target.Snapshot()
-	m.agentID = sn.ID
-	m.cells = nil
-	m.tools = nil
-	m.liveIdx = -1
-	m.thinkIdx = -1
-	m.approvals = m.approvals.Clear()
-	m.loadPendingApprovals()
-	note := ""
-	orig := target.EffectiveWorkDir(m.mgr)
-	if orig != "" && !validDir(orig) {
-		note = fmt.Sprintf("（原目录 %s 已不存在，回退到 %s）", orig, shortPath(m.cwd))
-		if m.cwd != "" {
-			_ = m.mgr.SetAgentWorkDir(sn.ID, m.cwd)
-		}
-	}
-	ensureAgentModelReady(m.mgr, target)
-	m.syncAgentState(target, false)
-	return "切到 " + sn.Name + "  " + sn.ID + "（" + shortPath(m.cwd) + "）" + note
+	return m.switchToAgent(target)
 }
 
 func (m *cliModel) cmdSession() string {
@@ -464,4 +448,270 @@ func (m *cliModel) openUndoPicker() bool {
 	m.suggest = m.suggest.Close()
 	m.picker = m.picker.Open("undo", "撤回上一轮", items)
 	return true
+}
+
+func (m *cliModel) switchToAgent(target *agent.Agent) string {
+	if target == nil {
+		return "没有这个会话"
+	}
+	sn := target.Snapshot()
+	note := ""
+	orig := target.EffectiveWorkDir(m.mgr)
+	if orig != "" && !validDir(orig) {
+		note = fmt.Sprintf("（原目录 %s 已不存在，回退到 %s）", orig, shortPath(m.cwd))
+		if m.cwd != "" {
+			_ = m.mgr.SetAgentWorkDir(sn.ID, m.cwd)
+		}
+	} else if orig != "" && validDir(orig) {
+		m.cwd = orig
+		if m.mgr != nil {
+			m.mgr.SetWorkDir(orig)
+		}
+	}
+	m.agentID = sn.ID
+	m.cells = nil
+	m.tools = nil
+	m.liveIdx = -1
+	m.thinkIdx = -1
+	m.lastAssistantIdx = -1
+	m.liveWorkAt = -1
+	m.lastErr = ""
+	m.phase = ""
+	m.prepHint = ""
+	m.approvals = m.approvals.Clear()
+	ensureAgentModelReady(m.mgr, target)
+	m.syncAgentState(target, false)
+	m.loadPendingApprovals()
+	st := target.Snapshot().Status
+	m.busy = st == agent.StatusRunning || st == agent.StatusQueued || st == agent.StatusBlocked
+	if m.busy {
+		if started := target.Snapshot().StartedAt; started > 0 {
+			m.turnStart = time.Unix(started, 0)
+		} else {
+			m.turnStart = time.Now()
+		}
+		m.phase = "waiting"
+	} else {
+		m.turnStart = time.Time{}
+	}
+	m.invalidateBannerCache()
+	m.layout()
+	return "切到 " + sn.Name + "  " + sn.ID + "（" + shortPath(m.cwd) + "）" + note
+}
+
+type sessionTab struct {
+	ID     string
+	Name   string
+	Status string
+	Child  bool
+}
+
+func (m *cliModel) conversationRootID() string {
+	if m.mgr == nil || m.agentID == "" {
+		return m.agentID
+	}
+	return m.mgr.RootID(m.agentID)
+}
+
+func (m *cliModel) sessionTabs() []sessionTab {
+	if m.mgr == nil {
+		return nil
+	}
+	mains := cliSessionsInDir(m.mgr, m.cwd)
+	root := m.conversationRootID()
+	var out []sessionTab
+	seen := map[string]bool{}
+	for _, a := range mains {
+		sn := a.Snapshot()
+		out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status)})
+		seen[sn.ID] = true
+		if sn.ID == root {
+			for _, c := range childrenOf(m.mgr, sn.ID) {
+				cs := c.Snapshot()
+				out = append(out, sessionTab{ID: cs.ID, Name: cs.Name, Status: string(cs.Status), Child: true})
+				seen[cs.ID] = true
+			}
+		}
+	}
+	if m.agentID != "" && !seen[m.agentID] {
+		if a, ok := m.mgr.Get(m.agentID); ok {
+			sn := a.Snapshot()
+			out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status), Child: sn.ParentID != ""})
+		}
+	}
+	return out
+}
+
+func childrenOf(mgr *agent.Manager, parentID string) []*agent.Agent {
+	if mgr == nil || parentID == "" {
+		return nil
+	}
+	var out []*agent.Agent
+	for _, a := range mgr.List() {
+		if a.Snapshot().ParentID == parentID {
+			out = append(out, a)
+		}
+	}
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j].Snapshot().CreatedAt < out[i].Snapshot().CreatedAt {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
+}
+
+func (m *cliModel) sessionTabBarHeight() int {
+	if len(m.sessionTabs()) == 0 {
+		return 0
+	}
+	return 1
+}
+
+// childTabPrefix 标出子会话。不用 ↳：在 Windows Terminal 和不少中文字体里看起来像 L，
+// 会把「data-workflow」读成「Ldata-workflow」。前面留空格，避免和下一个名字粘在一起。
+const childTabPrefix = "> "
+
+func (m *cliModel) sessionTabBar() string {
+	tabs := m.sessionTabs()
+	if len(tabs) == 0 || m.width <= 0 {
+		return ""
+	}
+	var styled []string
+	var plainParts []string
+	for _, tab := range tabs {
+		label := strings.TrimSpace(tab.Name)
+		if label == "" {
+			label = tab.ID
+		}
+		if tab.Child {
+			label = childTabPrefix + label
+		}
+		switch tab.Status {
+		case string(agent.StatusRunning), string(agent.StatusQueued), string(agent.StatusBlocked):
+			label += "…"
+		}
+		if tab.ID == m.agentID {
+			label = "[" + label + "]"
+			styled = append(styled, m.theme.Accent.Render(label))
+		} else {
+			styled = append(styled, m.theme.Muted.Render(label))
+		}
+		plainParts = append(plainParts, label)
+	}
+	plain := strings.Join(plainParts, "  ")
+	hintPlain := ""
+	if len(tabs) > 1 {
+		hintPlain = "  Ctrl+PgUp/PgDn 切换"
+	}
+	if clitui.TextWidth(plain+hintPlain) > m.width {
+		return fitWidth(plain, m.width)
+	}
+	out := strings.Join(styled, "  ")
+	if hintPlain != "" {
+		out += m.theme.Muted.Render(hintPlain)
+	}
+	if pad := m.width - clitui.TextWidth(plain+hintPlain); pad > 0 {
+		out += strings.Repeat(" ", pad)
+	}
+	return out
+}
+
+func (m *cliModel) cycleSessionTab(delta int) string {
+	tabs := m.sessionTabs()
+	if len(tabs) == 0 {
+		return "还没有可切换的会话"
+	}
+	if len(tabs) == 1 {
+		return "当前目录只有这一个会话。子会话出现后可用 Ctrl+PgUp/PgDn 切进去。"
+	}
+	idx := 0
+	for i, tab := range tabs {
+		if tab.ID == m.agentID {
+			idx = i
+			break
+		}
+	}
+	n := len(tabs)
+	next := tabs[(idx+delta%n+n)%n]
+	if next.ID == m.agentID {
+		return "已经在这个会话"
+	}
+	a, ok := m.mgr.Get(next.ID)
+	if !ok {
+		return "没有这个会话：" + next.Name
+	}
+	return m.switchToAgent(a)
+}
+
+func (m *cliModel) collaborationAgents() []*agent.Agent {
+	if m.mgr == nil {
+		return nil
+	}
+	root := m.conversationRootID()
+	var out []*agent.Agent
+	if root != "" {
+		if a, ok := m.mgr.Get(root); ok {
+			out = append(out, a)
+		}
+	}
+	if root != "" {
+		out = append(out, childrenOf(m.mgr, root)...)
+	}
+	return out
+}
+
+func (m *cliModel) findCollaborationAgent(arg string, list []*agent.Agent) *agent.Agent {
+	arg = strings.TrimSpace(arg)
+	if arg == "" || m.mgr == nil {
+		return nil
+	}
+	if a, ok := m.mgr.Get(arg); ok {
+		return a
+	}
+	if a, err := m.mgr.FindByName(arg); err == nil {
+		return a
+	}
+	for _, a := range list {
+		sn := a.Snapshot()
+		if sn.ID == arg || sn.Name == arg {
+			return a
+		}
+	}
+	for _, tab := range m.sessionTabs() {
+		if tab.ID == arg || tab.Name == arg {
+			if a, ok := m.mgr.Get(tab.ID); ok {
+				return a
+			}
+		}
+	}
+	var n int
+	if _, err := fmt.Sscanf(arg, "%d", &n); err == nil && n >= 1 && n <= len(list) {
+		return list[n-1]
+	}
+	return nil
+}
+
+func latestBackgroundJobName(mgr *agent.Manager, parentID string) string {
+	if mgr == nil || parentID == "" {
+		return ""
+	}
+	var best *agent.Agent
+	for _, a := range mgr.List() {
+		sn := a.Snapshot()
+		if sn.ParentID != parentID {
+			continue
+		}
+		if !strings.HasPrefix(sn.Name, "后台任务") {
+			continue
+		}
+		if best == nil || sn.CreatedAt >= best.Snapshot().CreatedAt {
+			best = a
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.Snapshot().Name
 }

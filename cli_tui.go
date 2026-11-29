@@ -16,6 +16,7 @@ import (
 
 	"github.com/atotto/clipboard"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/approval"
@@ -93,20 +94,20 @@ func cliSlashCommands() []slashCmd {
 		{Name: "/doctor", Hint: "自检模型连通性、工具链、规则与 MCP/Skills", Group: "模型与权限"},
 		{Name: "/export", Args: "[路径.md]", Hint: "将当前会话导出为 Markdown 文件", Group: "上下文"},
 		{Name: "/new", Args: "[名字]", Hint: "在当前目录新建会话", Group: "会话"},
-		{Name: "/resume", Args: "[名字|ID]", Hint: "列出或切换到已有会话", Group: "会话"},
+		{Name: "/resume", Args: "[名字|ID]", Hint: "列出或切换到已有主会话；进子会话用标签或 /agents", Group: "会话"},
 		{Name: "/name", Args: "<名字>", Hint: "修改当前会话名称", Group: "会话"},
 		{Name: "/model", Args: "[provider/model]", Hint: "交互式切换提供商与模型（同 Ctrl+K）", Group: "模型与权限"},
 		{Name: "/worktree", Args: "[merge|discard] [会话]", Hint: "查看、合回或丢弃显式隔离的 git 工作树", Group: "工作区与代码"},
 		{Name: "/add-dir", Args: "[目录|-|clear]", Hint: "把另一个目录挂进当前会话（额外工作区根）", Group: "工作区与代码"},
 		{Name: "/mode", Args: "[ask|auto|full|readonly|plan]", Hint: "切换审批模式：谨慎 / 自动 / 全部放开 / 只读 / 计划（同 Shift+Tab）", Group: "模型与权限"},
-		{Name: "/agents", Hint: "查看当前主对话协助的子智能体状态", Group: "扩展与协作"},
+		{Name: "/agents", Args: "[名字|ID|序号]", Hint: "查看或进入当前对话的子会话", Group: "扩展与协作"},
 		{Name: "/plugins", Args: "[reload|init <名>]", Hint: "查看、热重载或新建可执行插件", Group: "扩展与协作"},
 		{Name: "/paste", Args: "[图片路径|clear]", Hint: "备用贴图：快捷键到不了时再读剪贴板或指定路径（首选 Ctrl+V / Alt+V）", Group: "工作区与代码"},
 		{Name: "/think", Hint: "展开或折叠思考过程全文（同 Ctrl+T）", Group: "上下文"},
 		{Name: "/tools", Hint: "打开工具与改动详情（同 Ctrl+O）", Group: "扩展与协作"},
 		{Name: "/copy", Args: "[序号]", Hint: "复制最近回复或第 N 段代码", Group: "上下文"},
 		{Name: "/clear", Hint: "清空当前屏幕转录（保留会话）", Group: "会话"},
-		{Name: "/stop", Hint: "停止正在运行的这一轮（同 Esc）", Group: "会话"},
+		{Name: "/stop", Hint: "停止当前正在看的这一轮（同 Esc）", Group: "会话"},
 		{Name: "/quit", Hint: "退出终端", Group: "会话"},
 	}
 }
@@ -129,7 +130,7 @@ func slashHelp(cmds []slashCmd) string {
 		}
 		writeSlashGroup(&b, g, items)
 	}
-	b.WriteString("\n快捷键  Enter 发送 · Shift+Tab 切权限 · Ctrl+K 切模型 · Ctrl+V / Alt+V 贴图 · Ctrl+T 展开思考 · Ctrl+O 工具详情 · Ctrl+C/y 复制选中 · Esc 停止")
+	b.WriteString("\n快捷键  Enter 发送 · Shift+Tab 切权限 · Ctrl+PgUp/PgDn 切换会话标签 · Ctrl+K 切模型 · Ctrl+V / Alt+V 贴图 · Ctrl+T 展开思考 · Ctrl+O 工具详情 · Ctrl+C/y 复制选中 · Esc 停止")
 	return b.String()
 }
 
@@ -201,6 +202,7 @@ type transcriptCell struct {
 	duration   time.Duration
 	started    time.Time
 	done       bool
+	queued     bool // 中途排队、尚未并进当前轮的用户消息，先灰显
 	cacheWidth int
 	cachedView string
 }
@@ -210,53 +212,55 @@ const maxInitialTranscriptMsgs = 120
 var spinFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 type cliModel struct {
-	mgr             *agent.Manager
-	uiPump          *uiPump
-	plugins         *plugin.Manager
-	agentID         string
-	ctx             context.Context
-	theme           clitui.Theme
-	vp              clitui.VScroll
-	input           clitui.Editor
-	suggest         clitui.Suggest
-	picker          clitui.Picker
-	approvals       clitui.ApprovalBar
-	toolModal       clitui.ToolModal
-	cmds            []slashCmd
-	cells           []transcriptCell
-	tools           []clitui.ToolRecord
-	liveIdx         int
-	thinkIdx        int
-	width           int
-	height          int
-	lastRenderW     int
-	busy            bool
-	turnStart       time.Time
-	phase           string // waiting | thinking | tool | streaming
-	round           int
-	prepHint        string
-	compactCancel   context.CancelFunc // /compact 正在后台跑时非空，Esc 用它取消
-	compactAborted  bool               // 用户按了 Esc：结果回来时按「已取消」说，不当成出错
-	expandThink     bool
-	bannerFrame     int
-	spin            int
-	tokensIn        int
-	tokensOut       int
-	cwd             string
-	lastErr         string
-	draftImages     []draftImage
-	nextImageID     int
-	copyNotice      string
-	copyNoticeUntil time.Time
-	ctxStats        agent.ContextStats
-	pathCacheAt     time.Time
-	pathCacheDir    string
-	pathCache       []clitui.SuggestItem
-	starter         string
-	wantModel       string
-	pendingMode     approval.Mode
-	quitArmed       bool
-	quitArmedAt     time.Time
+	mgr              *agent.Manager
+	uiPump           *uiPump
+	plugins          *plugin.Manager
+	agentID          string
+	ctx              context.Context
+	theme            clitui.Theme
+	vp               clitui.VScroll
+	input            clitui.Editor
+	suggest          clitui.Suggest
+	picker           clitui.Picker
+	approvals        clitui.ApprovalBar
+	toolModal        clitui.ToolModal
+	cmds             []slashCmd
+	cells            []transcriptCell
+	tools            []clitui.ToolRecord
+	liveIdx          int
+	thinkIdx         int
+	lastAssistantIdx int
+	liveWorkAt       int // 本轮思考/工具/流式回复这一簇的起点；插话插在它前面
+	width            int
+	height           int
+	lastRenderW      int
+	busy             bool
+	turnStart        time.Time
+	phase            string // waiting | thinking | tool | streaming
+	round            int
+	prepHint         string
+	compactCancel    context.CancelFunc // /compact 正在后台跑时非空，Esc 用它取消
+	compactAborted   bool               // 用户按了 Esc：结果回来时按「已取消」说，不当成出错
+	expandThink      bool
+	bannerFrame      int
+	spin             int
+	tokensIn         int
+	tokensOut        int
+	cwd              string
+	lastErr          string
+	draftImages      []draftImage
+	nextImageID      int
+	copyNotice       string
+	copyNoticeUntil  time.Time
+	ctxStats         agent.ContextStats
+	pathCacheAt      time.Time
+	pathCacheDir     string
+	pathCache        []clitui.SuggestItem
+	starter          string
+	wantModel        string
+	pendingMode      approval.Mode
+	quitArmed        bool
+	quitArmedAt      time.Time
 }
 
 func newCLIModel(ctx context.Context, mgr *agent.Manager, agentID, cwd string, resume bool, wantModel ...string) *cliModel {
@@ -269,24 +273,26 @@ func newCLIModel(ctx context.Context, mgr *agent.Manager, agentID, cwd string, r
 	cmds := buildAllSlashCommands(plugMgr, mgr, cwd)
 	items := slashSuggestItems(cmds)
 	m := &cliModel{
-		mgr:       mgr,
-		uiPump:    &uiPump{},
-		plugins:   plugMgr,
-		agentID:   agentID,
-		ctx:       ctx,
-		theme:     th,
-		vp:        clitui.NewVScroll(80, 18),
-		input:     clitui.NewEditor(80, th),
-		suggest:   clitui.NewSuggest(80, items, th).SetArgItems(slashArgItems(cmds)),
-		picker:    clitui.NewPicker(80, th),
-		approvals: clitui.NewApprovalBar(80, th),
-		toolModal: clitui.NewToolModal(th),
-		cmds:      cmds,
-		liveIdx:   -1,
-		thinkIdx:  -1,
-		width:     80,
-		height:    24,
-		cwd:       cwd,
+		mgr:              mgr,
+		uiPump:           &uiPump{},
+		plugins:          plugMgr,
+		agentID:          agentID,
+		ctx:              ctx,
+		theme:            th,
+		vp:               clitui.NewVScroll(80, 18),
+		input:            clitui.NewEditor(80, th),
+		suggest:          clitui.NewSuggest(80, items, th).SetArgItems(slashArgItems(cmds)),
+		picker:           clitui.NewPicker(80, th),
+		approvals:        clitui.NewApprovalBar(80, th),
+		toolModal:        clitui.NewToolModal(th),
+		cmds:             cmds,
+		liveIdx:          -1,
+		thinkIdx:         -1,
+		lastAssistantIdx: -1,
+		liveWorkAt:       -1,
+		width:            80,
+		height:           24,
+		cwd:              cwd,
 	}
 	m.suggest = m.suggest.SetPathLister(m.workspacePathCandidates)
 
@@ -572,6 +578,182 @@ func (m *cliModel) pushError(text string) {
 	m.rebuildViewport(true)
 }
 
+func isLiveWorkCell(c transcriptCell) bool {
+	switch c.kind {
+	case cellThink, cellTool, cellSubAgent:
+		return true
+	case cellAssistant:
+		return c.role != "插话"
+	default:
+		return false
+	}
+}
+
+func (m *cliModel) trailingLiveWorkStart() int {
+	i := len(m.cells)
+	for i > 0 && isLiveWorkCell(m.cells[i-1]) {
+		i--
+	}
+	return i
+}
+
+func (m *cliModel) conversationInsertAt() int {
+	if m.liveWorkAt >= 0 && m.liveWorkAt <= len(m.cells) {
+		return m.liveWorkAt
+	}
+	return m.trailingLiveWorkStart()
+}
+
+func (m *cliModel) shiftLiveIndexes(at, n int) {
+	if n == 0 {
+		return
+	}
+	if m.liveWorkAt >= at {
+		m.liveWorkAt += n
+	}
+	if m.thinkIdx >= at {
+		m.thinkIdx += n
+	}
+	if m.liveIdx >= at {
+		m.liveIdx += n
+	}
+	if m.lastAssistantIdx >= at {
+		m.lastAssistantIdx += n
+	}
+}
+
+func (m *cliModel) insertConversationCells(cells ...transcriptCell) {
+	if len(cells) == 0 {
+		return
+	}
+	at := m.conversationInsertAt()
+	if at >= len(m.cells) {
+		m.cells = append(m.cells, cells...)
+		if m.liveWorkAt >= at {
+			m.liveWorkAt += len(cells)
+		}
+		return
+	}
+	next := make([]transcriptCell, 0, len(m.cells)+len(cells))
+	next = append(next, m.cells[:at]...)
+	next = append(next, cells...)
+	next = append(next, m.cells[at:]...)
+	m.cells = next
+	m.shiftLiveIndexes(at, len(cells))
+}
+
+func isTrailingQueuedUser(c transcriptCell) bool {
+	return c.kind == cellUser && c.queued
+}
+
+func (m *cliModel) workAppendAt() int {
+	i := len(m.cells)
+	for i > 0 && isTrailingQueuedUser(m.cells[i-1]) {
+		i--
+	}
+	return i
+}
+
+func (m *cliModel) appendWorkCell(c transcriptCell) int {
+	at := m.workAppendAt()
+	started := m.liveWorkAt < 0
+	if at >= len(m.cells) {
+		if started {
+			m.liveWorkAt = len(m.cells)
+		}
+		m.cells = append(m.cells, c)
+		return len(m.cells) - 1
+	}
+	next := make([]transcriptCell, 0, len(m.cells)+1)
+	next = append(next, m.cells[:at]...)
+	next = append(next, c)
+	next = append(next, m.cells[at:]...)
+	m.cells = next
+	m.shiftLiveIndexes(at, 1)
+	if started {
+		m.liveWorkAt = at
+	}
+	return at
+}
+
+func (m *cliModel) syncWorkCellView(idx int) {
+	if idx < 0 || idx >= len(m.cells) {
+		return
+	}
+	if idx != len(m.cells)-1 {
+		m.rebuildViewport(false)
+		return
+	}
+	m.vp = m.vp.AppendItem(m.renderCellCached(idx))
+}
+
+func (m *cliModel) acceptQueuedUser(content string) bool {
+	want := strings.TrimSpace(content)
+	if want == "" {
+		return false
+	}
+	for i := range m.cells {
+		if m.cells[i].kind != cellUser || !m.cells[i].queued {
+			continue
+		}
+		if strings.TrimSpace(m.cells[i].raw) != want {
+			continue
+		}
+		m.cells[i].queued = false
+		m.cells[i].cacheWidth = 0
+		m.cells[i].cachedView = ""
+		m.liveWorkAt = i + 1
+		return true
+	}
+	return false
+}
+
+func (m *cliModel) hasQueuedUser() bool {
+	for _, c := range m.cells {
+		if c.kind == cellUser && c.queued {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *cliModel) sessionStillWorking() bool {
+	if m.hasQueuedUser() {
+		return true
+	}
+	if m.mgr == nil || m.agentID == "" {
+		return false
+	}
+	a, ok := m.mgr.Get(m.agentID)
+	if !ok {
+		return false
+	}
+	switch a.Snapshot().Status {
+	case agent.StatusRunning, agent.StatusQueued, agent.StatusBlocked:
+		return true
+	}
+	return false
+}
+
+func isStopSteerAck(text string) bool {
+	s := strings.TrimSpace(text)
+	s = strings.TrimPrefix(s, "插话：")
+	return strings.HasPrefix(s, "已停止当前这一轮") || strings.HasPrefix(s, "已停止当前工作和相关子会话")
+}
+
+func (m *cliModel) pushSteerAck(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	at := m.conversationInsertAt()
+	if at > 0 && m.cells[at-1].kind == cellSystem && m.cells[at-1].raw == text {
+		return
+	}
+	m.insertConversationCells(transcriptCell{kind: cellSystem, raw: text, done: true})
+	m.rebuildViewport(true)
+}
+
 func (m *cliModel) plainTranscript() string {
 	var b strings.Builder
 	for _, c := range m.cells {
@@ -625,13 +807,17 @@ func (m *cliModel) renderCell(c transcriptCell) string {
 		return strings.Join(lines, "\n")
 
 	case cellUser:
-		head := m.theme.UserBar.Render("▎ ") + m.theme.UserRole.Render("你")
-		bar := m.theme.UserBar.Render("▎ ")
+		roleStyle, barStyle, textStyle := m.theme.UserRole, m.theme.UserBar, m.theme.Text
+		if c.queued {
+			roleStyle, barStyle, textStyle = m.theme.Muted, m.theme.Muted, m.theme.Muted
+		}
+		head := barStyle.Render("▎ ") + roleStyle.Render("你")
+		bar := barStyle.Render("▎ ")
 		var lines []string
 		lines = append(lines, head)
 		for _, ln := range strings.Split(visibleUserTranscript(c.raw), "\n") {
 			for _, seg := range clitui.WrapPlain(ln, w) {
-				lines = append(lines, bar+m.theme.Text.Render(seg))
+				lines = append(lines, bar+textStyle.Render(seg))
 			}
 		}
 		return strings.Join(lines, "\n")
@@ -773,16 +959,15 @@ func (m *cliModel) renderThinkCell(c transcriptCell, w int) string {
 
 	if !c.done {
 		head := fmt.Sprintf("  %s 思考中%s", spinFrames[m.spin%len(spinFrames)], durTag)
-		if len(wrapped) > 4 && !m.expandThink {
+		if len(wrapped) > 0 {
 			head += fmt.Sprintf(" · 共 %d 行（Ctrl+T 展开全文）", len(wrapped))
 		}
-		lines := []string{m.theme.ThinkBar.Render(head)}
-		tail := wrapped
-		if !m.expandThink && len(tail) > 4 {
-			tail = tail[len(tail)-4:]
+		if !m.expandThink {
+			return m.theme.ThinkBar.Render(head)
 		}
+		lines := []string{m.theme.ThinkBar.Render(head)}
 		bar := m.theme.ThinkBar.Render("    │ ")
-		for _, ln := range tail {
+		for _, ln := range wrapped {
 			lines = append(lines, bar+m.theme.ThinkText.Render(ln))
 		}
 		return strings.Join(lines, "\n")
@@ -790,12 +975,7 @@ func (m *cliModel) renderThinkCell(c transcriptCell, w int) string {
 
 	if !m.expandThink {
 		head := fmt.Sprintf("  💭 已思考%s（%d 行 · Ctrl+T 展开）", durTag, max(1, len(wrapped)))
-		lines := []string{m.theme.ThinkBar.Render(head)}
-		if len(wrapped) > 0 {
-			bar := m.theme.ThinkBar.Render("    │ ")
-			lines = append(lines, bar+m.theme.ThinkText.Render(wrapped[len(wrapped)-1]))
-		}
-		return strings.Join(lines, "\n")
+		return m.theme.ThinkBar.Render(head)
 	}
 
 	head := fmt.Sprintf("  💭 思考过程%s（%d 行 · Ctrl+T 收起）", durTag, len(wrapped))
@@ -846,42 +1026,14 @@ func (m *cliModel) renderToolCell(c transcriptCell, w int) string {
 	if c.via != "" {
 		line += "  " + m.theme.Muted.Render("· 子任务 "+c.via)
 	}
-
-	var rows []string
-	rows = append(rows, line)
-
-	effCell := c
-	if effCell.diff == "" {
-		_, effCell.diff = synthesizeInputDiff(c.tool, c.input)
-	}
-
-	if !c.done {
-		if tail := liveOutputTail(c.output, 8); tail != "" {
-			for i, ln := range strings.Split(tail, "\n") {
-				prefix := "    " + m.theme.Border.Render("│ ")
-				if i == 0 {
-					prefix = "    " + m.theme.Border.Render("⎿  ")
-				}
-				rows = append(rows, prefix+m.theme.Muted.Render(clitui.FitWidth(ln, max(12, w-8))))
-			}
-		}
-	}
-
 	if c.done {
-		if sub := summarizeToolOutcome(effCell); sub != "" {
-			style := m.theme.Muted
-			if c.status != "" && c.status != "ok" && c.status != "truncated" {
-				style = m.theme.Err
-			}
-			rows = append(rows, "    "+m.theme.Border.Render("⎿  ")+style.Render(clitui.FitWidth(sub, max(12, w-8))))
-		}
-		if effCell.diff != "" {
-			if db := clitui.RenderDiffBlock(effCell.diff, m.width, 20, m.theme); db != "" {
-				rows = append(rows, db)
-			}
+		if outcome := summarizeToolOutcome(c); outcome != "" {
+			remain := max(8, w-lipgloss.Width(line)-2)
+			line += "  " + m.theme.Muted.Render(clitui.FitWidth(outcome, remain))
 		}
 	}
-	return strings.Join(rows, "\n")
+
+	return line
 }
 
 func semanticToolCall(toolName, path, title, rawInput string) (verb, target string) {
@@ -1135,6 +1287,7 @@ func (m *cliModel) layout() {
 	if m.busy {
 		activityH = 1
 	}
+	tabH := m.sessionTabBarHeight()
 	draftImgH := m.draftImagesHeight()
 	noticeH := m.prominentNoticeHeight()
 
@@ -1145,11 +1298,11 @@ func (m *cliModel) layout() {
 	} else if m.picker.Active() {
 		overlayH = m.picker.Height()
 	}
-	maxBottom := m.height - statusH - activityH - draftImgH - noticeH - 2
+	maxBottom := m.height - statusH - activityH - tabH - draftImgH - noticeH - 2
 	if inputH+overlayH > maxBottom {
 		overlayH = max(0, maxBottom-inputH)
 	}
-	vpH := max(1, m.height-statusH-activityH-draftImgH-noticeH-inputH-overlayH)
+	vpH := max(1, m.height-statusH-activityH-tabH-draftImgH-noticeH-inputH-overlayH)
 	if m.lastRenderW != m.width || m.vp.ItemCount() != len(m.cells) {
 		m.rebuildViewport(false)
 	}
@@ -1210,7 +1363,8 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case cliTurnDone:
 		m.finishLiveCells()
-		m.busy = false
+		m.busy = m.sessionStillWorking()
+		m.liveWorkAt = -1
 		m.refreshContextStats()
 		if msg.err != nil && msg.err.Error() != m.lastErr {
 			m.lastErr = msg.err.Error()
@@ -1253,10 +1407,66 @@ func (m *cliModel) finishLiveCells() {
 		m.cells[m.liveIdx].done = true
 		m.cells[m.liveIdx].cacheWidth = 0
 		m.cells[m.liveIdx].cachedView = ""
+		m.lastAssistantIdx = m.liveIdx
 	}
 	m.thinkIdx = -1
 	m.liveIdx = -1
 	m.rebuildViewport(false)
+}
+
+// absorbDuplicateAssistant 吃掉同一轮里重复的最终 agent.message。
+// 流式输出收进 live cell 后，cliTurnDone 可能先把 liveIdx 清掉，随后到达的
+// 终局消息若再追加思考+正文，就会在「主对话」里看到两份相同回复。
+
+func (m *cliModel) currentTurnAssistantIdx() int {
+	lastUser := -1
+	for i, c := range m.cells {
+		if c.kind == cellUser {
+			lastUser = i
+		}
+	}
+	if m.liveIdx > lastUser && m.liveIdx < len(m.cells) && m.cells[m.liveIdx].kind == cellAssistant && m.cells[m.liveIdx].role != "插话" {
+		return m.liveIdx
+	}
+	if m.lastAssistantIdx > lastUser && m.lastAssistantIdx < len(m.cells) && m.cells[m.lastAssistantIdx].kind == cellAssistant && m.cells[m.lastAssistantIdx].role != "插话" {
+		return m.lastAssistantIdx
+	}
+	for i := len(m.cells) - 1; i > lastUser; i-- {
+		if m.cells[i].kind == cellAssistant && m.cells[i].role != "插话" {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *cliModel) absorbDuplicateAssistant(content string) bool {
+	want := strings.TrimSpace(content)
+	if want == "" {
+		return false
+	}
+	idx := m.currentTurnAssistantIdx()
+	if idx < 0 {
+		return false
+	}
+	have := strings.TrimSpace(m.cells[idx].raw)
+	if have == "" {
+		return false
+	}
+	if have != want && !strings.HasPrefix(want, have) && !strings.HasPrefix(have, want) {
+		return false
+	}
+	if want != have {
+		m.cells[idx].raw = content
+	}
+	m.cells[idx].done = true
+	m.cells[idx].cacheWidth = 0
+	m.cells[idx].cachedView = ""
+	m.lastAssistantIdx = idx
+	if m.liveIdx == idx {
+		m.liveIdx = -1
+	}
+	m.rebuildViewport(false)
+	return true
 }
 
 func (m *cliModel) cmdPlugins(arg string) string {
@@ -1480,13 +1690,12 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		m.phase = "thinking"
 		m.prepHint = ""
 		if m.thinkIdx < 0 || m.thinkIdx >= len(m.cells) {
-			m.thinkIdx = len(m.cells)
-			m.cells = append(m.cells, transcriptCell{
+			m.thinkIdx = m.appendWorkCell(transcriptCell{
 				kind:    cellThink,
 				raw:     v.Reasoning,
 				started: time.Now(),
 			})
-			m.vp = m.vp.AppendItem(m.renderCellCached(m.thinkIdx))
+			m.syncWorkCellView(m.thinkIdx)
 			return
 		}
 		m.cells[m.thinkIdx].raw += v.Reasoning
@@ -1517,12 +1726,11 @@ func (m *cliModel) onEvent(msg cliMsg) {
 			m.thinkIdx = -1
 		}
 		if m.liveIdx < 0 || m.liveIdx >= len(m.cells) {
-			m.liveIdx = len(m.cells)
-			m.cells = append(m.cells, transcriptCell{
+			m.liveIdx = m.appendWorkCell(transcriptCell{
 				kind: cellAssistant,
 				role: m.currentAgentName(),
 			})
-			m.vp = m.vp.AppendItem(m.renderCellCached(m.liveIdx))
+			m.syncWorkCellView(m.liveIdx)
 		}
 		m.cells[m.liveIdx].raw += v.Delta
 		m.vp = m.vp.ReplaceItem(m.liveIdx, m.renderCellCached(m.liveIdx))
@@ -1532,28 +1740,27 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		if !ok || v.ID != m.agentID || v.Text == "" {
 			return
 		}
-		// steerTurn 已经在发送时写过同一句，这里避免重复。
-		if n := len(m.cells); n > 0 && m.cells[n-1].kind == cellSystem && m.cells[n-1].raw == v.Text {
+		if !isStopSteerAck(v.Text) {
 			return
 		}
-		m.pushSystem(v.Text)
+		m.pushSteerAck(v.Text)
 
 	case "agent.message":
 		v, ok := toAgentMessage(msg.data)
-		if !ok || v.ID != m.agentID || v.Message.Role != "assistant" {
+		if !ok || v.ID != m.agentID {
+			return
+		}
+		if v.Message.Role == "user" {
+			if m.acceptQueuedUser(v.Message.Content) {
+				m.rebuildViewport(false)
+			}
+			return
+		}
+		if v.Message.Role != "assistant" {
 			return
 		}
 		if v.Aside {
-			if v.Message.Content == "" {
-				return
-			}
-			m.cells = append(m.cells, transcriptCell{
-				kind: cellAssistant,
-				role: m.currentAgentName(),
-				raw:  v.Message.Content,
-				done: true,
-			})
-			m.rebuildViewport(false)
+			// 中途回车不再走旁问机器人；若仍收到旧事件，不另开一条助手回复。
 			return
 		}
 		if v.TokensIn > 0 || v.TokensOut > 0 {
@@ -1564,6 +1771,9 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		inlineThink := ""
 		if strings.Contains(msgContent, "<think>") {
 			inlineThink, msgContent = splitInlineThinkTags(msgContent)
+		}
+		if m.absorbDuplicateAssistant(msgContent) {
+			return
 		}
 		if m.liveIdx >= 0 && m.liveIdx < len(m.cells) {
 			if inlineThink != "" && (m.liveIdx == 0 || m.cells[m.liveIdx-1].kind != cellThink) {
@@ -1588,11 +1798,11 @@ func (m *cliModel) onEvent(msg cliMsg) {
 				if th == "" {
 					th = inlineThink
 				}
-				m.cells = append(m.cells, transcriptCell{kind: cellThink, raw: th, done: true})
+				m.appendWorkCell(transcriptCell{kind: cellThink, raw: th, done: true})
 			}
 		}
 		if msgContent != "" {
-			m.cells = append(m.cells, transcriptCell{
+			m.appendWorkCell(transcriptCell{
 				kind: cellAssistant,
 				role: m.currentAgentName(),
 				raw:  msgContent,
@@ -1728,7 +1938,7 @@ func (m *cliModel) onToolEvent(data any) {
 				return
 			}
 		}
-		m.cells = append(m.cells, transcriptCell{
+		m.appendWorkCell(transcriptCell{
 			kind:    cellTool,
 			callID:  callKey,
 			tool:    v.Tool,
@@ -1781,7 +1991,7 @@ func (m *cliModel) onToolEvent(data any) {
 			}
 		}
 		if !matched {
-			m.cells = append(m.cells, transcriptCell{
+			m.appendWorkCell(transcriptCell{
 				kind:     cellTool,
 				callID:   callKey,
 				tool:     v.Tool,
@@ -1879,6 +2089,9 @@ func (m *cliModel) View() string {
 		return m.toolModal.View(modalH) + "\n" + status
 	}
 	var parts []string
+	if bar := m.sessionTabBar(); bar != "" {
+		parts = append(parts, bar)
+	}
 	parts = append(parts, m.vp.View())
 	if m.busy {
 		parts = append(parts, m.activityLine())
@@ -2370,7 +2583,16 @@ func subAgentModeLabel(it subAgentItem) string {
 	return ""
 }
 
-func (m *cliModel) cmdAgents() string {
+func (m *cliModel) cmdAgents(arg string) string {
+	arg = strings.TrimSpace(arg)
+	if arg != "" {
+		list := m.collaborationAgents()
+		target := m.findCollaborationAgent(arg, list)
+		if target == nil {
+			return "没有这个会话：" + arg + "。用 /agents 查看，或用 Ctrl+PgUp/PgDn 切换标签。"
+		}
+		return m.switchToAgent(target)
+	}
 	var all []subAgentItem
 	seen := make(map[string]bool)
 	for _, c := range m.cells {
@@ -2404,7 +2626,7 @@ func (m *cliModel) cmdAgents() string {
 		}
 	}
 	if len(all) == 0 {
-		return "当前主对话暂无派生子智能体（复杂多模块任务时主对话会自动调度子智能体并行协助）。"
+		return "当前主对话暂无派生子智能体。进行中再发一件新任务会开到后台子会话，然后可用 Ctrl+PgUp/PgDn 或 /agents <名字> 切进去。"
 	}
 	var b strings.Builder
 	b.WriteString("主对话协作子智能体\n")
@@ -2423,7 +2645,7 @@ func (m *cliModel) cmdAgents() string {
 		}
 		fmt.Fprintf(&b, "  %d  %-16s %-8s%s  %s\n", i+1, it.Name, st, extra, detail)
 	}
-	b.WriteString("\n已隔离的子会话可用 /worktree merge <名字或ID> 合回主干，或 /worktree discard <名字或ID> 丢弃（会删除工作树和 mad/ 分支）。共用检出的子会话不需要合回。")
+	b.WriteString("\n输入 /agents <名字、ID 或序号> 进入该会话，也可用 Ctrl+PgUp/PgDn 切换标签。已隔离的子会话可用 /worktree merge <名字或ID> 合回主干，或 /worktree discard <名字或ID> 丢弃（会删除工作树和 mad/ 分支）。共用检出的子会话不需要合回。")
 	return strings.TrimRight(b.String(), "\n")
 }
 

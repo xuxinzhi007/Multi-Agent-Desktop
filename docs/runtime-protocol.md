@@ -25,6 +25,7 @@
 
 `mad.runtime/1` 只解决第三层：把「谁在执行」抽象成可替换的 `Runtime`，
 把输出统一成一套 `Event`。它不改前端 IPC，也不替代 ACP。
+日常会话执行走 native（`mad.runtime/1`）。ACP 只用于把外部 Agent 接进来，不是默认路径。
 
 非目标：
 

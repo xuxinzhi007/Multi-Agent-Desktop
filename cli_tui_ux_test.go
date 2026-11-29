@@ -575,12 +575,18 @@ func TestCLISteamingThinkingTailUpdates(t *testing.T) {
 	}
 	m.layout()
 	liveView := m.View()
-	if !strings.Contains(liveView, "第五步：准备修改 cli_tui.go") {
-		t.Fatalf("流式思考超过 4 行后未滚动展示最新尾部内容（被截断卡死）：\n%s", liveView)
+	if !strings.Contains(liveView, "思考中") {
+		t.Fatalf("流式思考默认应收成一行：\n%s", liveView)
 	}
-	if strings.Contains(liveView, "第一步：先检查入口路由") {
-		t.Fatalf("未展开模式下不应把全部旧思考行都撑满屏幕：\n%s", liveView)
+	if strings.Contains(liveView, "第五步：准备修改 cli_tui.go") || strings.Contains(liveView, "第一步：先检查入口路由") {
+		t.Fatalf("未展开时不应把思考正文铺在对话里：\n%s", liveView)
 	}
+	_, _ = m.onKey(tea.KeyMsg{Type: tea.KeyCtrlT})
+	expandedLive := m.View()
+	if !strings.Contains(expandedLive, "第一步：先检查入口路由") || !strings.Contains(expandedLive, "第五步：准备修改 cli_tui.go") {
+		t.Fatalf("流式过程中按 Ctrl+T 应能看到全部思考：\n%s", expandedLive)
+	}
+	_, _ = m.onKey(tea.KeyMsg{Type: tea.KeyCtrlT})
 
 	// 开始输出正文后，思考块自动折叠为 1 行摘要
 	m.onEvent(cliMsg{
@@ -864,7 +870,7 @@ func TestCLISubAgentLiveTree(t *testing.T) {
 	if !strings.Contains(doneView, "找到 3 处 RunPrompt 调用入口") {
 		t.Fatalf("子任务完成后未展示结果摘要：\n%s", doneView)
 	}
-	if out := m.cmdAgents(); !strings.Contains(out, "检索调用链") || !strings.Contains(out, "补充单测") {
+	if out := m.cmdAgents(""); !strings.Contains(out, "检索调用链") || !strings.Contains(out, "补充单测") {
 		t.Fatalf("/agents 输出未包含当前主对话的子智能体列表：%q", out)
 	}
 }
@@ -1232,9 +1238,18 @@ func TestThinkingStaysVisiblyRenderedAndRestoresFromHistory(t *testing.T) {
 	})
 	m.layout()
 	view := m.View()
-	if !strings.Contains(view, "分析根因：先检查 ripgrep 快路径配置") {
-		t.Fatalf("输出正文后思考内容不应全部消失，关键思考行应直接可见：\n%s", view)
+	if !strings.Contains(view, "已思考") || !strings.Contains(view, "Ctrl+T 展开") {
+		t.Fatalf("输出正文后思考默认应收成一行摘要：\n%s", view)
 	}
+	if strings.Contains(view, "分析根因：先检查 ripgrep 快路径配置") {
+		t.Fatalf("未展开时不应把思考正文铺在对话里：\n%s", view)
+	}
+	_, _ = m.onKey(tea.KeyMsg{Type: tea.KeyCtrlT})
+	expanded := m.View()
+	if !strings.Contains(expanded, "分析根因：先检查 ripgrep 快路径配置") {
+		t.Fatalf("按 Ctrl+T 后关键思考行应可见：\n%s", expanded)
+	}
+	_, _ = m.onKey(tea.KeyMsg{Type: tea.KeyCtrlT})
 
 	histAgent := mgr.Create("agent-hist", "后端会话", "")
 	_ = mgr.SetAgentWorkDir(histAgent.ID, dir)
@@ -1255,12 +1270,26 @@ func TestThinkingStaysVisiblyRenderedAndRestoresFromHistory(t *testing.T) {
 
 	_, _ = m.submit("/resume agent-hist")
 	resumedView := m.View()
-	if !strings.Contains(resumedView, "历史思考：定位到 main.go 第 42 行参数缺失") {
-		t.Fatalf("切换/恢复会话后未展示历史思考过程：\n%s", resumedView)
+	if !strings.Contains(resumedView, "已思考") {
+		t.Fatalf("恢复会话后应保留思考条目（默认一行摘要）：\n%s", resumedView)
 	}
+	var hasThink bool
+	for _, c := range m.cells {
+		if c.kind == cellThink && strings.Contains(c.raw, "历史思考：定位到 main.go 第 42 行参数缺失") {
+			hasThink = true
+		}
+	}
+	_, _ = m.onKey(tea.KeyMsg{Type: tea.KeyCtrlT})
+	resumedView = m.View()
+	if !hasThink || !strings.Contains(resumedView, "历史思考：定位到 main.go 第 42 行参数缺失") {
+		t.Fatalf("切换/恢复会话后按 Ctrl+T 应能看到历史思考：has=%v\n%s", hasThink, resumedView)
+	}
+	_, _ = m.onKey(tea.KeyMsg{Type: tea.KeyCtrlO})
+	resumedView = m.View()
 	if !strings.Contains(resumedView, "runOld()") || !strings.Contains(resumedView, "runNew()") {
-		t.Fatalf("切换/恢复会话后未展示历史文件改动 diff：\n%s", resumedView)
+		t.Fatalf("切换/恢复会话后工具详情应能看到历史文件改动 diff：\n%s", resumedView)
 	}
+
 }
 
 func TestFileEditShowsNumberedDiffInTranscriptAndApprovalCard(t *testing.T) {
@@ -1313,9 +1342,27 @@ func TestFileEditShowsNumberedDiffInTranscriptAndApprovalCard(t *testing.T) {
 	})
 	m.layout()
 	trView := m.View()
-	if !strings.Contains(trView, "92") || !strings.Contains(trView, "旧文案") || !strings.Contains(trView, "新文案") {
-		t.Fatalf("主对话流未按主流 CLI 风格展示带行号的 +/- 修改内容：\n%s", trView)
+	if !strings.Contains(trView, "Edit") || !strings.Contains(trView, "src/StatusBar.tsx") {
+		t.Fatalf("主对话流默认应是一行工具摘要：\n%s", trView)
 	}
+	if strings.Contains(trView, "旧文案") || strings.Contains(trView, "新文案") {
+		t.Fatalf("默认工具行不应把 diff 展开：\n%s", trView)
+	}
+	var stored string
+	for _, c := range m.cells {
+		if c.kind == cellTool && c.callID == "call-edit-1" {
+			stored = c.diff
+		}
+	}
+	if stored != unifiedDiff {
+		t.Fatalf("完整 diff 应保存在工具单元格里")
+	}
+	_, _ = m.onKey(tea.KeyMsg{Type: tea.KeyCtrlO})
+	modal := m.View()
+	if !strings.Contains(modal, "旧文案") || !strings.Contains(modal, "新文案") {
+		t.Fatalf("Ctrl+O 详情应展示带行号的 +/- 修改内容：\n%s", modal)
+	}
+
 }
 
 func TestMainstreamCLICommandsSkillsContextAndBangShell(t *testing.T) {

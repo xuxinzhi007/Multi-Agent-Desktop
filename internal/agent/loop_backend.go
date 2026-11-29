@@ -61,7 +61,7 @@ func (a *Agent) executeNativeRuntime(m *Manager, runCtx context.Context, in turn
 		return
 	}
 
-	consumeRuntimeEvents(m, a, sess, in.ChannelID, runCtx)
+	consumed := consumeRuntimeEvents(m, a, sess, in.ChannelID, runCtx)
 
 	out := bundle.state
 
@@ -89,8 +89,10 @@ func (a *Agent) executeNativeRuntime(m *Manager, runCtx context.Context, in turn
 	case loop.PhaseDone:
 		// agent.loop 保留旧 loopEmitter 的终局事件形状，前端按 kind 识别轮次结束。
 		m.emit("agent.loop", map[string]any{"id": a.ID, "kind": "done", "iter": out.Iteration})
+		// 最终助手消息只发一次：用这一轮最后一条助手回复，不再把整轮思考
+		// 拼进 oneAnswer 再发一遍（否则界面会在流式结果后再冒出一块相同的「主对话」）。
 		if !in.ephemeral() {
-			if view, ok := oneAnswer(out); ok {
+			if view, ok := finalAssistantMessage(out, consumed); ok {
 				m.emit("agent.message", map[string]any{
 					"id":        a.ID,
 					"message":   view,
@@ -326,7 +328,9 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 			if in.ephemeral() {
 				return nil
 			}
-			return a.takeAside()
+			extra := a.takeAside()
+			extra = append(extra, a.foldIntoTurn(m)...)
+			return extra
 		},
 		Sync: func(msgs []llm.Message) {
 			if in.ephemeral() {
@@ -364,7 +368,7 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 				a.mu.Unlock()
 			}()
 		}
-		runner.Emitter = bridgeEmitter{emit: emit}
+		runner.Emitter = bridgeEmitter{emit: emit, a: a}
 		out := runner.Run(ctx, st)
 		switch out.Phase {
 		case loop.PhaseDone:
@@ -385,6 +389,7 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 // 不在事件流里重复发 turn.finished。
 type bridgeEmitter struct {
 	emit func(rt.Event) error
+	a    *Agent
 }
 
 func (b bridgeEmitter) Emit(ev loop.Event) {
@@ -394,6 +399,9 @@ func (b bridgeEmitter) Emit(ev loop.Event) {
 	}
 	if rtEv.Kind == rt.KindTurnFinished {
 		return
+	}
+	if b.a != nil {
+		b.a.observeRuntimeEvent(rtEv)
 	}
 	_ = b.emit(rtEv)
 }
@@ -482,40 +490,54 @@ func messagesExtend(base, longer []llm.Message) bool {
 	return true
 }
 
-// oneAnswer 把这一轮里每一次推理收成一条给界面的消息。
-// 工具回合仍然留在会话历史里给模型看，但不逐条冒出来。
-func oneAnswer(out *loop.State) (llm.Message, bool) {
-	var chain []string
-	text := out.FinalText
-	var ts int64
+// finalAssistantMessage 取出这一轮最后一条助手回复，发给界面做收尾。
+// 只用这条自己的思考，不把整轮所有推理拼回去——那些已经通过 agent.reasoning 流过了。
+func finalAssistantMessage(out *loop.State, consumed runtimeConsume) (llm.Message, bool) {
+	if out == nil {
+		return llm.Message{}, false
+	}
+	var last llm.Message
 	for _, msg := range out.Messages {
 		if msg.Role == "user" {
-			chain = nil
-			text = ""
+			last = llm.Message{}
+			continue
 		}
 		if msg.Role != "assistant" {
 			continue
 		}
-		if msg.Reasoning != "" {
-			chain = append(chain, msg.Reasoning)
-		}
-		if strings.TrimSpace(msg.Content) != "" {
-			text = msg.Content
-			ts = msg.Timestamp
-		}
+		last = msg
 	}
-	if strings.TrimSpace(text) == "" && len(chain) == 0 {
+	text := strings.TrimSpace(last.Content)
+	if text == "" {
+		text = strings.TrimSpace(out.FinalText)
+	}
+	if text == "" && consumed.finalText != "" {
+		text = strings.TrimSpace(consumed.finalText)
+	}
+	if text == "" && strings.TrimSpace(last.Reasoning) == "" {
 		return llm.Message{}, false
 	}
+	ts := last.Timestamp
 	if ts == 0 {
 		ts = time.Now().Unix()
 	}
-	return llm.Message{
-		Role:      "assistant",
-		Content:   text,
-		Reasoning: strings.Join(chain, "\n\n"),
-		Timestamp: ts,
-	}, true
+	reason := last.Reasoning
+	if strings.TrimSpace(reason) == "" {
+		reason = consumed.reasoning
+	}
+	if last.Content == "" {
+		last.Content = text
+	}
+	last.Role = "assistant"
+	last.Content = text
+	last.Reasoning = reason
+	last.Timestamp = ts
+	return last, true
+}
+
+// oneAnswer 保留给旧测试/调用点：现在与 finalAssistantMessage 一样，只取最后一条回复。
+func oneAnswer(out *loop.State) (llm.Message, bool) {
+	return finalAssistantMessage(out, runtimeConsume{})
 }
 
 // ── 系统提示的缓存边界：静态段 / 动态段 ──

@@ -119,7 +119,7 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 	case "/mode":
 		m.pushSystem(m.cmdMode(arg))
 	case "/agents":
-		m.pushSystem(m.cmdAgents())
+		m.pushSystem(m.cmdAgents(arg))
 	case "/logs":
 		out, prompt := m.cmdLogs(arg)
 		if out != "" {
@@ -148,6 +148,8 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 		m.cells = nil
 		m.liveIdx = -1
 		m.thinkIdx = -1
+		m.lastAssistantIdx = -1
+		m.liveWorkAt = -1
 		m.pushSystem("已清空屏幕（会话历史仍保留，/new 可开新会话）。")
 	case "/stop":
 		m.pushSystem(m.cmdStop())

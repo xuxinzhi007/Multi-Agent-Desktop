@@ -168,10 +168,15 @@ func TestNativeRuntimeRoundThroughProtocol(t *testing.T) {
 
 	msgs := collector.named("agent.message")
 	var final string
+	var nAssist int
 	for _, mm := range msgs {
 		if msg, ok := mm.payload["message"].(llm.Message); ok && msg.Role == "assistant" {
 			final = msg.Content
+			nAssist++
 		}
+	}
+	if nAssist != 1 {
+		t.Errorf("助手终局消息发了 %d 次, want 1", nAssist)
 	}
 	if !strings.Contains(final, "收到") {
 		t.Errorf("最终消息 = %q, 应包含 %q", final, "收到")

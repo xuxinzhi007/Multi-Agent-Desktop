@@ -403,7 +403,7 @@ func TestStopInterruptsCurrentTurn(t *testing.T) {
 	}
 }
 
-func TestStopAlsoStopsForward(t *testing.T) {
+func TestStopDoesNotStopForward(t *testing.T) {
 	m := newTestManager(t)
 	from := m.Create("from", "甲", "r")
 	to := m.Create("to", "乙", "r")
@@ -416,8 +416,36 @@ func TestStopAlsoStopsForward(t *testing.T) {
 	if !m.Stop(from.ID) {
 		t.Fatal("stop")
 	}
-	if ctx.Err() == nil {
-		t.Fatal("forwarded session still running")
+	if ctx.Err() != nil {
+		t.Fatal("Stop 不该停掉转发出去的会话")
+	}
+	cancel()
+}
+
+func TestStopRelatedAlsoStopsForwardAndChildren(t *testing.T) {
+	m := newTestManager(t)
+	from := m.Create("from", "甲", "r")
+	to := m.Create("to", "乙", "r")
+	child := m.create("child", "后台任务", "r", from.ID)
+	ctxTo, cancelTo := context.WithCancel(context.Background())
+	to.mu.Lock()
+	to.cancel = cancelTo
+	to.Status = StatusRunning
+	to.mu.Unlock()
+	ctxChild, cancelChild := context.WithCancel(context.Background())
+	child.mu.Lock()
+	child.cancel = cancelChild
+	child.Status = StatusRunning
+	child.mu.Unlock()
+	m.noteRoute(from.ID, to.ID)
+	if !m.StopRelated(from.ID) {
+		t.Fatal("stop related")
+	}
+	if ctxTo.Err() == nil {
+		t.Fatal("StopRelated 应停掉转发出去的会话")
+	}
+	if ctxChild.Err() == nil {
+		t.Fatal("StopRelated 应停掉子会话")
 	}
 }
 

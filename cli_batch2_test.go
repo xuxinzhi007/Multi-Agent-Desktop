@@ -3,6 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -118,18 +119,33 @@ func TestToolOutputPhaseAppendsLive(t *testing.T) {
 func TestLiveToolCellShowsStreamingOutput(t *testing.T) {
 	m := &cliModel{width: 80, height: 24, theme: clitui.DefaultTheme(), agentID: "a1", liveIdx: -1, thinkIdx: -1}
 	m.cells = []transcriptCell{{
-		kind:   cellTool,
-		callID: "c1",
-		tool:   "bash",
-		title:  "echo",
-		output: "hello from a running command\nsecond line\n",
+		kind:    cellTool,
+		callID:  "c1",
+		tool:    "bash",
+		title:   "echo",
+		input:   `{"command":"echo"}`,
+		output:  "hello from a running command\nsecond line\n",
+		started: time.Now().Add(-time.Second),
 	}}
-	view := m.renderToolCell(m.cells[0], 72)
-	if !strings.Contains(view, "hello from a running command") {
-		t.Fatalf("运行中的命令应显示已有输出：\n%s", view)
+	running := m.renderToolCell(m.cells[0], 72)
+	if strings.Contains(running, "second line") {
+		t.Fatalf("运行中默认工具行不应展开多行输出：\n%s", running)
 	}
-	if strings.Contains(view, "exit") && strings.Contains(view, "共") {
-		t.Fatalf("未结束时不应使用结束后的摘要：\n%s", view)
+	if strings.Count(running, "\n") != 0 {
+		t.Fatalf("运行中工具行高度应保持一行：\n%s", running)
+	}
+	m.cells[0].done = true
+	m.cells[0].status = "ok"
+	m.cells[0].duration = 15 * time.Millisecond
+	done := m.renderToolCell(m.cells[0], 72)
+	if strings.Contains(done, "second line") || strings.Count(done, "\n") != 0 {
+		t.Fatalf("结束后默认工具行仍应是一行摘要：\n%s", done)
+	}
+	if strings.Count(done, "\n") != 0 {
+		t.Fatalf("结束后工具行高度应保持一行：\n%s", done)
+	}
+	if m.cells[0].output != "hello from a running command\nsecond line\n" {
+		t.Fatalf("完整输出仍应保存在单元格里：%q", m.cells[0].output)
 	}
 }
 

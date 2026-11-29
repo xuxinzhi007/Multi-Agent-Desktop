@@ -117,6 +117,14 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.layout()
 		return m, nil
 	}
+	if !m.toolModal.Open() && !m.approvals.Active() && !m.picker.Active() && isSessionTabKey(msg) {
+		out := m.cycleSessionTab(sessionTabDelta(msg))
+		if out != "" {
+			m.pushSystem(out)
+		}
+		m.layout()
+		return m, nil
+	}
 	if isClipboardImageHotkey(msg) {
 		m.handleClipboardPaste(msg.String())
 		m.layout()
@@ -164,8 +172,14 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if m.busy && m.mgr != nil && m.agentID != "" {
 			if m.mgr.Stop(m.agentID) {
-				m.busy = false
 				m.finishLiveCells()
+				if m.sessionStillWorking() {
+					m.busy = true
+					m.liveWorkAt = -1
+				} else {
+					m.busy = false
+					m.liveWorkAt = -1
+				}
 				m.pushSystem("已停止当前轮。")
 			}
 			m.layout()
@@ -292,5 +306,23 @@ func (m *cliModel) applyApproval(req clitui.ApprovalReq, c clitui.ApprovalChoice
 			d.Reason = reason
 		}
 		m.pushSystem(approvalDoneLine(d, req.Tool, req.Title))
+	}
+}
+
+func isSessionTabKey(msg tea.KeyMsg) bool {
+	switch msg.String() {
+	case "ctrl+tab", "shift+ctrl+tab", "ctrl+pgdown", "ctrl+pgup":
+		return true
+	default:
+		return false
+	}
+}
+
+func sessionTabDelta(msg tea.KeyMsg) int {
+	switch msg.String() {
+	case "shift+ctrl+tab", "ctrl+pgup":
+		return -1
+	default:
+		return 1
 	}
 }

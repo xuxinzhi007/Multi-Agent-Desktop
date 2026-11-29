@@ -78,8 +78,10 @@ func (m *cliModel) submitPrompt(display, line string) (tea.Model, tea.Cmd) {
 	m.prepHint = ""
 	m.liveIdx = -1
 	m.thinkIdx = -1
+	m.lastAssistantIdx = -1
 	m.lastErr = ""
 	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, done: true})
+	m.liveWorkAt = len(m.cells)
 	m.rebuildViewport(true)
 	m.layout()
 
@@ -112,17 +114,23 @@ func (m *cliModel) steerTurn(line string) (tea.Model, tea.Cmd) {
 	if userLabel == "" {
 		userLabel = promptText
 	}
-	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, done: true})
-	m.rebuildViewport(true)
 	intent := agent.ClassifySteer(promptText)
+	stopNow := intent == agent.SteerStop || intent == agent.SteerStopAll
+	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, done: true, queued: !stopNow})
+	m.rebuildViewport(true)
 	if err := m.mgr.Prompt(m.ctx, agent.PromptRequest{AgentID: m.agentID, Text: promptText, Blocks: blocks, Ctx: m.ctx}); err != nil {
 		m.pushError("没能插入这一轮：" + err.Error())
-	} else {
-		m.pushSystem(agent.SteerAck(intent))
-		if intent == agent.SteerStop {
+	} else if stopNow {
+		m.finishLiveCells()
+		if m.sessionStillWorking() {
+			m.busy = true
+			m.liveWorkAt = -1
+		} else {
 			m.busy = false
 			m.phase = ""
+			m.liveWorkAt = -1
 		}
+		m.pushSteerAck(agent.SteerAck(intent))
 	}
 	m.layout()
 	return m, nil

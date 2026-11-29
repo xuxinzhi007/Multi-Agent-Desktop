@@ -90,13 +90,15 @@ type Agent struct {
 	CtxCovered int    `json:"ctxCovered,omitempty"`
 
 	// 以下是运行时指标，不落盘（Save 时归零）
-	StartedAt  int64  `json:"-"` // 本轮开始的 Unix 秒
-	QueuedAt   int64  `json:"-"` // 进入排队的 Unix 秒，0 表示当前没在排队
-	LastTool   string `json:"-"` // 最近一次工具调用名
-	Chars      int    `json:"-"` // 本轮已生成字符数
-	LastError  string `json:"-"` // 最近一次错误内容
-	turnKind   string `json:"-"` // ok / error / stopped，本轮结束原因，给等待方读
-	turnReason string `json:"-"`
+	StartedAt  int64          `json:"-"` // 本轮开始的 Unix 秒
+	QueuedAt   int64          `json:"-"` // 进入排队的 Unix 秒，0 表示当前没在排队
+	LastTool   string         `json:"-"` // 最近一次工具调用名
+	liveTools  []liveToolCall `json:"-"` // 本轮已开始、尚未结束的工具
+	turnPhase  string         `json:"-"` // thinking | tool | streaming，仅本轮运行时
+	Chars      int            `json:"-"` // 本轮已生成字符数
+	LastError  string         `json:"-"` // 最近一次错误内容
+	turnKind   string         `json:"-"` // ok / error / stopped，本轮结束原因，给等待方读
+	turnReason string         `json:"-"`
 	// turnEphemeral 为本轮来自群聊或飞书：输入不写入 Messages。
 	turnEphemeral bool `json:"-"`
 	// turnFromFeishu 为本轮来自飞书进线：系统提示里的飞书说明只在这时出现。
@@ -109,6 +111,7 @@ type Agent struct {
 
 	mu     sync.Mutex         `json:"-"`
 	cancel context.CancelFunc `json:"-"`
+	runCtx context.Context    `json:"-"` // 本轮执行上下文，停止后仍保留到 settle，避免把排队消息折进已打断的一轮
 	queue  chan PromptRequest `json:"-"` // 待处理消息队列
 	// steerCh 是本轮进程内 loop 的插话通知通道：入队新消息时非阻塞发一个信号，
 	// 让正在跑的工具立刻被接管。仅私有 loop 回合持有，run 结束置 nil；
@@ -850,13 +853,13 @@ func (m *Manager) Prompt(ctx context.Context, req PromptRequest) error {
 		switch ClassifySteer(req.Text) {
 		case SteerStop:
 			return m.handleSteerStop(a, req)
-		case SteerAside:
-			return m.handleSteerAside(a, req)
+		case SteerStopAll:
+			return m.handleSteerStopAll(a, req)
 		default:
-			if err := a.enqueue(req); err != nil {
+			// 中途回车只排队：等当前工具跑完再并进同一轮，不另开模型、不自动拆后台任务，也不打断正在跑的调用。
+			if err := a.enqueueQueued(req); err != nil {
 				return fmt.Errorf("agent %s: %w", req.AgentID, err)
 			}
-			m.emitSteer(a.ID, SteerRedirect)
 			return nil
 		}
 	}
@@ -884,17 +887,32 @@ func (m *Manager) Prompt(ctx context.Context, req PromptRequest) error {
 	return nil
 }
 
-// Stop 取消一个 agent 的当前执行并清空队列。
-// 它正在问的会话、转发出去的会话一起停，不再继续请求模型。
+// Stop 只取消当前正在看的这个会话的执行并清空它的队列。
+// 相关子会话和转发出去的会话默认继续跑；要一起停用 StopRelated。
 func (m *Manager) Stop(id string) bool {
+	// 只停当前这一轮，不清排队消息；打断后 worker 会按顺序继续取队列。
+	return m.stopIDs([]string{id}, false)
+}
+
+// StopRelated 停止这个会话、它名下的子会话，以及它正在等待或转发出去的会话。
+func (m *Manager) StopRelated(id string) bool {
 	if _, ok := m.Get(id); !ok {
 		return false
 	}
-	ids := append([]string{id}, m.linked(id)...)
+	ids := []string{id}
+	ids = append(ids, m.descendants(id)...)
+	ids = append(ids, m.linked(id)...)
+	for _, child := range m.descendants(id) {
+		ids = append(ids, m.linked(child)...)
+	}
+	return m.stopIDs(ids, true)
+}
+
+func (m *Manager) stopIDs(ids []string, drainQueue bool) bool {
 	seen := map[string]bool{}
 	stopped := false
 	for _, cur := range ids {
-		if seen[cur] {
+		if cur == "" || seen[cur] {
 			continue
 		}
 		seen[cur] = true
@@ -902,7 +920,11 @@ func (m *Manager) Stop(id string) bool {
 		if !ok {
 			continue
 		}
-		b.StopAll()
+		if drainQueue {
+			b.StopAll()
+		} else {
+			b.stop()
+		}
 		m.emit("agent.status", b.statusPayload(StatusIdle))
 		stopped = true
 	}
@@ -1191,6 +1213,8 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 	a.StartedAt = time.Now().Unix()
 	a.Chars = 0
 	a.LastTool = ""
+	a.liveTools = nil
+	a.turnPhase = ""
 	parent := req.Ctx
 	if parent == nil {
 		parent = context.Background()
@@ -1206,6 +1230,7 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 	}
 	runCtx, cancel := context.WithCancel(parent)
 	a.cancel = cancel
+	a.runCtx = runCtx
 	a.mu.Unlock()
 
 	m.emit("agent.status", a.statusPayload(StatusRunning))
@@ -1352,6 +1377,7 @@ func (a *Agent) setIdleOrQueued(m *Manager) {
 	}
 	st := a.Status
 	a.cancel = nil
+	a.runCtx = nil
 	a.mu.Unlock()
 	m.emit("agent.status", a.statusPayload(st))
 }
@@ -1363,6 +1389,7 @@ func (m *Manager) finish(a *Agent, st Status, msg string) {
 	a.BusyPlace = ""
 	a.Status = st
 	a.cancel = nil
+	a.runCtx = nil
 	if st == StatusError {
 		a.LastError = msg
 		a.turnKind = "error"
@@ -1427,6 +1454,15 @@ func (a *Agent) statusPayload(st Status) map[string]any {
 }
 
 func (a *Agent) enqueue(req PromptRequest) error {
+	return a.enqueueSignal(req, true)
+}
+
+// enqueueQueued 把消息排进当前会话，但不发 steer 信号，因此不会取消正在跑的工具。
+func (a *Agent) enqueueQueued(req PromptRequest) error {
+	return a.enqueueSignal(req, false)
+}
+
+func (a *Agent) enqueueSignal(req PromptRequest, signal bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.workerGone {
@@ -1436,8 +1472,7 @@ func (a *Agent) enqueue(req PromptRequest) error {
 	select {
 	case a.queue <- req:
 		a.QueueLen = len(a.queue)
-		// 非阻塞通知 loop：正在跑的话立刻接管；通道没挂（空闲/群回合/非 loop）时静默跳过。
-		if a.steerCh != nil {
+		if signal && a.steerCh != nil {
 			select {
 			case a.steerCh <- struct{}{}:
 			default:
@@ -1467,7 +1502,14 @@ func (a *Agent) noteStop(reason string) {
 }
 
 // foldIntoTurn 把排队的本会话消息插进正在跑的这一轮。群消息留到这一轮结束。
+// 当前轮已被停止时不要把队列折进来：打断后由 worker 按顺序另开下一轮发出。
 func (a *Agent) foldIntoTurn(m *Manager) []llm.Message {
+	a.mu.Lock()
+	ctx := a.runCtx
+	a.mu.Unlock()
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	var out []llm.Message
 	var later []PromptRequest
 	for {
@@ -1483,7 +1525,7 @@ func (a *Agent) foldIntoTurn(m *Manager) []llm.Message {
 			a.folded = append(a.folded, req)
 			a.QueueLen = len(a.queue)
 			a.mu.Unlock()
-			m.emit("agent.message", map[string]any{"id": a.ID, "message": msg})
+			m.emit("agent.message", map[string]any{"id": a.ID, "message": msg, "injected": true})
 		default:
 			a.mu.Lock()
 			a.later = append(a.later, later...)
