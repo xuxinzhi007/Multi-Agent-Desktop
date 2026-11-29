@@ -1309,6 +1309,21 @@ func (m *cliModel) layout() {
 	m.vp = m.vp.SetSize(m.width, vpH)
 }
 
+// viewportOriginY 是对话视口在整屏里的起始行。鼠标事件是屏幕坐标，
+// 交给 VScroll 前要减掉顶部标签栏，否则划选会落到下一行，甚至变成「已选中 0 字」。
+func (m *cliModel) viewportOriginY() int {
+	bar := m.sessionTabBar()
+	if bar == "" {
+		return 0
+	}
+	return strings.Count(bar, "\n") + 1
+}
+
+func (m *cliModel) mouseInViewport(msg tea.MouseMsg) tea.MouseMsg {
+	msg.Y -= m.viewportOriginY()
+	return msg
+}
+
 func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -1385,7 +1400,7 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		var cmd tea.Cmd
-		m.vp, cmd = m.vp.Update(msg)
+		m.vp, cmd = m.vp.Update(m.mouseInViewport(msg))
 		return m, cmd
 	case tea.KeyMsg:
 		return m.onKey(msg)

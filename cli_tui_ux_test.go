@@ -12,6 +12,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	xansi "github.com/charmbracelet/x/ansi"
 
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/approval"
@@ -1191,9 +1192,13 @@ func TestMouseDragSelectAutoCopiesOutputText(t *testing.T) {
 	m.rebuildViewport(true)
 	m.layout()
 
-	_, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 0, Y: 1})
-	_, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionMotion, Button: tea.MouseButtonLeft, X: 40, Y: 1})
-	_, cmd := m.Update(tea.MouseMsg{Action: tea.MouseActionRelease, Button: tea.MouseButtonNone, X: 40, Y: 1})
+	y := viewLineY(m.View(), "hello_select_copy")
+	if y < 0 {
+		t.Fatalf("视图里应能看到待复制文本：\n%s", m.View())
+	}
+	_, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 0, Y: y})
+	_, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionMotion, Button: tea.MouseButtonLeft, X: 40, Y: y})
+	_, cmd := m.Update(tea.MouseMsg{Action: tea.MouseActionRelease, Button: tea.MouseButtonNone, X: 40, Y: y})
 	if cmd != nil {
 		t.Fatal("松开鼠标时不应自动复制抢剪贴板，应保持选中状态等待用户手动复制")
 	}
@@ -1574,5 +1579,99 @@ func TestCLIPasteImageTagAtomicBackspaceAndPathClick(t *testing.T) {
 	}
 	if strings.Contains(tr, "[Image #") {
 		t.Fatalf("转录不应把内部占位符展示给用户：\n%s", tr)
+	}
+}
+
+func viewLineY(view, needle string) int {
+	for i, ln := range strings.Split(view, "\n") {
+		if strings.Contains(xansi.Strip(ln), needle) {
+			return i
+		}
+	}
+	return -1
+}
+
+func dragSelect(m *cliModel, x0, y0, x1, y1 int) {
+	_, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: x0, Y: y0})
+	_, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionMotion, Button: tea.MouseButtonLeft, X: x1, Y: y1})
+	_, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionRelease, Button: tea.MouseButtonNone, X: x1, Y: y1})
+}
+
+func TestMouseSelectCopiesCalloutAndTableText(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
+	m.cells = nil
+	m.cells = append(m.cells, transcriptCell{
+		kind: cellAssistant,
+		role: "助手",
+		raw: "飞书机器人配置如下：\n\n" +
+			"| id | enabled | appId |\n" +
+			"| --- | --- | --- |\n" +
+			"| bot-1 | true | cli_test_appid |\n\n" +
+			"> 1. ownerOpenId 为空时写操作会被拒绝\n" +
+			"> 2. 这次读取的是静态配置，不是网关实时状态\n",
+		done: true,
+	})
+	m.width, m.height = 100, 28
+	m.rebuildViewport(true)
+	m.layout()
+
+	if m.sessionTabBarHeight() < 1 {
+		t.Fatal("本测试依赖顶部会话标签栏占用屏幕行，以便覆盖鼠标坐标换算")
+	}
+
+	view := m.View()
+	calloutY := viewLineY(view, "ownerOpenId 为空时写操作会被拒绝")
+	tableY := viewLineY(view, "cli_test_appid")
+	if calloutY < 0 || tableY < 0 {
+		t.Fatalf("视图里应能看到表格和提示条文案：calloutY=%d tableY=%d\n%s", calloutY, tableY, view)
+	}
+
+	// 用屏幕坐标划过提示条（可能紧挨空行）。换算如果漏掉顶部标签，会落到空行上，显示「已选中 0 字」。
+	dragSelect(m, 0, calloutY, 80, calloutY)
+	if !m.vp.HasSelection() {
+		t.Fatal("在提示条上拖拽后应保持选中状态")
+	}
+	got := m.vp.SelectedText()
+	if !strings.Contains(got, "ownerOpenId 为空时写操作会被拒绝") {
+		t.Fatalf("划选提示条应复制到可见文案，got %q（已选中 %d 字）", got, len([]rune(got)))
+	}
+
+	dragSelect(m, 0, tableY, 80, tableY)
+	got = m.vp.SelectedText()
+	if !strings.Contains(got, "cli_test_appid") {
+		t.Fatalf("划选表格行应复制到可见文案，got %q", got)
+	}
+}
+
+func TestMouseSelectCopiesLastVisibleTranscriptLine(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
+	m.cells = nil
+	var raw strings.Builder
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&raw, "填充行 %02d\n", i)
+	}
+	raw.WriteString("last_visible_copy_me")
+	m.cells = append(m.cells, transcriptCell{
+		kind: cellAssistant,
+		role: "助手",
+		raw:  raw.String(),
+		done: true,
+	})
+	m.width, m.height = 80, 16
+	m.rebuildViewport(true)
+	m.layout()
+
+	y := viewLineY(m.View(), "last_visible_copy_me")
+	if y < 0 {
+		t.Fatalf("视口底部应能看到最后一行转录：\n%s", m.View())
+	}
+	dragSelect(m, 0, y, 40, y)
+	got := m.vp.SelectedText()
+	if !strings.Contains(got, "last_visible_copy_me") {
+		t.Fatalf("划选视口最后一行应复制到该行文本，got %q y=%d", got, y)
 	}
 }

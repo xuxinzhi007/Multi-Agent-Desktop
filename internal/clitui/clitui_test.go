@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	xansi "github.com/charmbracelet/x/ansi"
 )
 
 func TestEditorMultilineAndHistory(t *testing.T) {
@@ -392,4 +393,41 @@ func TestApprovalBarHidesProjectWithoutRoot(t *testing.T) {
 	if !used || choice == nil || !choice.Project {
 		t.Fatalf("有根时按 p 应为本项目：%+v used=%v", choice, used)
 	}
+}
+
+func TestVScrollSelectedTextIncludesQuoteCodeAndTable(t *testing.T) {
+	th := DefaultTheme()
+	md := "> 提示：ownerOpenId 为空时写操作会被拒绝\n\n" +
+		"```\ncode_fence_copy_me\n```\n\n" +
+		"| id | appId |\n| --- | --- |\n| bot-1 | table_copy_me |\n"
+	body := RenderMarkdown(md, 60, th)
+	if body == "" {
+		t.Fatal("markdown 应渲染出内容")
+	}
+	vs := NewVScroll(72, 16).SetItems([]string{PrefixBlock(th.AgentBar.Render("▎ "), body)})
+	find := func(needle string) int {
+		for i, ln := range strings.Split(vs.View(), "\n") {
+			if strings.Contains(xansi.Strip(ln), needle) {
+				return i
+			}
+		}
+		return -1
+	}
+	selectLine := func(needle string) string {
+		y := find(needle)
+		if y < 0 {
+			t.Fatalf("视口里应能看到 %q：\n%s", needle, vs.View())
+		}
+		vs, _ = vs.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: 0, Y: y})
+		vs, _ = vs.Update(tea.MouseMsg{Action: tea.MouseActionMotion, Button: tea.MouseButtonLeft, X: 60, Y: y})
+		vs, _ = vs.Update(tea.MouseMsg{Action: tea.MouseActionRelease, Button: tea.MouseButtonNone, X: 60, Y: y})
+		got := vs.SelectedText()
+		if !strings.Contains(got, needle) {
+			t.Fatalf("划选 %q 应复制到该文案，got %q", needle, got)
+		}
+		return got
+	}
+	selectLine("ownerOpenId 为空时写操作会被拒绝")
+	selectLine("code_fence_copy_me")
+	selectLine("table_copy_me")
 }
