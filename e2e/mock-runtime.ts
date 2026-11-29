@@ -458,7 +458,6 @@ export async function mockRuntime(page: Page, state: MockState = EMPTY_STATE) {
             dbBytes: 0,
             events: 0,
             notes: 0,
-            facts: 0,
             lastWriteAt: 0,
             error: '打开记忆库失败：disk I/O error',
           }
@@ -470,7 +469,6 @@ export async function mockRuntime(page: Page, state: MockState = EMPTY_STATE) {
             dbBytes: 0,
             events: 0,
             notes: 0,
-            facts: 0,
             lastWriteAt: 0,
             error: '记忆库未启用',
           }
@@ -481,7 +479,6 @@ export async function mockRuntime(page: Page, state: MockState = EMPTY_STATE) {
           dbBytes: 2048,
           events: memRecent.length,
           notes: memNotes.length,
-          facts: 2,
           lastWriteAt: Math.floor(Date.now() / 1000),
           error: '',
         }

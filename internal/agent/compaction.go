@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/tool"
 )
 
 // 上下文压缩只有这一套：窗口快满时自动压，和用户手动 /compact，走的是同一个
@@ -51,6 +52,11 @@ const summarySystem = summaryLead + `。原文马上会从上下文里移走，�
 - 已有摘要和新的一段冲突时以新的为准；已经删除、撤销、推翻的不要再写成还在。
 - 路径、命令、标识符、数值照原样写，不要改写，不要翻译。
 - 不要客套，不要对用户说话，不要调用任何工具。`
+
+// chatter 是能跑一轮对话的模型面，压缩和测试替身共用。
+type chatter interface {
+	Turn(ctx context.Context, msgs []llm.Message, tools []tool.Spec) (llm.Turn, error)
+}
 
 // completer 向模型要一段文字。摘要只需要这一种能力，所以不关心背后是
 // HTTP 接口还是本机 CLI。

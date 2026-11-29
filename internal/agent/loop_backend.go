@@ -168,6 +168,23 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 	// 同名注册会覆盖上面那份不带原话的；工具的名字、说明、参数都不变，
 	// 所以发给模型的工具表（以及它的缓存前缀）不受影响。
 	reg.Register(&builtin.RepoMap{WorkDir: workDir, ExtraDirs: a.EffectiveExtraDirs(), Scope: a.ID, Request: text})
+	// changeset 与 /diff、检查器共用 SessionWorkspaceChanges，覆盖默认那份只看 git 的实现。
+	reg.Register(&builtin.Changeset{
+		WorkDir:   workDir,
+		ExtraDirs: a.EffectiveExtraDirs(),
+		Snapshot: func() (builtin.WorkDirChanges, []builtin.FileChange, error) {
+			ch, err := m.SessionWorkspaceChanges(a.ID)
+			if err != nil {
+				return builtin.WorkDirChanges{}, nil, err
+			}
+			return builtin.WorkDirChanges{
+				WorkDir: ch.WorkDir,
+				Branch:  ch.Branch,
+				IsGit:   ch.IsGit,
+				Files:   ch.GitFiles,
+			}, ch.SessionFiles, nil
+		},
+	})
 	// 外部 MCP 工具：只装已经握手成功的那些。还没启动完就等下一轮，
 	// 不让一次 prompt 卡在 uv 安装或服务端超时上。
 	m.MCP().Register(reg)
@@ -231,7 +248,7 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 	// 静态段不许出现路径、时间、渠道开关；归类清单见 loopSystemPromptStatic 注释。
 	// 会话级注入块随会话或本轮任务变，不属于稳定前缀，统一进动态段。
 	// 更早对话的摘要不在这里：它由循环放在系统提示后面单独一条，只在压缩时才变，
-	// 不会每轮改写系统提示。知识目录只含本会话已挂上的笔记，不再把领域板当结论总线。
+	// 不会每轮改写系统提示。知识目录只含本会话已挂上的笔记。
 	system := loopSystemForTurn(m, a, workDir, role, text, knowledgeIDs, in.FromFeishu, in.FeishuJoin)
 
 	// 上一次运行的检查点允许续跑：崩溃或停止后重发消息，
@@ -564,7 +581,7 @@ func workspaceRootLine(workDir string, extra []string) string {
 }
 
 // loopSystemForTurn 拼这一轮真正发给模型的系统提示：静态规则 + 已挂笔记目录 +
-// 技能清单 + 项目规范 + 工作目录/渠道 + 权限说明。不注入领域板上的「其他人记下的结论」。
+// 技能清单 + 项目规范 + 工作目录/渠道 + 权限说明。
 func loopSystemForTurn(m *Manager, a *Agent, workDir, role, text string, knowledgeIDs []string, feishuOn bool, feishuJoin bool) string {
 	static := loopSystemPromptStatic(identity{Name: a.Name, ID: a.ID, Role: role})
 	var dynamicParts []string

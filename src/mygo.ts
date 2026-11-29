@@ -474,7 +474,7 @@ export interface Media {
 /** MemoryItemView 是合并检索后的单条日志视图。 */
 export interface MemoryItemView {
   id: number;
-  /** message | note | fact */
+  /** message | note */
   kind: string;
   source: string;
   agentId?: string;
@@ -501,7 +501,6 @@ export interface MemoryStatusView {
   dbBytes: number;
   events: number;
   notes: number;
-  facts: number;
   lastWriteAt: number;
   error?: string;
 }
@@ -1140,7 +1139,7 @@ export const API = {
   memoryRecent(limit: number): Promise<MemoryItemView[]> {
     return call("API.MemoryRecent", limit);
   },
-  /** MemorySearch 供记忆页检索会话日志（事件，以及此库里已有的笔记/事实行）；agentID 非空时只过滤事件归属。空 query 返回最近记录，供页面浏览，不是模型工具的默认行为。 */
+  /** MemorySearch 供记忆页检索会话日志（事件，以及此库里已有的手写条目）；agentID 非空时只过滤事件归属。空 query 返回最近记录，供页面浏览，不是模型工具的默认行为。 */
   memorySearch(query: string, agentID: string, limit: number): Promise<MemoryItemView[]> {
     return call("API.MemorySearch", query, agentID, limit);
   },

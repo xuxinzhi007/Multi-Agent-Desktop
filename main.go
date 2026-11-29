@@ -1087,36 +1087,10 @@ type KnowledgeNote = knowledge.Note
 // KnowledgeQuery 是知识库查询条件。
 type KnowledgeQuery = knowledge.Query
 
-// channelFeed 把已经证实的结论发到同名领域频道，并让下一轮读到别人的结论。
+// channelFeed 把频道经理接到会话内核的邀请名单上（ChannelRoster）。
 type channelFeed struct {
 	ch  *channel.Manager
 	api *API
-}
-
-func (f *channelFeed) Publish(fromID, fromName, domain, dir, title, body string) {
-	if f == nil || f.ch == nil || strings.TrimSpace(domain) == "" {
-		return
-	}
-	ch, created := f.ch.Ensure(domain)
-	if created && f.api != nil && f.api.win != nil && !f.api.win.IsDestroyed() {
-		ChannelCreated.Emit(f.api.win, ch)
-	}
-	text := title + "\n" + body
-	if dir != "" {
-		text += "\n目录：" + dir
-	}
-	msg, err := f.ch.Post(ch.ID, fromID, fromName, text)
-	if err != nil || f.api == nil {
-		return
-	}
-	emitChannelMessage(msg, f.api.win)
-}
-
-func (f *channelFeed) Recent(domain, exceptID string, limit int) []string {
-	if f == nil || f.ch == nil {
-		return nil
-	}
-	return f.ch.RecentPosts(domain, exceptID, limit)
 }
 
 // emitChannelMessage 把频道消息送给主窗口。
@@ -1893,7 +1867,6 @@ func main() {
 
 	api = &API{mgr: mgr, runner: runner, channels: channels, kb: kbStore, settings: settings, imageDir: img}
 	roster := &channelFeed{ch: channels, api: api}
-	mgr.SetFeed(roster)
 	mgr.SetChannels(roster)
 	cliSettings = settings
 

@@ -22,7 +22,7 @@ import (
 //   - Supervisor：模型先拆一次（planWithModel），用户显式选的会话形态
 //   - delegate  ：模型在工具调用里直接给出子任务列表，不需要再拆一次
 //
-// 上限取值依据见 docs/reviews/research-multi-agent-orchestration.md §7.4/§7.5。
+// 子会话名额与派活上限见 docs/design.md。
 
 const (
 	// maxSubtasks 是单次派活的并发子任务上限。

@@ -108,7 +108,7 @@ func TestSystemPromptStaticByteStableAcrossRuns(t *testing.T) {
 	// 动态输入固定，模拟同一 Run 内多次装配。
 	base := t.TempDir()
 	dyn := loopSystemPromptDynamic(base+"/main", []string{base + "/data-service"}, true)
-	dynamicParts := []string{"知识命中块", "领域板块", dyn}
+	dynamicParts := []string{"知识命中块", "会话动态块", dyn}
 
 	first := assembleSystemPrompt(staticFirst, dynamicParts)
 	for i := 0; i < 5; i++ {
@@ -286,15 +286,9 @@ func TestLoopSystemPromptDoesNotSendCompactionToNotes(t *testing.T) {
 	}
 }
 
-type briefFeed struct{ lines []string }
-
-func (b *briefFeed) Publish(string, string, string, string, string, string) {}
-func (b *briefFeed) Recent(string, string, int) []string                    { return b.lines }
-
-func TestLoopSystemOmitsDomainBriefAndUnattachedNotes(t *testing.T) {
+func TestLoopSystemOmitsUnattachedNotes(t *testing.T) {
 	m := newTestManager(t)
 	dir := t.TempDir()
-	m.SetFeed(&briefFeed{lines: []string{"- 别人记下的接口约定"}})
 	kb := &memNotes{items: []map[string]any{
 		{"id": "keep", "title": "已挂约定", "body": "只应注入这一条", "source": "manual"},
 		{"id": "noise", "title": "全库噪音", "body": "不应出现", "source": "auto"},
@@ -306,9 +300,6 @@ func TestLoopSystemOmitsDomainBriefAndUnattachedNotes(t *testing.T) {
 	}
 
 	empty := loopSystemForTurn(m, a, dir, a.Role, "看一下接口", nil, false, false)
-	if strings.Contains(empty, "这个领域里其他人记下的结论") || strings.Contains(empty, "别人记下的接口约定") {
-		t.Fatalf("domain brief should not be injected:\n%s", empty)
-	}
 	if strings.Contains(empty, "全库噪音") || strings.Contains(empty, "已挂约定") {
 		t.Fatalf("unattached library must not appear when nothing is pinned:\n%s", empty)
 	}
@@ -320,7 +311,7 @@ func TestLoopSystemOmitsDomainBriefAndUnattachedNotes(t *testing.T) {
 	if !strings.Contains(pinned, "已挂约定") {
 		t.Fatalf("attached note should appear in the catalog:\n%s", pinned)
 	}
-	if strings.Contains(pinned, "全库噪音") || strings.Contains(pinned, "这个领域里其他人记下的结论") {
-		t.Fatalf("should still omit unattached notes and domain brief:\n%s", pinned)
+	if strings.Contains(pinned, "全库噪音") {
+		t.Fatalf("should still omit unattached notes:\n%s", pinned)
 	}
 }

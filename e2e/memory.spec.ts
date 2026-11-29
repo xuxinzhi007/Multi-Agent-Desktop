@@ -17,7 +17,7 @@ const AGENTS = [
 const RECENT = [
   { id: 1, kind: 'message', source: 'agent', agentId: 'a1', snippet: '用户问：慢 SQL 为什么没走索引', createdAt: 1700000001 },
   { id: 2, kind: 'message', source: 'agent', agentId: 'a2', snippet: '助手回复：先看 EXPLAIN 的 type 列', createdAt: 1700000002 },
-  { id: 3, kind: 'fact', source: 'agent', agentId: 'a1', title: '偏好', snippet: '交付文档用飞书 Markdown 表格', createdAt: 1700000003 },
+  { id: 3, kind: 'message', source: 'agent', agentId: 'a1', title: '偏好', snippet: '交付文档用飞书 Markdown 表格', createdAt: 1700000003 },
 ]
 
 const SEARCH = [
@@ -49,10 +49,10 @@ test('已接入：状态计数 / 最近日志 / 笔记全部渲染', async ({ pa
   const mem = await openMemory(page, { mode: 'ok', recent: RECENT, notes: NOTES, search: SEARCH })
 
   await expect(mem.getByText('已接入')).toBeVisible()
-  // 状态卡：事件 3 / 笔记 1 / 事实 2
+  // 状态卡：事件 3 / 笔记 1
   await expect(mem.getByText('事件 3')).toBeVisible()
   await expect(mem.getByText('笔记 1')).toBeVisible()
-  await expect(mem.getByText('事实 2')).toBeVisible()
+  await expect(mem.getByText('事实')).toHaveCount(0)
 
   // 最近记忆三条
   await expect(mem.getByText('慢 SQL 为什么没走索引')).toBeVisible()

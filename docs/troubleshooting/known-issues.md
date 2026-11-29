@@ -477,7 +477,7 @@
     只有 error 的返回值、未知/非导出方法拒绝、缺参给零值。其中 `TestRPCInvokerSkipsContext`
     抓到了真实缺陷——ctx 占位导致 `PromptAgent(ctx, req)` 收不到 req，网页端发消息会全挂；
   - 浏览器实拍核对：标题 `Multi-Agent Desktop · Web`、`dataset.web=1`（无 `preview`）、
-    「共 14 / 13 个已配模型」与桌面一致、控制台 0 错误（截图见 `docs/reviews/web-parity-2026-11-26.png`）。
+    「共 14 / 13 个已配模型」与桌面一致、控制台 0 错误。
 
 护栏：`internal/gateway/rpc_test.go`（6 条）
 

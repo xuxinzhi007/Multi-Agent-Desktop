@@ -3,13 +3,14 @@
 // 存储介质是单文件 SQLite（modernc.org/sqlite，纯 Go、无 cgo），FTS5 做关键词召回，
 // 中文用 trigram tokenizer 建索引，短词/漏网词再走 LIKE 兜底。本包只负责读写，
 // 不依赖 main 包，也不与 knowledge 包共享文件。事件日志供 memory_search 检索；
-// 库内仍保留笔记与事实表，但不把它们当作结论或第二套知识库。
+// 记忆页还可浏览此库里的手写条目。旧库可能仍有 facts 表，本包打开时保留该表，
+// 但不再读取、展示或写入。
 package memory
 
-// Event 是一条带时间戳的流水事件（对话、工具调用、观察到的事实等）。
+// Event 是一条带时间戳的流水事件（对话、工具调用等）。
 type Event struct {
 	ID        int64  `json:"id"`
-	Kind      string `json:"kind"`           // 事件类型，如 message / tool / fact
+	Kind      string `json:"kind"`           // 事件类型，如 message / tool
 	Source    string `json:"source"`         // 来源标识，如 agent id / channel
 	AgentID   string `json:"agentId"`        // 归属的 agent，可空
 	Content   string `json:"content"`        // 正文，FTS 可检索
@@ -24,14 +25,13 @@ type Event struct {
 type Stats struct {
 	Events      int   `json:"events"`
 	Notes       int   `json:"notes"`
-	Facts       int   `json:"facts"`
-	LastWriteAt int64 `json:"lastWriteAt"` // 三类记录里最新的写入时间，Unix 秒
+	LastWriteAt int64 `json:"lastWriteAt"` // 事件与笔记里最新的写入时间，Unix 秒
 }
 
-// Item 是跨 events / notes / facts 合并检索后的统一视图，工具与 IPC 共用。
+// Item 是跨 events / notes 合并检索后的统一视图，工具与 IPC 共用。
 type Item struct {
 	ID        int64  `json:"id"`
-	Kind      string `json:"kind"` // message | note | fact
+	Kind      string `json:"kind"` // message | note
 	Source    string `json:"source"`
 	AgentID   string `json:"agentId,omitempty"`
 	Title     string `json:"title,omitempty"`
@@ -48,15 +48,4 @@ type Note struct {
 	Source    string `json:"source"` // 来源标识
 	CreatedAt int64  `json:"createdAt"`
 	UpdatedAt int64  `json:"updatedAt"`
-}
-
-// Fact 是一条三元组事实，(subject, predicate, object) 是自然键。
-type Fact struct {
-	ID            int64   `json:"id"`
-	Subject       string  `json:"subject"`
-	Predicate     string  `json:"predicate"`
-	Object        string  `json:"object"`
-	Confidence    float64 `json:"confidence"`    // 0~1，默认 1
-	SourceEventID int64   `json:"sourceEventId"` // 关联事件，0 表示无
-	CreatedAt     int64   `json:"createdAt"`
 }

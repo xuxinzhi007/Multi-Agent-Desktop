@@ -3,7 +3,7 @@
 - 状态：已采纳
 - 日期：2025-11-12
 - 取代：`docs/design.md` §7「频道是广播触发，非讨论收敛」的「语义保持为广播」决定
-- 相关：`docs/reviews/chat-architecture-review.html`、`docs/reviews/collaboration-plan.md`
+- 现行说明：`docs/design.md`
 
 ## 背景
 

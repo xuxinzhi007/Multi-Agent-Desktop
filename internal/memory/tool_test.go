@@ -45,10 +45,6 @@ func TestMemorySearchToolDefaultsToCurrentSession(t *testing.T) {
 	if _, err := s.UpsertNote(ctx, Note{Title: "评审安排", Body: "周三下午三点评审", Source: "manual"}); err != nil {
 		t.Fatalf("UpsertNote: %v", err)
 	}
-	if _, err := s.PutFact(ctx, Fact{Subject: "评审", Predicate: "时间", Object: "周三下午三点"}); err != nil {
-		t.Fatalf("PutFact: %v", err)
-	}
-
 	tool := NewSearchTool(s, "sess-a")
 	res := tool.Execute(ctx, json.RawMessage(`{"query": "评审", "limit": 8}`))
 	if res.Status != "ok" {

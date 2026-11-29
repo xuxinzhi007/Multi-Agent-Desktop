@@ -1,6 +1,6 @@
 # 网关 HTTP / SSE API 契约（嵌入式）
 
-本文档定义网关 HTTP + SSE 接口，对应架构文档 `docs/assistant-architecture.md`
+本文档定义网关 HTTP + SSE 接口，对应架构文档 `docs/design.md`
 §7（API 边界）与 §8 的里程碑。
 
 **当前形态：桌面内嵌（2026-11-26 起）。** `internal/gateway` 作为库编进桌面主进程

@@ -1,8 +1,9 @@
 package main
 
-// 会话事件日志：自动写入的对话流水，另有可选的笔记与事实表。与知识库（knowledge.jsonl）分开，
+// 会话事件日志：自动写入的对话流水，另有此库里的手写条目。与知识库（knowledge.jsonl）分开，
 // 存储是 internal/memory 的单文件 SQLite。memStore / memBridge 由 main 在启动时接线。
 // 模型侧 memory_search 默认只查当前会话的事件日志；本文件的 IPC 供记忆页浏览日志。
+// 旧库可能仍有 facts 表，本 API 不读取、不展示。
 
 import (
 	"context"
@@ -23,7 +24,6 @@ type MemoryStatusView struct {
 	DBBytes     int64  `json:"dbBytes"`
 	Events      int    `json:"events"`
 	Notes       int    `json:"notes"`
-	Facts       int    `json:"facts"`
 	LastWriteAt int64  `json:"lastWriteAt"`
 	Error       string `json:"error,omitempty"`
 }
@@ -31,7 +31,7 @@ type MemoryStatusView struct {
 // MemoryItemView 是合并检索后的单条日志视图。
 type MemoryItemView struct {
 	ID        int64  `json:"id"`
-	Kind      string `json:"kind"` // message | note | fact
+	Kind      string `json:"kind"` // message | note
 	Source    string `json:"source"`
 	AgentID   string `json:"agentId,omitempty"`
 	Title     string `json:"title,omitempty"`
@@ -64,7 +64,6 @@ func (s *API) MemoryStatus() MemoryStatusView {
 	}
 	view.Events = stats.Events
 	view.Notes = stats.Notes
-	view.Facts = stats.Facts
 	view.LastWriteAt = stats.LastWriteAt
 	if info, err := os.Stat(memStore.Path()); err == nil {
 		view.DBBytes = info.Size()
@@ -72,7 +71,7 @@ func (s *API) MemoryStatus() MemoryStatusView {
 	return view
 }
 
-// MemorySearch 供记忆页检索会话日志（事件，以及此库里已有的笔记/事实行）；agentID 非空时只过滤事件归属。空 query 返回最近记录，供页面浏览，不是模型工具的默认行为。
+// MemorySearch 供记忆页检索会话日志（事件，以及此库里已有的手写条目）；agentID 非空时只过滤事件归属。空 query 返回最近记录，供页面浏览，不是模型工具的默认行为。
 func (s *API) MemorySearch(query, agentID string, limit int) ([]MemoryItemView, error) {
 	if memStore == nil {
 		return nil, fmt.Errorf("记忆库未启用")

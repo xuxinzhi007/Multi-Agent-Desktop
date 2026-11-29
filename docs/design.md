@@ -3,7 +3,7 @@
 > 版本：0.5.0
 > 最后更新：2026-11-29
 
-这一份写的是**代码里已经落地的行为**。`docs/reviews/` 里的评审和方案是历史提案，不代表现在能用。
+这一份写的是**代码里已经落地的行为**。
 
 ---
 
@@ -19,9 +19,7 @@ N 个 AI agent 并行工作，各自独立会话。用户可以看舰队和对�
 
 **还没做**：API Key 进钥匙串、agent id 改 ULID、打包签名。检查器没有单独的「任务」页（计划任务在计划页，不另建任务模型）。
 
-**待决策（不是已落地）**：产品定位是否收窄为「飞书里的值班排障 copilot」。
-依据见 `docs/reviews/research-product-value-and-maturity.md`——抓取的 14 个同赛道竞品无一支持飞书，
-而「多会话 + worktree」这一格最接近的开源项目 Crystal 已于 2026-02 废弃。**这条还没定，不要当结论用。**
+**待决策（不是已落地）**：产品定位是否收窄为「飞书里的值班排障 copilot」。**这条还没定，不要当结论用。**
 
 ---
 
@@ -277,7 +275,7 @@ running / queued --BlockAgent--> blocked
 因此桌面与浏览器不会出现「一边有、一边没有」。`main.tsx` 的判定顺序是
 宿主注入 → 网关可达 → 预览替身，预览只在前两者都不成立时启用，且写操作必须显式说明未执行。
 
-**系统提示缓存边界**：系统提示在装配时拆成两段——静态段（身份、行为规则、工具使用规则、边界防御声明）与动态段（工作区根、渠道提示、技能清单/学习摘要/领域板/知识命中等会话级注入块）。静态段拼在最前、动态段固定尾部，两段在构造时冻结，循环每轮原样重申；静态段在同一运行内逐字节不变，为 OpenAI 兼容 / DeepSeek 等服务端自动前缀缓存提供稳定前缀。当前所有 provider 都走 OpenAI 兼容网关，请求体**未打** Anthropic `cache_control` 标记；待接 Anthropic 原生客户端后，在静态段末尾补 `cache_control`（OpenAI 兼容形状不挂）。
+**系统提示缓存边界**：系统提示在装配时拆成两段——静态段（身份、行为规则、工具使用规则、边界防御声明）与动态段（工作区根、渠道提示、技能清单、已挂笔记等会话级注入块）。静态段拼在最前、动态段固定尾部，两段在构造时冻结，循环每轮原样重申；静态段在同一运行内逐字节不变，为 OpenAI 兼容 / DeepSeek 等服务端自动前缀缓存提供稳定前缀。当前所有 provider 都走 OpenAI 兼容网关，请求体**未打** Anthropic `cache_control` 标记；待接 Anthropic 原生客户端后，在静态段末尾补 `cache_control`（OpenAI 兼容形状不挂）。
 
 写操作在 `Registry.Invoke` 里分两步：先调工具的 `Preview`（标题、命令、diff），策略拦截的直接以 `denied` 结束；再由审批中心挂起，等卡片决定。**权限模式先于逐次审批**（见 5.9b）。卡片会标明申请方（含子系统会话及其根会话）以及为什么现在要问。允许一次只放行这一次；本会话允许按「会话 + 工具 + 工作区根（bash 再加命令族签名）」记忆，删会话即失效，桌面、终端、飞书勾选都会落盘；本项目总是允许写入 `<数据目录>/project-allow.json`，按工作区根隔离。等待上限 30 分钟，ctx 取消（按停止）也会收起卡片，超时或取消一律按拒绝，不会自动放行。
 
@@ -311,7 +309,7 @@ running / queued --BlockAgent--> blocked
 Supervisor 和 `delegate` 工具共用同一套执行内核 `runSpawn`，区别只在谁给出子任务列表：
 Supervisor 让模型先拆一次（`planWithModel`），`delegate` 由模型在工具调用里直接给出（不再拆第二次，避免双重推理）。
 
-上限与语义，逐条对照行业一手规则（依据见 `docs/reviews/research-multi-agent-orchestration.md`）：
+上限与语义：
 
 | 项 | 取值 | why |
 |---|---|---|
@@ -378,8 +376,7 @@ Supervisor（`backend=supervisor`）：侧栏「自动拆任务」填一句目�
 - 附加目录同样过 `TooBroad`（不能是主目录/桌面/文稿/下载），且必须真实存在
 - **不从附加目录加载技能或知识**：放宽的是文件访问，不是配置
 
-依据见 `docs/reviews/research-workspace-roots.md`（Grok Bot 的 `workspacePaths`、
-Claude Code 的 `--add-dir` / `permissions.additionalDirectories` 一手证据）。
+附加目录对齐常见编码助手的「额外工作区根」做法，不把文件访问的放宽扩展到配置加载。
 单根时行为与改造前完全一致，`roots_test.go` 守住这条。
 
 ### 5.6 会话级配置（单一事实源）
@@ -650,7 +647,7 @@ MCP 默认只读工作区 `.mcp.json`（及工作区 `.cursor/mcp.json`）和本
 | 视觉与可读性 | 🟡 持续 | 字号刻度、失效 token、氛围层、阅读宽度已修；16 张界面截图巡检见 `e2e/visual-audit.spec.ts` |
 | 检查器的改动 | ✅ 已落地 | `API.SessionChanges` + CLI `/diff` 共用会话工作区快照；可打开真实 diff；空态如实说明 |
 | 检查器的任务 | ❌ 不做 | 不另开任务页或任务模型；计划任务在计划页 |
-| composer 未抽成模块 | ❌ 未做 | 单聊/群聊各一个输入框，切换丢草稿。见 `docs/reviews/review-recheck-2026-11-25.md` #5 |
+| composer 未抽成模块 | ❌ 未做 | 单聊/群聊各一个输入框，切换会话丢草稿 |
 | channel / agent 落盘重复 | ❌ 未做 | `goSave` / 原子写各一份。**纯结构收益，等真实需求压出来再抽**，不凭空做泛型 |
 | shell 流式输出；命令超时 | ✅ 已落地 | bash 与手动执行都流式推送；默认 120 秒，到点杀进程组并返回已有输出。取消与超时分开标注 |
 | API Key / 飞书 Secret 明文 | 🔴 未做 | `config.json` 权限 600；会话 Key 在 `sessions.db` 的会话载荷里。**交付给别人前必须解决** |
@@ -661,7 +658,6 @@ MCP 默认只读工作区 `.mcp.json`（及工作区 `.cursor/mcp.json`）和本
 ### 成熟度判定
 
 **不是 demo，是「作者本人可用的生产工具」。** 离「能交给别人用」差三件：**签名分发、密钥进钥匙串、失败可解释做进界面**。
-依据与同赛道竞品数据见 `docs/reviews/research-product-value-and-maturity.md`。
 
 ---
 
@@ -684,15 +680,10 @@ MCP 默认只读工作区 `.mcp.json`（及工作区 `.cursor/mcp.json`）和本
 **不做什么**：不做三方合并、不做跨机器锁、不做 CRDT。冲突的语义只有写的人知道，工具只负责把冲突
 变成一次明确的失败。
 
-**编码能力同源的三个闭环**（详见 `docs/reviews/req-code-capability-2026-11-26.md` §9）：verify 带相关测试、
-连续 3 次未过即停并交人、`repo_map` 导航、`changeset` 收尾自查。
+**编码能力同源的三个闭环**：verify 带相关测试、连续 3 次未过即停并交人、`repo_map` 导航、
+`changeset` 收尾自查（与 CLI `/diff`、检查器「改动」共用同一份会话工作区快照）。
 
 ## 8. 参考
 
 - MyGo: https://github.com/egoist/mygo
-- 架构评审历史：`docs/reviews/`（提案，不是当前行为）
-- **评审复核**：`docs/reviews/review-recheck-2026-11-25.md`——三份旧评审逐条对当前代码的核对结果。
-  报告超过一个月未复核的按「待复核」对待，不能当决策依据
-- 产品价值与成熟度：`docs/reviews/research-product-value-and-maturity.md`
-- 工作区边界与 Grok Bot 实测：`docs/reviews/research-workspace-roots.md`
-- 产品形态一手调研：`docs/reviews/research-product-forms.md`
+- 用户说明见仓库根目录 `README.md`

@@ -66,6 +66,7 @@ func (s *Store) Close() error {
 
 // Migrate 建表 / 建索引 / 建 FTS 虚表 / 建同步触发器，全部 IF NOT EXISTS，
 // 可重复执行，不会报错或产生重复对象。
+// 仍会确保 facts 表存在，以便打开旧的 memory.db；产品路径不再读写该表。
 func (s *Store) Migrate() error {
 	ctx := context.Background()
 
@@ -237,7 +238,8 @@ func (s *Store) AppendEvent(ctx context.Context, e Event) (int64, error) {
 	return res.LastInsertId()
 }
 
-// Stats 返回三类记录的条数与最新写入时间。
+// Stats 返回事件与笔记的条数，以及这两类记录里最新的写入时间。
+// 不统计旧库中可能残留的 facts 表。
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var st Stats
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&st.Events); err != nil {
@@ -246,15 +248,11 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notes`).Scan(&st.Notes); err != nil {
 		return st, err
 	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM facts`).Scan(&st.Facts); err != nil {
-		return st, err
-	}
 	var last sql.NullInt64
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT MAX(t) FROM (
 			SELECT MAX(created_at) AS t FROM events
-			UNION ALL SELECT MAX(created_at) FROM notes
-			UNION ALL SELECT MAX(created_at) FROM facts
+			UNION ALL SELECT MAX(updated_at) FROM notes
 		)`).Scan(&last); err != nil {
 		return st, err
 	}
@@ -301,41 +299,6 @@ func (s *Store) UpsertNote(ctx context.Context, n Note) (int64, error) {
 	var id int64
 	err = s.db.QueryRowContext(ctx,
 		`SELECT id FROM notes WHERE source = ? AND title = ?`, n.Source, n.Title).Scan(&id)
-	if err != nil {
-		return 0, err
-	}
-	return id, nil
-}
-
-// PutFact 按 (subject, predicate, object) 写入事实；已存在则刷新置信度与来源事件，
-// 不会产生重复行。返回事实 id。
-func (s *Store) PutFact(ctx context.Context, f Fact) (int64, error) {
-	if f.CreatedAt == 0 {
-		f.CreatedAt = s.now().UTC().Unix()
-	}
-	if f.Confidence <= 0 {
-		f.Confidence = 1
-	}
-	var sourceEvent any
-	if f.SourceEventID > 0 {
-		sourceEvent = f.SourceEventID
-	}
-
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO facts (subject, predicate, object, confidence, source_event_id, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(subject, predicate, object) DO UPDATE SET
-			confidence = excluded.confidence,
-			source_event_id = excluded.source_event_id`,
-		f.Subject, f.Predicate, f.Object, f.Confidence, sourceEvent, f.CreatedAt)
-	if err != nil {
-		return 0, err
-	}
-
-	var id int64
-	err = s.db.QueryRowContext(ctx,
-		`SELECT id FROM facts WHERE subject = ? AND predicate = ? AND object = ?`,
-		f.Subject, f.Predicate, f.Object).Scan(&id)
 	if err != nil {
 		return 0, err
 	}

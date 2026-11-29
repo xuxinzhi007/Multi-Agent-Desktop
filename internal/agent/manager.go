@@ -159,7 +159,6 @@ type Manager struct {
 	// memory 是会话事件日志库（memory.db）；nil 表示未启用（测试/无数据目录）。
 	memory   *memory.Store
 	skills   SkillStore
-	feed     Feed
 	channels ChannelRoster
 	feishuOn bool
 	// approvals 是写操作审批中心；nil 表示不审批（测试/无界面）。

@@ -351,3 +351,11 @@ func (m *Manager) UndoLastTurn(agentID string) (int, error) {
 	_ = m.saveNow()
 	return removed, nil
 }
+
+func clipRunes(s string, n int) string {
+	rs := []rune(s)
+	if len(rs) <= n {
+		return s
+	}
+	return string(rs[:n]) + "…"
+}

@@ -62,54 +62,6 @@ func (s *Store) queryNotes(ctx context.Context, query string, limit int) (*sql.R
 		ftsPhrase(query), likePattern(query), likePattern(query), limit)
 }
 
-// SearchFacts 检索事实：FTS5 trigram 召回 + LIKE 兜底，按创建时间倒序。
-// 空查询等价于返回最近的事实，不报错。limit <= 0 默认 20。
-func (s *Store) SearchFacts(ctx context.Context, query string, limit int) ([]Fact, error) {
-	if limit <= 0 {
-		limit = 20
-	}
-	query = strings.TrimSpace(query)
-
-	rows, err := s.queryFacts(ctx, query, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make([]Fact, 0, limit)
-	for rows.Next() {
-		var f Fact
-		var sourceEvent sql.NullInt64
-		if err := rows.Scan(&f.ID, &f.Subject, &f.Predicate, &f.Object,
-			&f.Confidence, &sourceEvent, &f.CreatedAt); err != nil {
-			return nil, err
-		}
-		if sourceEvent.Valid {
-			f.SourceEventID = sourceEvent.Int64
-		}
-		out = append(out, f)
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) queryFacts(ctx context.Context, query string, limit int) (*sql.Rows, error) {
-	if query == "" {
-		return s.db.QueryContext(ctx,
-			`SELECT id, subject, predicate, object, confidence, source_event_id, created_at
-			 FROM facts ORDER BY created_at DESC, id DESC LIMIT ?`, limit)
-	}
-	pat := likePattern(query)
-	return s.db.QueryContext(ctx,
-		`SELECT id, subject, predicate, object, confidence, source_event_id, created_at
-		 FROM facts
-		 WHERE id IN (SELECT rowid FROM facts_fts WHERE facts_fts MATCH ?)
-		    OR subject   LIKE ? ESCAPE '\'
-		    OR predicate LIKE ? ESCAPE '\'
-		    OR object    LIKE ? ESCAPE '\'
-		 ORDER BY created_at DESC, id DESC LIMIT ?`,
-		ftsPhrase(query), pat, pat, pat, limit)
-}
-
 // SearchEvents 检索流水事件：FTS5 trigram 召回 + LIKE 兜底，按时间倒序。
 // agentID 非空时只看归属该 agent 的事件；空查询返回最近事件。limit <= 0 默认 20。
 func (s *Store) SearchEvents(ctx context.Context, query, agentID string, limit int) ([]Event, error) {
@@ -157,8 +109,9 @@ func (s *Store) queryEvents(ctx context.Context, query, agentID string, limit in
 		append(args, ftsPhrase(query), pat, limit)...)
 }
 
-// SearchAll 合并检索 events / notes / facts，按时间倒序去重后返回。
-// agentID 只过滤事件（笔记与事实没有会话归属字段）。limit <= 0 默认 20，上限 30。
+// SearchAll 合并检索 events / notes，按时间倒序去重后返回。
+// 不检索旧库中可能残留的 facts 表。agentID 只过滤事件（笔记没有会话归属字段）。
+// limit <= 0 默认 20，上限 30。
 func (s *Store) SearchAll(ctx context.Context, query, agentID string, limit int) ([]Item, error) {
 	if limit <= 0 {
 		limit = 20
@@ -175,12 +128,8 @@ func (s *Store) SearchAll(ctx context.Context, query, agentID string, limit int)
 	if err != nil {
 		return nil, err
 	}
-	facts, err := s.SearchFacts(ctx, query, limit)
-	if err != nil {
-		return nil, err
-	}
 
-	out := make([]Item, 0, len(events)+len(notes)+len(facts))
+	out := make([]Item, 0, len(events)+len(notes))
 	seen := map[string]struct{}{}
 	add := func(it Item) {
 		key := it.Kind + ":" + strings.TrimSpace(it.Source) + ":" + it.AgentID + ":" +
@@ -211,17 +160,6 @@ func (s *Store) SearchAll(ctx context.Context, query, agentID string, limit int)
 			Title:     n.Title,
 			Snippet:   excerpt(n.Body, 160),
 			CreatedAt: n.UpdatedAt,
-		})
-	}
-	for _, f := range facts {
-		title := strings.TrimSpace(f.Subject + " " + f.Predicate)
-		add(Item{
-			ID:        f.ID,
-			Kind:      "fact",
-			Source:    "",
-			Title:     title,
-			Snippet:   excerpt(f.Object, 160),
-			CreatedAt: f.CreatedAt,
 		})
 	}
 
@@ -267,16 +205,10 @@ func excerpt(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
-// countNotes / countFacts 仅用于测试断言幂等性。
+// countNotes / countEvents 仅用于测试断言幂等性。
 func (s *Store) countNotes(ctx context.Context) (int, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM notes`).Scan(&n)
-	return n, err
-}
-
-func (s *Store) countFacts(ctx context.Context) (int, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM facts`).Scan(&n)
 	return n, err
 }
 

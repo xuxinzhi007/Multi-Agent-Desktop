@@ -12,7 +12,7 @@ import {
  *
  * 契约（api_memory.go / 生成物 src/mygo.ts）：
  * - `API.MemoryStatus` → 总览视图（available / path / 计数 / 大小 / 最近写入 / error）
- * - `API.MemorySearch(query, agentId, limit)` → 日志命中（事件，以及此库里已有的笔记/事实行）
+ * - `API.MemorySearch(query, agentId, limit)` → 日志命中（事件，以及此库里已有的手写条目）
  * - `API.MemoryRecent(limit)` → 最近写入的日志
  * - `API.MemoryNotes(limit)` → 此库手写条目列表
  * - `API.MemoryUpsertNote(title, body, tags)` → 笔记 id
@@ -34,7 +34,6 @@ export const MEMORY_DISABLED: MemoryStatusView = {
   dbBytes: 0,
   events: 0,
   notes: 0,
-  facts: 0,
   lastWriteAt: 0,
   error: '',
 }
@@ -64,7 +63,6 @@ function normalizeStatus(raw: unknown): MemoryStatusView {
     dbBytes: num(r.dbBytes),
     events: num(r.events),
     notes: num(r.notes),
-    facts: num(r.facts),
     lastWriteAt: num(r.lastWriteAt),
     error: str(r.error),
   }

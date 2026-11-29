@@ -76,8 +76,6 @@ function kindLabel(kind: string): string {
   switch (kind) {
     case 'note':
       return '手写条目'
-    case 'fact':
-      return '旧事实行'
     default:
       return '日志'
   }
@@ -86,7 +84,6 @@ function kindLabel(kind: string): string {
 const KIND_BADGE: Record<string, string> = {
   message: 'c-badge',
   note: 'c-badge c-badge--accent',
-  fact: 'c-badge c-badge--success',
 }
 
 export default function MemoryPage({
@@ -251,9 +248,6 @@ export default function MemoryPage({
               </span>
               <span style={META_STYLE}>
                 笔记 <strong>{status.notes}</strong>
-              </span>
-              <span style={META_STYLE}>
-                事实 <strong>{status.facts}</strong>
               </span>
               <span style={META_STYLE}>库大小 {formatBytes(status.dbBytes)}</span>
               {status.path && (

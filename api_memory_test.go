@@ -69,7 +69,7 @@ func TestMemoryWiredStore(t *testing.T) {
 	if !st.Available {
 		t.Fatalf("接库后 Available 应为 true：%+v", st)
 	}
-	if st.Events != 0 || st.Notes != 0 || st.Facts != 0 {
+	if st.Events != 0 || st.Notes != 0 {
 		t.Errorf("空库计数应为 0：%+v", st)
 	}
 

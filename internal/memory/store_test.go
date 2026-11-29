@@ -48,20 +48,6 @@ func TestStoreCRUD(t *testing.T) {
 		t.Fatalf("note id should be positive")
 	}
 
-	factID, err := s.PutFact(ctx, Fact{
-		Subject:       "小新",
-		Predicate:     "城市",
-		Object:        "长沙",
-		Confidence:    0.8,
-		SourceEventID: evID,
-	})
-	if err != nil {
-		t.Fatalf("PutFact: %v", err)
-	}
-	if factID <= 0 {
-		t.Fatalf("fact id should be positive")
-	}
-
 	events, err := s.ListRecent(ctx, 10)
 	if err != nil {
 		t.Fatalf("ListRecent: %v", err)
@@ -76,14 +62,6 @@ func TestStoreCRUD(t *testing.T) {
 	}
 	if len(notes) != 1 || notes[0].ID != noteID {
 		t.Fatalf("SearchNotes mismatch: %+v", notes)
-	}
-
-	facts, err := s.SearchFacts(ctx, "小新", 10)
-	if err != nil {
-		t.Fatalf("SearchFacts: %v", err)
-	}
-	if len(facts) != 1 || facts[0].ID != factID || facts[0].SourceEventID != evID {
-		t.Fatalf("SearchFacts mismatch: %+v", facts)
 	}
 }
 
@@ -100,15 +78,6 @@ func TestChineseSearch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertNote: %v", err)
 	}
-	_, err = s.PutFact(ctx, Fact{
-		Subject:   "茶颜悦色",
-		Predicate: "品类",
-		Object:    "新中式茶饮",
-	})
-	if err != nil {
-		t.Fatalf("PutFact: %v", err)
-	}
-
 	// 4 字词：trigram 路径。
 	notes, err := s.SearchNotes(ctx, "茶颜悦色", 10)
 	if err != nil {
@@ -125,14 +94,6 @@ func TestChineseSearch(t *testing.T) {
 	}
 	if len(notes) != 1 {
 		t.Fatalf("LIKE 中文短词应命中 1 条，got %d: %+v", len(notes), notes)
-	}
-
-	facts, err := s.SearchFacts(ctx, "茶饮", 10)
-	if err != nil {
-		t.Fatalf("SearchFacts: %v", err)
-	}
-	if len(facts) != 1 {
-		t.Fatalf("中文事实查询应命中 1 条，got %d: %+v", len(facts), facts)
 	}
 }
 
@@ -169,39 +130,6 @@ func TestUpsertNoteIdempotent(t *testing.T) {
 	}
 	if len(notes) != 1 || notes[0].Body != "终稿" || notes[0].Tags != "final" {
 		t.Fatalf("覆盖更新未生效：%+v", notes)
-	}
-}
-
-func TestPutFactIdempotent(t *testing.T) {
-	ctx := context.Background()
-	s := mustOpen(t)
-
-	id1, err := s.PutFact(ctx, Fact{Subject: "小新", Predicate: "岗位", Object: "后端", Confidence: 0.6})
-	if err != nil {
-		t.Fatalf("first PutFact: %v", err)
-	}
-	id2, err := s.PutFact(ctx, Fact{Subject: "小新", Predicate: "岗位", Object: "后端", Confidence: 0.95})
-	if err != nil {
-		t.Fatalf("second PutFact: %v", err)
-	}
-	if id1 != id2 {
-		t.Fatalf("同一三元组应复用同一行：id1=%d id2=%d", id1, id2)
-	}
-
-	count, err := s.countFacts(ctx)
-	if err != nil {
-		t.Fatalf("countFacts: %v", err)
-	}
-	if count != 1 {
-		t.Fatalf("重复 PutFact 不应产生重复行，count=%d", count)
-	}
-
-	facts, err := s.SearchFacts(ctx, "后端", 10)
-	if err != nil {
-		t.Fatalf("SearchFacts: %v", err)
-	}
-	if len(facts) != 1 || facts[0].Confidence != 0.95 {
-		t.Fatalf("置信度覆盖未生效：%+v", facts)
 	}
 }
 
@@ -253,23 +181,12 @@ func TestEmptyQuery(t *testing.T) {
 	if _, err := s.UpsertNote(ctx, Note{Title: "笔记A", Body: "内容A", Source: "t"}); err != nil {
 		t.Fatalf("seed note: %v", err)
 	}
-	if _, err := s.PutFact(ctx, Fact{Subject: "甲", Predicate: "关系", Object: "乙"}); err != nil {
-		t.Fatalf("seed fact: %v", err)
-	}
-
 	notes, err := s.SearchNotes(ctx, "", 10)
 	if err != nil {
 		t.Fatalf("empty SearchNotes: %v", err)
 	}
 	if len(notes) != 1 {
 		t.Fatalf("空查询应返回 1 条最近笔记，got %d", len(notes))
-	}
-	facts, err := s.SearchFacts(ctx, "   ", 10)
-	if err != nil {
-		t.Fatalf("blank SearchFacts: %v", err)
-	}
-	if len(facts) != 1 {
-		t.Fatalf("空白查询应返回 1 条最近事实，got %d", len(facts))
 	}
 }
 
@@ -300,5 +217,38 @@ func TestFixedClock(t *testing.T) {
 	}
 	if updatedAt != now.Unix() {
 		t.Fatalf("updated_at 应刷新到新时钟：got %d want %d", updatedAt, now.Unix())
+	}
+}
+
+// 旧库里可能残留 facts 行：SearchAll 与 Stats 都不得把它当成记忆。
+func TestSearchAllAndStatsIgnoreLeftoverFacts(t *testing.T) {
+	ctx := context.Background()
+	s := mustOpen(t)
+
+	if _, err := s.AppendEvent(ctx, Event{Kind: "message", Content: "用户在问接口约定", AgentID: "a"}); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO facts (subject, predicate, object, confidence, created_at) VALUES (?, ?, ?, 1, ?)`,
+		"残留主语", "关系", "不应出现在检索里", s.now().UTC().Unix()); err != nil {
+		t.Fatalf("insert leftover fact: %v", err)
+	}
+
+	items, err := s.SearchAll(ctx, "残留", "", 10)
+	if err != nil {
+		t.Fatalf("SearchAll: %v", err)
+	}
+	for _, it := range items {
+		if it.Kind == "fact" || it.Title == "残留主语 关系" || it.Snippet == "不应出现在检索里" {
+			t.Fatalf("SearchAll 不应返回 facts：%+v", items)
+		}
+	}
+
+	st, err := s.Stats(ctx)
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if st.Events != 1 {
+		t.Fatalf("Stats.Events=%d", st.Events)
 	}
 }

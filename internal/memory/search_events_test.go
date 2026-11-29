@@ -138,15 +138,11 @@ func TestStatsAndDeleteNote(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertNote: %v", err)
 	}
-	if _, err := s.PutFact(ctx, Fact{Subject: "甲", Predicate: "关系", Object: "乙"}); err != nil {
-		t.Fatalf("PutFact: %v", err)
-	}
-
 	st, err := s.Stats(ctx)
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
-	if st.Events != 1 || st.Notes != 1 || st.Facts != 1 {
+	if st.Events != 1 || st.Notes != 1 {
 		t.Fatalf("Stats 计数不符：%+v", st)
 	}
 	if st.LastWriteAt <= 0 {
