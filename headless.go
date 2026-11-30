@@ -176,6 +176,17 @@ type headlessIO struct {
 	forceNoTTY   bool
 	jsonMode     bool
 	finalText    string
+
+	// 长任务没有界面可看，只能靠这几行计数判断「在干活 / 卡死 / 快完了」。
+	startedAt time.Time
+	round     int
+	toolCalls int
+	lastTool  string
+	lastBeat  time.Time
+	// verifyFailed / verifyDetail 记录最后一次 verify 的结果。
+	// 收尾时如果它失败了，要说清楚「验证没过」而不是静默结束。
+	verifyFailed bool
+	verifyDetail string
 }
 
 func (h *headlessIO) inputIsTTY() bool {
@@ -217,13 +228,33 @@ func (h *headlessIO) write(event string, data any) {
 			h.mu.Lock()
 			if h.errOut != nil {
 				if v.Phase == "start" {
+					h.toolCalls++
+					h.lastTool = v.Tool
+					h.lastBeat = time.Now()
 					label := strings.TrimSpace(v.Content)
 					if label == "" {
 						label = v.Tool
 					}
-					fmt.Fprintf(h.errOut, "▸ %s\n", label)
+					// 计数跟耗时一起打：长任务里用户判断「是不是卡死了」就靠这一行。
+					if h.jsonMode || h.startedAt.IsZero() {
+						fmt.Fprintf(h.errOut, "▸ %s\n", label)
+					} else {
+						fmt.Fprintf(h.errOut, "▸ [%s] 工具 #%d %s\n",
+							humanSince(h.startedAt), h.toolCalls, label)
+					}
+					if v.Tool == "verify" {
+						h.verifyFailed = v.Status == "error" || v.Status == "timeout"
+						h.verifyDetail = firstLine(v.Content)
+					}
 				} else if v.Status == "error" || v.Status == "timeout" {
-					fmt.Fprintf(h.errOut, "✗ %s (%s)\n", v.Tool, v.Status)
+					// 错误详情就在 v.Content 里。只打 status 等于把「为什么失败」扔了：
+					// 实测模型只能自己猜越界还是参数错，用户更无从判断。
+					reason := firstLine(v.Content)
+					if reason == "" {
+						fmt.Fprintf(h.errOut, "✗ %s (%s)\n", v.Tool, v.Status)
+					} else {
+						fmt.Fprintf(h.errOut, "✗ %s (%s)：%s\n", v.Tool, v.Status, clipRunes(reason, 200))
+					}
 				} else if v.Diff != "" {
 					// 没有界面的模式下，这是唯一能看到「到底改了什么」的地方。
 					// 走 stderr：stdout 只留模型的回答，管道下游不会被改动明细污染。
@@ -238,6 +269,7 @@ func (h *headlessIO) write(event string, data any) {
 		if v, ok := toAgentDelta(data); ok && v.Delta != "" {
 			h.mu.Lock()
 			h.sawDelta = true
+			h.lastBeat = time.Now()
 			if !h.jsonMode && h.out != nil {
 				fmt.Fprintf(h.out, "%s", v.Delta)
 			}
@@ -545,7 +577,11 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 			return finishCLIResult(h, args, id, "", err)
 		}
 		waitCLIMCP(ctx, mgr)
+		// 长任务里模型可能连续几分钟不输出任何东西（长思考、上游慢）。
+		// 没有心跳时用户分不清「在干活」还是「卡死了」。
+		stopBeat := startHeadlessHeartbeat(h)
 		text, err := mgr.RunPrompt(ctx, id, args.taskText())
+		stopBeat()
 		if h != nil && h.deniedNoTTY {
 			if err == nil {
 				err = errApprovalNoTTY
@@ -554,6 +590,7 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 		if text == "" && h != nil {
 			text = h.finalText
 		}
+		h.reportVerifyOutcome()
 		return finishCLIResult(h, args, id, text, err)
 	}
 
@@ -684,5 +721,116 @@ const cliUsage = `用法：
   npm run cli -- -C <目录>         切到指定目录（默认是当前目录）
   npm run cli -- -h                看这段
 
-  等价写法：go run . -headless …  或 multi-agent-desktop-app -headless …
+交互模式（有终端）：
+  Shift+Tab 或 /mode 切换审批档：ask → auto → full → readonly → plan
+  进度、工具行、改动明细都打在 stderr；stdout 只留模型回答。
+  长任务可以用 Esc 停当前这一轮，队列里没跑的会一并清掉。
+
+脚本模式（-p，没有交互终端）：
+  写操作、bash 都需要审批，而无终端时审批一律按拒绝，不会偷偷放行。
+  只读命令（ls / find / grep / git status / cat 等）自动放行。
+  要跑会改环境的命令，先把这个会话改成 auto 或 full：
+    npm run cli -- -p "任务" --permission full
+  或把会话档位写进配置（会随会话保存）。
+
+退出码：
+  0  成功
+  1  未分类失败
+  2  参数错误
+  3  被审批拒绝
+  4  无交互终端且操作需要审批
+
+等价写法：go run . -headless …  或 multi-agent-desktop-app -headless …
 `
+
+// reportVerifyOutcome 在 verify 没过时说清楚。
+//
+// 以前 verify 失败只打一行 「✗ verify (error)」就结束了：模型改完就停、
+// 人不知道验证没过、也不知道下一步该不该重跑。长任务的收尾门禁不能是黑洞。
+func (h *headlessIO) reportVerifyOutcome() {
+	if h == nil || h.errOut == nil {
+		return
+	}
+	h.mu.Lock()
+	failed := h.verifyFailed
+	detail := h.verifyDetail
+	h.mu.Unlock()
+	if !failed {
+		return
+	}
+	line := "⚠ 验证未通过，这一轮的改动还不算完成。"
+	if detail != "" {
+		line += "\n   " + detail
+	}
+	line += "\n   可以接着说「把 verify 跑绿」让它继续修。"
+	fmt.Fprintf(h.errOut, "%s\n", line)
+}
+
+// humanSince 把「从 started 到现在」压成一段短时长，用在一行里。
+func humanSince(started time.Time) string {
+	d := time.Since(started)
+	if d < time.Second {
+		return "0s"
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+}
+
+// startHeadlessHeartbeat 每 15 秒打一行进度。静默太久才打，
+// 正常跑得快的任务不会看到这些行。返回的函数停心跳。
+func startHeadlessHeartbeat(h *headlessIO) func() {
+	if h == nil || h.errOut == nil || h.jsonMode {
+		return func() {}
+	}
+	const interval = 15 * time.Second
+	done := make(chan struct{})
+	var once sync.Once
+
+	h.mu.Lock()
+	if h.startedAt.IsZero() {
+		h.startedAt = time.Now()
+	}
+	h.lastBeat = time.Now()
+	h.mu.Unlock()
+
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				h.mu.Lock()
+				// 刚有输出就不重复：心跳是「静默太久」的信号，不是计时器。
+				idle := time.Since(h.lastBeat)
+				tools := h.toolCalls
+				last := h.lastTool
+				elapsed := humanSince(h.startedAt)
+				h.lastBeat = time.Now()
+				h.mu.Unlock()
+				if idle < interval {
+					continue
+				}
+				line := fmt.Sprintf("… [%s] 仍在进行：已调用 %d 次工具", elapsed, tools)
+				if last != "" {
+					line += "，最近 " + last
+				}
+				fmt.Fprintf(h.errOut, "%s\n", line)
+			}
+		}
+	}()
+
+	return func() { once.Do(func() { close(done) }) }
+}
+
+// clipRunes 按字符数截断，避免把多字节字符切坏。
+func clipRunes(s string, n int) string {
+	r := []rune(strings.TrimSpace(s))
+	if n <= 0 || len(r) <= n {
+		return string(r)
+	}
+	return string(r[:n]) + "…"
+}

@@ -297,3 +297,41 @@ func TestStreamRetriesStaleConnection(t *testing.T) {
 		t.Fatalf("应当正好重试一次，实际请求数 %d", n)
 	}
 }
+
+// 上游超时必须冒泡成错误，不能变成「没有任何回应」。
+//
+// Scanner 在流被切断时只返回 false，旧实现直接发 Done、不发 Err，
+// 调用方拿到一条空流——界面上就是静默卡死。
+func TestStreamSurfacesDeadlineAsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
+		// 发一条就停住不动，等客户端超时。
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	c := New(Config{
+		Provider: "openai", BaseURL: srv.URL, APIKey: "k", Model: "gpt-4o-mini",
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	stream, err := c.Stream(ctx, []Message{{Role: "user", Content: "hi"}})
+	if err != nil {
+		t.Fatalf("Stream 不该在这里失败：%v", err)
+	}
+	var gotErr string
+	for ch := range stream {
+		if ch.Err != "" {
+			gotErr = ch.Err
+		}
+	}
+	if gotErr == "" {
+		t.Fatal("超时必须作为 Err 冒泡，否则调用方看到的是空回复")
+	}
+	if !strings.Contains(gotErr, "超时") && !strings.Contains(gotErr, "timeout") {
+		t.Fatalf("错误应当说明是超时：%q", gotErr)
+	}
+}

@@ -169,3 +169,58 @@ func checkTargets(cmd string) (bool, string) {
 	}
 	return false, ""
 }
+
+// readOnlyCommands 是不改环境的命令。命中它们的命令在无交互终端时直接放行，
+// 不必等一张永远不会有人点的审批卡。
+//
+// 为什么需要这份清单：`-p`（脚本模式）没有终端，审批一律按拒绝。没有白名单时
+// 一句 `find . -name '*.go'` 都会撞审批墙被拒，模型只能降级成逐文件 read_file，
+// 用户白付 token 和时延；更糟的是模型改用 bash heredoc 写文件，同样被拒，
+// 调研成果直接丢。
+//
+// 判定刻意保守：只认「命令字在开头、且没有任何写/串联符号」的简单形式。
+// 带 > >> | && ; $( ` 等的命令一律不算只读——管道本身可能藏写操作。
+var readOnlyCommands = map[string]bool{
+	"ls": true, "cat": true, "head": true, "tail": true, "wc": true,
+	"grep": true, "egrep": true, "fgrep": true, "rg": true,
+	"find": true, "fd": true, "tree": true,
+	"pwd": true, "whoami": true, "id": true, "uname": true, "date": true,
+	"echo": true, "which": true, "type": true, "file": true, "stat": true,
+	"du": true, "df": true, "sed -n": true,
+	"git status": true, "git log": true, "git diff": true, "git show": true,
+	"git branch": true, "git remote": true, "git blame": true, "git ls-files": true,
+	"go env": true, "go version": true, "go list": true, "go doc": true,
+	"node --version": true, "npm --version": true, "python --version": true,
+}
+
+// shellRewriteTokens 一旦出现，命令就可能写文件或串联别的命令，不再算只读。
+var shellRewriteTokens = []string{
+	">", ">>", "|", "&&", "||", ";", "$(", "`", "&>", "<<",
+	" rm ", " mv ", " cp ", " tee ", " dd ", " chmod ", " chown ",
+	" -delete", " -exec", " xargs ",
+}
+
+// IsReadOnly 判断一条命令是否只读。
+//
+// 判定顺序：先确认没有写/串联符号，再看命令前缀是否落在白名单里。
+// 白名单按前缀匹配（"git status --short" 命中 "git status"），
+// 但要求前缀之后是结尾或空白，避免 "lsblk" 被 "ls" 放行。
+func IsReadOnly(command string) bool {
+	cmd := strings.TrimSpace(command)
+	if cmd == "" {
+		return false
+	}
+	// 换行也算串联多条命令。
+	flat := strings.Join(strings.Fields(strings.ReplaceAll(cmd, "\n", " ; ")), " ")
+	for _, tok := range shellRewriteTokens {
+		if strings.Contains(flat, tok) {
+			return false
+		}
+	}
+	for prefix := range readOnlyCommands {
+		if flat == prefix || strings.HasPrefix(flat, prefix+" ") {
+			return true
+		}
+	}
+	return false
+}

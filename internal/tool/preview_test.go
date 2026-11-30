@@ -100,3 +100,48 @@ func TestDeniedCallCanRetry(t *testing.T) {
 		t.Fatalf("retry ran %d times, want 1", tl.calls.Load())
 	}
 }
+
+// 只读调用不该弹审批：无交互终端时审批一律按拒绝，
+// 不区分的话 `find . -name '*.go'` 这种无害命令也会被拒。
+func TestReadOnlyPreviewSkipsApprover(t *testing.T) {
+	appr := &recordingApprover{allow: false}
+	r, tl := previewRegistry(t, Preview{Title: "运行命令", ReadOnly: true}, appr)
+
+	res := r.Invoke(context.Background(), call("w", `{}`))
+	if res.Status != StatusOK {
+		t.Fatalf("只读调用不该被拒：%q %s", res.Status, res.Content)
+	}
+	if appr.calls != 0 {
+		t.Fatalf("只读调用不该走审批，实际调了 %d 次", appr.calls)
+	}
+	if tl.calls.Load() != 1 {
+		t.Fatalf("tool ran %d times, want 1", tl.calls.Load())
+	}
+}
+
+// 写调用照旧要审批。
+func TestWritePreviewStillNeedsApproval(t *testing.T) {
+	appr := &recordingApprover{allow: true}
+	r, _ := previewRegistry(t, Preview{Title: "写入 a.txt"}, appr)
+
+	if res := r.Invoke(context.Background(), call("w", `{}`)); res.Status != StatusOK {
+		t.Fatalf("允许后应当成功：%q %s", res.Status, res.Content)
+	}
+	if appr.calls != 1 {
+		t.Fatalf("写调用必须走审批，实际 %d 次", appr.calls)
+	}
+}
+
+// 只读调用不改环境，不该触发写意图广播（agent.file.intent）。
+func TestReadOnlyPreviewSkipsWriteIntent(t *testing.T) {
+	var intents int
+	r, _ := previewRegistry(t, Preview{ReadOnly: true}, nil)
+	r.OnWrite = func(Call) { intents++ }
+
+	if res := r.Invoke(context.Background(), call("w", `{}`)); res.Status != StatusOK {
+		t.Fatalf("只读调用不该失败：%q %s", res.Status, res.Content)
+	}
+	if intents != 0 {
+		t.Fatalf("只读调用不该触发写意图，实际 %d 次", intents)
+	}
+}

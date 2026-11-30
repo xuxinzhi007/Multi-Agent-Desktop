@@ -98,9 +98,12 @@ func (b *Bash) Preview(ctx context.Context, raw json.RawMessage) (tool.Preview, 
 	if dir == "" {
 		dir = "(未设置)"
 	}
+	// 只读命令不需要审批：无交互终端时审批一律按拒绝，不区分的话
+	// 一句 `find . -name '*.go'` 也会被拒，模型只能降级成逐文件读。
 	return tool.Preview{
-		Title:  "运行命令",
-		Detail: "目录：" + dir + "\n" + cmd,
+		Title:    "运行命令",
+		Detail:   "目录：" + dir + "\n" + cmd,
+		ReadOnly: shellguard.IsReadOnly(cmd),
 	}, nil
 }
 
