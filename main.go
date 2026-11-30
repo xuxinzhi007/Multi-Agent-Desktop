@@ -1662,6 +1662,11 @@ func main() {
 				api.bot.NoteDelta(data)
 			}
 		}
+		// 子任务进度写进父会话那张卡。没这条转发时 NoteSubtask 永远不会被调到，
+		// 飞书里只会看到「派给 2 个子任务」然后一直停在「正在处理」。
+		if api != nil && api.bot != nil && event == "agent.subtask" {
+			api.bot.NoteSubtask(data)
+		}
 		if api != nil && api.bot != nil && event == "tool.approval" {
 			if v, ok := toApprovalEvent(data); ok {
 				detail := v.Detail

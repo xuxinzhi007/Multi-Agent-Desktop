@@ -1476,12 +1476,26 @@ func (s *Service) addBlock(agentID, block string) {
 	if len(run.lines) > 8 {
 		run.lines = run.lines[len(run.lines)-8:]
 	}
-	text := strings.Join(run.lines, "\n")
+	text := run.renderCardText()
 	cfg := s.cfg
 	card := run.card
 	key := run.key
 	s.mu.Unlock()
 	s.throttledPaint(cfg, card, text, key)
+}
+
+// renderCardText 拼卡片正文：子任务块固定置顶，不随 lines 滚动。
+//
+// 子任务是当前状态，不是历史事件。旧实现把它 append 进 lines，
+// 每来一个 step 就多一团快照，很快撞满 8 块窗口把正文挤掉——
+// 同一个子任务会在卡片里重复出现十几次。
+func (r *liveRun) renderCardText() string {
+	var parts []string
+	if sub := r.subLines(); sub != "" {
+		parts = append(parts, sub)
+	}
+	parts = append(parts, r.lines...)
+	return strings.Join(parts, "\n")
 }
 
 // NoteSubtask 接收派活批次事件，把子任务的开跑/进度/完成写进父会话那张卡片。
@@ -1556,10 +1570,10 @@ func (s *Service) NoteSubtask(data any) {
 	case "batch_done":
 		b.done = true
 	}
-	text := run.subLines()
+	text := run.renderCardText()
 	s.mu.Unlock()
 	if text != "" {
-		s.addBlock(parentID, text)
+		s.paintSubtasks(parentID, text)
 	}
 }
 
@@ -1586,15 +1600,41 @@ func (b *subBatch) find(id string) *subItem {
 	return nil
 }
 
+// paintSubtasks 用整张卡片的当前内容重绘。子任务块在 renderCardText 里置顶，
+// 所以这里只负责拿锁外的快照重画，不往 lines 里追加任何东西。
+func (s *Service) paintSubtasks(agentID, text string) {
+	s.mu.Lock()
+	run := s.runs[agentID]
+	if run == nil || run.closed || run.card == "" {
+		s.mu.Unlock()
+		return
+	}
+	cfg := s.cfg
+	card := run.card
+	key := run.key
+	s.mu.Unlock()
+	s.throttledPaint(cfg, card, text, key)
+}
+
 // subLines 把子任务渲染成几行带图标的状态。
 // 只给看得懂的信息：在做哪块、到哪一步、完了没有。不铺工具参数。
 func (r *liveRun) subLines() string {
 	if len(r.subs) == 0 {
 		return ""
 	}
+	// 稳定头：一眼看出这批子任务是在跑、在等、还是完了。
+	// 只有一行，不会因为状态变化而跳行。
+	total, done, failed := 0, 0, 0
 	var out []string
 	for _, b := range r.subs {
 		for _, it := range b.items {
+			total++
+			switch it.Status {
+			case "done":
+				done++
+			case "failed":
+				failed++
+			}
 			mark := "⏳"
 			switch it.Status {
 			case "done":
@@ -1612,7 +1652,19 @@ func (r *liveRun) subLines() string {
 			out = append(out, line)
 		}
 	}
-	return strings.Join(out, "\n")
+
+	head := "子任务 "
+	switch {
+	case done+failed == 0:
+		head += fmt.Sprintf("0/%d 进行中", total)
+	case done+failed < total:
+		head += fmt.Sprintf("%d/%d 已完成", done+failed, total)
+	case failed > 0:
+		head += fmt.Sprintf("全部结束（%d 个失败）", failed)
+	default:
+		head += fmt.Sprintf("%d/%d 全部完成", done, total)
+	}
+	return head + "\n" + strings.Join(out, "\n")
 }
 
 // subToolLine 把子任务的工具名收成一句人话。

@@ -222,6 +222,13 @@ func (h *Hub) NoteTool(data any) {
 	}
 }
 
+// NoteSubtask 接收派活批次事件，子任务进度写进父会话那张卡。
+func (h *Hub) NoteSubtask(data any) {
+	for _, svc := range h.snapshot() {
+		svc.NoteSubtask(data)
+	}
+}
+
 // Ask 让正在回答的机器人把批准卡片发到对应的飞书对话。
 func (h *Hub) Ask(v Ask) {
 	for _, svc := range h.snapshot() {

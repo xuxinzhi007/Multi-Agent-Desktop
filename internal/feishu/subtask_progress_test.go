@@ -144,3 +144,122 @@ func TestCommandHelpMentionsNewCommands(t *testing.T) {
 		}
 	}
 }
+
+// 子任务块必须固定置顶、整块替换，不能每来一个 step 就 append 一份快照。
+// 旧实现下同一个子任务会重复出现十几次，很快撞满 8 块窗口把正文顶掉。
+func TestSubtaskBlockDoesNotDuplicateInCard(t *testing.T) {
+	var painted []string
+	s := New(Hooks{
+		Roster: func() []Named { return []Named{{ID: "a1", Name: "主会话", Status: "running"}} },
+		Working: func(_ context.Context, _, _, _, _, _ string) (string, error) {
+			return "om_card", nil
+		},
+		Patch: func(_ context.Context, _, _, _, text, _ string) error {
+			painted = append(painted, text)
+			return nil
+		},
+	})
+	s.cfg = Config{AppID: "cli", AppSecret: "sec", AgentID: "a1"}
+	s.throttleInterval = 0
+	run, err := s.reserve("a1", "om_user", "oc", func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.card = "om_card"
+
+	s.NoteSubtask(map[string]any{
+		"parentId": "a1", "batchId": "b1", "phase": "batch_start",
+		"items": []any{map[string]any{"childId": "c1", "name": "选手A", "mode": "read"}},
+	})
+	// 连续 5 个 step：卡片里「选手A」只能出现一次。
+	for i := 0; i < 5; i++ {
+		s.NoteSubtask(map[string]any{
+			"parentId": "a1", "batchId": "b1", "phase": "step", "childId": "c1", "tool": "read_file",
+		})
+	}
+
+	last := painted[len(painted)-1]
+	if n := strings.Count(last, "选手A"); n != 1 {
+		t.Fatalf("子任务在卡片里应当只出现一次，实际 %d 次：\n%s", n, last)
+	}
+}
+
+// 子任务块有稳定头：一眼看出在进行中还是完了。
+func TestSubtaskHeaderShowsProgress(t *testing.T) {
+	var painted []string
+	s := New(Hooks{
+		Roster: func() []Named { return []Named{{ID: "a1", Name: "主会话", Status: "running"}} },
+		Working: func(_ context.Context, _, _, _, _, _ string) (string, error) {
+			return "om_card", nil
+		},
+		Patch: func(_ context.Context, _, _, _, text, _ string) error {
+			painted = append(painted, text)
+			return nil
+		},
+	})
+	s.cfg = Config{AppID: "cli", AppSecret: "sec", AgentID: "a1"}
+	s.throttleInterval = 0
+	run, _ := s.reserve("a1", "om_user", "oc", func() {})
+	run.card = "om_card"
+
+	s.NoteSubtask(map[string]any{
+		"parentId": "a1", "batchId": "b1", "phase": "batch_start",
+		"items": []any{
+			map[string]any{"childId": "c1", "name": "选手A"},
+			map[string]any{"childId": "c2", "name": "选手B"},
+		},
+	})
+	if got := painted[len(painted)-1]; !strings.Contains(got, "0/2") {
+		t.Fatalf("开头应当显示 0/2 进行中：\n%s", got)
+	}
+
+	s.NoteSubtask(map[string]any{
+		"parentId": "a1", "batchId": "b1", "phase": "child_done", "childId": "c1", "status": "ok",
+	})
+	got := painted[len(painted)-1]
+	if !strings.Contains(got, "1/2") {
+		t.Fatalf("完成一个后应当显示 1/2：\n%s", got)
+	}
+	if !strings.Contains(got, "✅ 选手A") {
+		t.Fatalf("完成的子任务要保留 ✅：\n%s", got)
+	}
+	if !strings.Contains(got, "⏳ 选手B") {
+		t.Fatalf("未完成的子任务要保持 ⏳：\n%s", got)
+	}
+}
+
+// 正文不被子任务块挤掉：子任务块置顶后，lines 里的正文仍然在。
+func TestSubtaskBlockDoesNotEvictBody(t *testing.T) {
+	var painted []string
+	s := New(Hooks{
+		Roster: func() []Named { return []Named{{ID: "a1", Name: "主会话", Status: "running"}} },
+		Working: func(_ context.Context, _, _, _, _, _ string) (string, error) {
+			return "om_card", nil
+		},
+		Patch: func(_ context.Context, _, _, _, text, _ string) error {
+			painted = append(painted, text)
+			return nil
+		},
+	})
+	s.cfg = Config{AppID: "cli", AppSecret: "sec", AgentID: "a1"}
+	s.throttleInterval = 0
+	run, _ := s.reserve("a1", "om_user", "oc", func() {})
+	run.card = "om_card"
+
+	s.NoteSubtask(map[string]any{
+		"parentId": "a1", "batchId": "b1", "phase": "batch_start",
+		"items": []any{map[string]any{"childId": "c1", "name": "选手A"}},
+	})
+	s.addLine("a1", "这是主对话的正文")
+
+	// 再来很多 step，正文不能被顶掉。
+	for i := 0; i < 12; i++ {
+		s.NoteSubtask(map[string]any{
+			"parentId": "a1", "batchId": "b1", "phase": "step", "childId": "c1", "tool": "grep",
+		})
+	}
+	last := painted[len(painted)-1]
+	if !strings.Contains(last, "这是主对话的正文") {
+		t.Fatalf("正文被子任务块挤掉了：\n%s", last)
+	}
+}

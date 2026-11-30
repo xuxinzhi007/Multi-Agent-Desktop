@@ -1129,3 +1129,139 @@ func isSafeSlashSkillName(name string) bool {
 	}
 	return true
 }
+
+// cmdTasks 列主对话与所有子会话的实时状态。
+//
+// /agents（切会话）只回答「有哪些会话」，/status 回答「当前这个会话怎么样」，
+// 但长任务里真正要问的是「现在到底哪几个在跑、跑到哪一步、卡了多久」。
+// 这三件事原来得在标签栏、状态行、检查器之间来回看。
+func (m *cliModel) cmdTasks() string {
+	if m.mgr == nil {
+		return "没有会话内核"
+	}
+	root := m.conversationRootID()
+	if root == "" {
+		root = m.agentID
+	}
+	var b strings.Builder
+	b.WriteString("运行中的任务\n")
+
+	rows := 0
+	add := func(a *agent.Agent, label string) {
+		sn := a.Snapshot()
+		if sn.Status == agent.StatusIdle {
+			return
+		}
+		rows++
+		mark := "·"
+		switch sn.Status {
+		case agent.StatusRunning:
+			mark = "▶"
+		case agent.StatusQueued:
+			mark = "⏳"
+		case agent.StatusBlocked:
+			mark = "⏸"
+		case agent.StatusError:
+			mark = "✗"
+		}
+		line := fmt.Sprintf("  %s %-16s %s", mark, label, statusText(sn.Status))
+		if d := taskElapsed(sn); d != "" {
+			line += "  " + d
+		}
+		if sn.QueueLen > 0 {
+			line += fmt.Sprintf("  排队 %d", sn.QueueLen)
+		}
+		if sn.Status == agent.StatusBlocked && strings.TrimSpace(sn.BlockedReason) != "" {
+			line += "  " + sn.BlockedReason
+		}
+		b.WriteString(line + "\n")
+
+		// 正在跑的子会话多给一行「在干什么」。主对话自己的当前工具
+		// 已经在状态行里，但切走之后看不到，这里统一给出。
+		if sn.ID == m.agentID {
+			if act := m.currentToolLabel(); act != "" {
+				b.WriteString("      当前 " + act + "\n")
+			}
+		}
+	}
+
+	if a, ok := m.mgr.Get(root); ok {
+		add(a, "主对话 "+a.Snapshot().Name)
+	}
+	for _, c := range childrenOf(m.mgr, root) {
+		add(c, "子会话 "+c.Snapshot().Name)
+	}
+
+	if rows == 0 {
+		b.WriteString("  没有在跑的任务。\n")
+		// 空闲时也把最近一轮的结果说清楚，否则用户不知道上一步到哪了。
+		if m.toolCallCount() > 0 {
+			fmt.Fprintf(&b, "  本次共 %d 次工具调用\n", m.toolCallCount())
+		}
+		return strings.TrimRight(b.String(), "\n")
+	}
+	if m.toolCallCount() > 0 {
+		fmt.Fprintf(&b, "\n  本次共 %d 次工具调用\n", m.toolCallCount())
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// statusText 把会话状态翻成中文。与界面提示保持同一套说法。
+func statusText(st agent.Status) string {
+	switch st {
+	case agent.StatusRunning:
+		return "运行中"
+	case agent.StatusQueued:
+		return "排队中"
+	case agent.StatusBlocked:
+		return "等你处理"
+	case agent.StatusError:
+		return "出错"
+	default:
+		return "空闲"
+	}
+}
+
+// taskElapsed 回本轮已经跑了多久。没在跑时为空。
+func taskElapsed(sn *agent.Agent) string {
+	if sn.Status != agent.StatusRunning && sn.Status != agent.StatusBlocked {
+		return ""
+	}
+	if sn.StartedAt <= 0 {
+		return ""
+	}
+	d := time.Since(time.Unix(sn.StartedAt, 0))
+	if d < 0 {
+		return ""
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+}
+
+// currentToolLabel 是当前正在跑的工具描述。空表示没有活跃工具。
+func (m *cliModel) currentToolLabel() string {
+	for i := len(m.cells) - 1; i >= 0; i-- {
+		c := m.cells[i]
+		if c.kind == cellTool && !c.done {
+			label := strings.TrimSpace(c.title)
+			if label == "" {
+				label = c.role
+			}
+			return label
+		}
+	}
+	return ""
+}
+
+// toolCallCount 是本次进程内跑过的工具次数。
+func (m *cliModel) toolCallCount() int {
+	n := 0
+	for _, c := range m.cells {
+		if c.kind == cellTool {
+			n++
+		}
+	}
+	return n
+}

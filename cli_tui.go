@@ -83,6 +83,7 @@ func cliSlashCommands() []slashCmd {
 	return []slashCmd{
 		{Name: "/help", Hint: "列出指令与快捷键", Group: "帮助"},
 		{Name: "/status", Hint: "查看工作区、Git、会话、上下文与生态状态", Group: "工作区与代码"},
+		{Name: "/tasks", Hint: "列出主对话与所有子会话的状态、当前工具、已跑时长、排队数", Group: "工作区与代码"},
 		{Name: "/context", Hint: "查看上下文窗口占用拆解、AGENTS.md 与挂载能力", Group: "上下文"},
 		{Name: "/compact", Args: "[保留重点]", Hint: "智能压缩历史消息以释放上下文窗口", Group: "上下文"},
 		{Name: "/undo", Args: "[chat|files|both]", Hint: "撤回上一轮：只撤对话 / 只撤文件 / 都撤", Group: "上下文"},
