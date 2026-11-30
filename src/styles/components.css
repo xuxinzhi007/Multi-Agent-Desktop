@@ -3549,3 +3549,81 @@
     transition: none;
   }
 }
+
+/* ---------- 图片草稿条（ImageDraft.tsx） ----------
+   ImageDraft.tsx 早在用 c-image__telemetry / __strip / __item / __remove，
+   但这一整套类名在 src/styles/ 里此前一条定义都没有（grep 命中 0）。
+   效果是缩略图按 inline 默认排版竖着堆，把输入框越推越高。 */
+.c-image__telemetry {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 6px 10px 0;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.c-image__telemetry:empty {
+  display: none;
+}
+.c-image__strip {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 6px 10px 2px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-height: 96px;
+  scrollbar-width: thin;
+}
+.c-image__strip::-webkit-scrollbar {
+  height: 4px;
+}
+.c-image__strip::-webkit-scrollbar-thumb {
+  border-radius: var(--radius-full);
+  background: var(--border-strong);
+}
+.c-image__item {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  overflow: hidden;
+  line-height: 0;
+}
+.c-image__item img {
+  transition: border-color var(--dur-fast) var(--ease);
+}
+.c-image__item:hover {
+  border-color: var(--border-default);
+}
+.c-image__remove {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-full);
+  background: var(--bg-glass-strong);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.75;
+  transition: opacity var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.c-image__item:hover .c-image__remove {
+  opacity: 1;
+}
+.c-image__remove:hover {
+  background: var(--danger);
+  color: var(--text-primary);
+}
+.c-image__remove:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 1px;
+}

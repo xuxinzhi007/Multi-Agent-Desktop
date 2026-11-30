@@ -4,16 +4,62 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
+	"time"
 
 	"multi-agent-desktop/internal/llm"
 )
 
+// persistedKeepMessages 是落盘时至少保留的原文条数。
+//
+// 不按 token 算：这里只是控落盘体积，不是控上下文——发模型时的裁剪由
+// loop 的 Summary/SummaryCovered 负责，两件事不混。留够最近一段
+// （一次长任务 + 几轮对话）让会话回看与 /undo 仍然有意义。
+const persistedKeepMessages = 200
+
 // persistCopy 抽出一份可落盘的会话快照。与旧 saveNow 字段保持一致，
 // 重启后状态一律记成空闲。
+//
+// 落盘时按 CtxCovered 裁掉已被摘要覆盖的消息。
+//
+// 内存里的 Messages 保持完整（/undo、/diff、回看要用），但那份完整历史
+// 每轮都会整份序列化重写：实测单会话 1899 条 / 2.8MB，写盘与解析都吃在这上面，
+// 而且随对话线性增长。发模型时本来就已经是「摘要 + Messages[CtxCovered:]」，
+// 被覆盖那段落盘只用于展示，不参与推理。
+//
+// 裁掉的部分进 <dataDir>/trim-backup/<agentId>-<时间>.json，不做不可逆删除。
 func (a *Agent) persistCopy() *Agent {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	msgs := a.Messages
+	covered := a.CtxCovered
+	summary := a.CtxSummary
+	// covered 是「摘要覆盖到第几条」。只有当它真正落在范围内、
+	// 且保留的部分够长时才裁：留得太少会让会话回看一片空白。
+	//
+	// 裁掉之后不能只把 CtxCovered 归零——摘要会跟着丢（contextView 在
+	// covered<=0 时直接返回空串）。把摘要改写成首条消息，和 /compact 一致：
+	// 重启后这个会话看到的仍是一份「摘要 + 尾巴」。
+	if covered > 0 && covered < len(msgs) && len(msgs)-covered >= persistedKeepMessages {
+		if strings.TrimSpace(summary) != "" {
+			head := llm.Message{
+				Role:      "user",
+				Content:   compactMark + "\n" + summary,
+				Timestamp: time.Now().Unix(),
+			}
+			trimmed := make([]llm.Message, 0, 1+len(msgs)-covered)
+			trimmed = append(trimmed, head)
+			trimmed = append(trimmed, msgs[covered:]...)
+			msgs = trimmed
+		} else {
+			msgs = msgs[covered:]
+		}
+		summary = ""
+		covered = 0
+	}
 	return &Agent{
 		ID:             a.ID,
 		Name:           a.Name,
@@ -21,7 +67,7 @@ func (a *Agent) persistCopy() *Agent {
 		Color:          a.Color,
 		Status:         StatusIdle,
 		CreatedAt:      a.CreatedAt,
-		Messages:       append([]llm.Message(nil), a.Messages...),
+		Messages:       append([]llm.Message(nil), msgs...),
 		Backend:        a.Backend,
 		Runtime:        a.Runtime,
 		ACP:            a.ACP.Copy(),
@@ -38,8 +84,8 @@ func (a *Agent) persistCopy() *Agent {
 		PermissionMode: a.PermissionMode,
 		AllowedTools:   append([]string(nil), a.AllowedTools...),
 		Proposal:       a.Proposal,
-		CtxSummary:     a.CtxSummary,
-		CtxCovered:     a.CtxCovered,
+		CtxSummary:     summary,
+		CtxCovered:     covered,
 		Knowledge:      append([]string(nil), a.Knowledge...),
 	}
 }
@@ -175,10 +221,61 @@ func (m *Manager) snapshotForSave() (store string, db *sessionDB, ours map[strin
 	ourHash = make(map[string]string, len(live))
 	for id, a := range live {
 		cp := a.persistCopy()
+		m.spillTrimmed(a, cp)
 		ours[id] = cp
 		ourHash[id] = canonHash(cp)
 	}
 	return store, db, ours, ourHash, order, canon
+}
+
+// spillTrimmed 把落盘时被裁掉的那段历史另存一份，不做不可逆删除。
+//
+// 裁剪只影响落盘体积，不影响推理（发模型本来就是摘要 + 尾巴）；
+// 但人想看完整对话时得找得到。写不了就跳过——少一个备份，
+// 不能让整个落盘失败。
+func (m *Manager) spillTrimmed(live *Agent, cp *Agent) {
+	if live == nil || cp == nil {
+		return
+	}
+	live.mu.Lock()
+	total, covered := len(live.Messages), live.CtxCovered
+	live.mu.Unlock()
+	if covered <= 0 || covered >= total || total-covered < persistedKeepMessages {
+		return
+	}
+	if len(cp.Messages) == total {
+		return
+	}
+
+	m.mu.RLock()
+	store := m.store
+	m.mu.RUnlock()
+	if store == "" {
+		return
+	}
+	dir := filepath.Join(filepath.Dir(store), "trim-backup")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+
+	live.mu.Lock()
+	dropped := append([]llm.Message(nil), live.Messages[:covered]...)
+	summary := live.CtxSummary
+	live.mu.Unlock()
+
+	buf, err := json.Marshal(map[string]any{
+		"agentId":  cp.ID,
+		"savedAt":  time.Now().Format(time.RFC3339),
+		"dropped":  covered,
+		"kept":     len(cp.Messages),
+		"summary":  summary,
+		"messages": dropped,
+	})
+	if err != nil {
+		return
+	}
+	name := fmt.Sprintf("%s-%s.json", cp.ID, time.Now().Format("20060102-150405"))
+	_ = writeFileAtomic(filepath.Join(dir, name), buf)
 }
 
 func (m *Manager) recordSavedCanon(out []*Agent, ours map[string]*Agent, canon map[string]string) {
