@@ -13,7 +13,6 @@ import (
 
 // 创建子 agent 后能正常通信：任务落到对方历史，回复回到调用方。
 func TestSubAgentCreateAndCommunicate(t *testing.T) {
-	skipSlow(t)
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	t.Cleanup(m.drainTest)
 	parent := m.Create("p", "主", "统筹")
@@ -82,7 +81,6 @@ func TestSubAgentCreateAndCommunicate(t *testing.T) {
 
 // 多个子 agent 并发被问：互不串话，不死锁。
 func TestSubAgentParallelFanOutNoCrossTalk(t *testing.T) {
-	skipSlow(t)
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	t.Cleanup(m.drainTest)
 	parent := m.Create("p", "主", "统筹")

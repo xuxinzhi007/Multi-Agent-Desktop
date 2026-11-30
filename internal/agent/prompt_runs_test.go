@@ -8,7 +8,6 @@ import (
 
 // 复现：发消息后状态应该从 queued 前进，最终回到 idle 且有回复。
 func TestPromptActuallyRuns(t *testing.T) {
-	skipSlow(t)
 	m := newTestManager(t)
 	a := m.Create("a1", "测试", "通用开发助手")
 	a.Backend = "mock"

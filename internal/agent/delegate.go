@@ -85,6 +85,9 @@ type spawnTask struct {
 	// Mode 是这块活的形态：read / write。空表示未显式指定，
 	// 由 resolveSpawnMode 按顶层 mode 兜底，再不行按任务文本推断。
 	Mode string `json:"mode,omitempty"`
+	// siblings 是 spawn 时算出的兄弟任务分工（名字+边界），注入 brief。
+	// 给子任务准确的共享状态，替代它靠 git status 猜谁在改什么。
+	siblings string
 }
 
 type spawnResult struct {
@@ -294,6 +297,28 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 	for i := range tasks {
 		tasks[i].Mode = resolveSpawnMode(tasks[i], opts)
 	}
+	// 准确的兄弟分工：把其他任务的名字+边界注入每个子任务，让它知道哪些归别人。
+	// 这是从 spawn 计划来的准确共享状态，替代子任务靠 git status 的 M 标记猜。
+	if len(tasks) > 1 {
+		for i := range tasks {
+			var sb strings.Builder
+			for j, other := range tasks {
+				if i == j {
+					continue
+				}
+				nm := strings.TrimSpace(other.Name)
+				if nm == "" {
+					nm = fmt.Sprintf("子任务 %d", j+1)
+				}
+				scope := strings.TrimSpace(other.Boundaries)
+				if scope == "" {
+					scope = clipResult(strings.TrimSpace(other.Task), 80)
+				}
+				fmt.Fprintf(&sb, "- %s：%s\n", nm, scope)
+			}
+			tasks[i].siblings = sb.String()
+		}
+	}
 
 	parent := opts.parent
 	depth := parent.Depth + 1
@@ -456,6 +481,9 @@ func spawnBrief(t spawnTask, branch, iso string) string {
 	b.WriteString("输出格式：" + fmtHint + "\n\n")
 	if bound := strings.TrimSpace(t.Boundaries); bound != "" {
 		b.WriteString("边界：" + bound + "\n\n")
+	}
+	if strings.TrimSpace(t.siblings) != "" {
+		b.WriteString("兄弟子任务（这是准确分工，别靠 git status 猜谁在改什么；下面这些归别人，不要碰）：\n" + t.siblings + "\n")
 	}
 	b.WriteString(isoHint(branch, iso))
 	b.WriteString("\n不要反问，直接做。你和另外几个子任务在并行推进，只做你这块。")

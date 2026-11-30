@@ -100,7 +100,6 @@ func TestEffectiveConfigFallback(t *testing.T) {
 
 // ③ 队列串行：多条消息不会并发执行，且顺序保持。
 func TestQueueSerialOrder(t *testing.T) {
-	skipSlow(t)
 	var mu sync.Mutex
 	var order []string
 
@@ -265,7 +264,6 @@ func TestStopReturnsToIdleAndStaysThere(t *testing.T) {
 
 // 停止后立刻发新消息必须能正常执行，不能被上一次的取消影响。
 func TestPromptAfterStopWorks(t *testing.T) {
-	skipSlow(t)
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	a := m.Create("", "T", "r")
 	a.Backend = "mock"
@@ -319,7 +317,6 @@ func TestChannelTurnShowsBusyGroup(t *testing.T) {
 }
 
 func TestPrivateWaitsBehindChannelTurn(t *testing.T) {
-	skipSlow(t)
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	a := m.Create("", "甲", "r")
 	a.Backend = "mock"

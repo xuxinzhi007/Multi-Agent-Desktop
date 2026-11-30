@@ -308,7 +308,6 @@ func TestSetAgentLLMMissingAgent(t *testing.T) {
 
 // TC-010 —— 执行中改配置只影响下一轮：当前轮用快照，不产生数据竞争。
 func TestSessionLLMMidRunSnapshot(t *testing.T) {
-	skipSlow(t)
 	var mu sync.Mutex
 	var seenSystem []string
 

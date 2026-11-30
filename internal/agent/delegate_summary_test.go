@@ -43,3 +43,22 @@ func TestSpawnSummarySmallKeepsFullText(t *testing.T) {
 		t.Fatalf("小回传应保留全部子任务正文：\n%s", sum)
 	}
 }
+// 问题4：子任务拿到的是 spawn 计划里的准确兄弟分工，而不是靠 git status 猜。
+func TestSpawnBriefCarriesAccurateSiblingScopes(t *testing.T) {
+	task := spawnTask{
+		Name:       "改前端",
+		Task:       "改按钮组件",
+		Boundaries: "只碰 src/ui",
+		siblings:   "- 改后端：只碰 internal/api\n- 改测试：只碰 *_test.go\n",
+	}
+	brief := spawnBrief(task, "", "临时子任务")
+	if !strings.Contains(brief, "兄弟子任务") {
+		t.Fatalf("brief 应带兄弟分工：\n%s", brief)
+	}
+	if !strings.Contains(brief, "改后端") || !strings.Contains(brief, "internal/api") {
+		t.Fatalf("brief 应含兄弟的准确范围：\n%s", brief)
+	}
+	if !strings.Contains(brief, "别靠 git status 猜") {
+		t.Fatal("应明确告诉子任务不要靠 git status 猜")
+	}
+}

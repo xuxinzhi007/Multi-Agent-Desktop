@@ -55,7 +55,6 @@ func withChildBackend(t *testing.T, backend string) {
 }
 
 func TestSupervisorDecomposesAndAggregates(t *testing.T) {
-	skipSlow(t)
 	m := newTestManager(t)
 	if m.CreateWithBackend("sp", "编排", "任务编排者", "supervisor") == nil {
 		t.Fatal("没建出父会话")
@@ -112,7 +111,6 @@ func TestSupervisorDecomposesAndAggregates(t *testing.T) {
 }
 
 func TestSupervisorFallbackWhenPlanFails(t *testing.T) {
-	skipSlow(t)
 	m := newTestManager(t)
 	parent := m.CreateWithBackend("sp", "编排", "", "supervisor")
 	if parent == nil {
@@ -169,7 +167,6 @@ func TestSupervisorRespectsAgentCap(t *testing.T) {
 }
 
 func TestSupervisorChildrenGetIsolatedWorktrees(t *testing.T) {
-	skipSlow(t)
 	repo := gitRepo(t)
 	m := newTestManager(t)
 	m.CreateWithBackend("sp", "编排", "", "supervisor")
