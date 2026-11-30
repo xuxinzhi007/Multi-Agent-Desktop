@@ -1062,6 +1062,16 @@ func (m *Manager) runTransientLoop(ctx context.Context, parent *Agent, batchID s
 		// Store 留空：临时运行不写检查点，跑完即丢，不在磁盘留恢复痕迹。
 	}
 	out := runner.Run(ctx, st)
+	// 子代理遥测（对齐 pi）：turns / 输入 token / 缓存命中，供界面展示每个子任务的成本。
+	m.emit("agent.subtask", map[string]any{
+		"parentId":         parent.ID,
+		"batchId":          batchID,
+		"phase":            "telemetry",
+		"childId":          a.ID,
+		"turns":            out.Iteration,
+		"promptTokens":     out.PromptTokens,
+		"cachedReadTokens": out.CachedReadTokens,
+	})
 	switch out.Phase {
 	case loop.PhaseDone:
 		return strings.TrimSpace(out.FinalText), nil

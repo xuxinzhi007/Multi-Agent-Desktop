@@ -412,6 +412,12 @@ func (m *cliModel) onPickerChosen(kind string, item clitui.PickerItem) {
 
 	case "resume":
 		m.pushSystem(m.cmdResume(item.ID))
+	case "agents":
+		if m.mgr != nil {
+			if a, ok := m.mgr.Get(item.ID); ok {
+				m.pushSystem(m.switchToAgent(a))
+			}
+		}
 	case "undo":
 		m.pushSystem(m.cmdUndo(item.ID))
 	}
@@ -551,6 +557,38 @@ func (m *cliModel) sessionTabBarHeight() int {
 // 会把「data-workflow」读成「Ldata-workflow」。前面留空格，避免和下一个名字粘在一起。
 const childTabPrefix = "> "
 
+// tabLabel 是标签的纯文本（与渲染一致），供点击命中测试复用。
+func (m *cliModel) tabLabel(tab sessionTab) string {
+	label := strings.TrimSpace(tab.Name)
+	if label == "" {
+		label = tab.ID
+	}
+	if tab.Child {
+		label = childTabPrefix + label
+	}
+	switch tab.Status {
+	case string(agent.StatusRunning), string(agent.StatusQueued), string(agent.StatusBlocked):
+		label += "…"
+	}
+	if tab.ID == m.agentID {
+		label = "[" + label + "]"
+	}
+	return label
+}
+
+// tabAtX 按水平位置命中一个标签（标签间用两个空格分隔）。
+func (m *cliModel) tabAtX(x int) (sessionTab, bool) {
+	cx := 0
+	for _, tab := range m.sessionTabs() {
+		w := clitui.TextWidth(m.tabLabel(tab))
+		if x >= cx && x < cx+w {
+			return tab, true
+		}
+		cx += w + 2
+	}
+	return sessionTab{}, false
+}
+
 func (m *cliModel) sessionTabBar() string {
 	tabs := m.sessionTabs()
 	if len(tabs) == 0 || m.width <= 0 {
@@ -559,19 +597,8 @@ func (m *cliModel) sessionTabBar() string {
 	var styled []string
 	var plainParts []string
 	for _, tab := range tabs {
-		label := strings.TrimSpace(tab.Name)
-		if label == "" {
-			label = tab.ID
-		}
-		if tab.Child {
-			label = childTabPrefix + label
-		}
-		switch tab.Status {
-		case string(agent.StatusRunning), string(agent.StatusQueued), string(agent.StatusBlocked):
-			label += "…"
-		}
+		label := m.tabLabel(tab)
 		if tab.ID == m.agentID {
-			label = "[" + label + "]"
 			styled = append(styled, m.theme.Accent.Render(label))
 		} else {
 			styled = append(styled, m.theme.Muted.Render(label))
@@ -581,7 +608,7 @@ func (m *cliModel) sessionTabBar() string {
 	plain := strings.Join(plainParts, "  ")
 	hintPlain := ""
 	if len(tabs) > 1 {
-		hintPlain = "  Ctrl+PgUp/PgDn 切换"
+		hintPlain = "  Ctrl+G 面板·点击切换"
 	}
 	if clitui.TextWidth(plain+hintPlain) > m.width {
 		return fitWidth(plain, m.width)
@@ -638,6 +665,55 @@ func (m *cliModel) collaborationAgents() []*agent.Agent {
 		out = append(out, childrenOf(m.mgr, root)...)
 	}
 	return out
+}
+
+// openAgentsPicker 开一个可交互的子智能体面板：↑↓ 选择、Enter 进入、Esc 返回。
+// 取代“输 /agents <序号>”的命令式切换；每行带实时状态与正在做的事。
+func (m *cliModel) openAgentsPicker() bool {
+	list := m.collaborationAgents()
+	if len(list) == 0 {
+		return false
+	}
+	act := map[string]string{}
+	for _, c := range m.cells {
+		if c.kind != cellSubAgent {
+			continue
+		}
+		for _, it := range c.subAgents {
+			if it.Activity != "" {
+				act[it.ChildID] = it.Activity
+			}
+		}
+	}
+	var items []clitui.PickerItem
+	for _, a := range list {
+		sn := a.Snapshot()
+		badge := string(sn.Status)
+		if sn.ID == m.agentID {
+			badge = "● 当前"
+		}
+		hint := act[sn.ID]
+		if hint == "" {
+			hint = sn.LastTool
+		}
+		if hint == "" {
+			hint = sn.Role
+		}
+		label := sn.Name
+		if sn.ParentID != "" {
+			label = childTabPrefix + label
+		}
+		items = append(items, clitui.PickerItem{
+			ID:      sn.ID,
+			Label:   label,
+			Badge:   badge,
+			Current: sn.ID == m.agentID,
+			Hint:    hint,
+		})
+	}
+	m.suggest = m.suggest.Close()
+	m.picker = m.picker.Open("agents", "子智能体 · ↑↓ 选择 · Enter 进入 · Esc 返回", items)
+	return true
 }
 
 func (m *cliModel) findCollaborationAgent(arg string, list []*agent.Agent) *agent.Agent {

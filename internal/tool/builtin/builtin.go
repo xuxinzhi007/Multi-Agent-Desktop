@@ -470,7 +470,10 @@ type WriteFile struct {
 func (*WriteFile) Name() string { return "write_file" }
 func (*WriteFile) Writes() bool { return true }
 func (*WriteFile) Description() string {
-	return "Write content to a file, replacing it entirely. Creates parent directories."
+	return "Write content to a file, replacing it entirely. Creates parent directories. " +
+		"Use ONLY for new files or small full rewrites. To change part of an existing file, prefer edit_file " +
+		"(small unique anchor) or apply_patch (multiple small hunks) — writing a whole large file in one call " +
+		"can exceed the output limit and get truncated."
 }
 
 func (*WriteFile) Schema() json.RawMessage {

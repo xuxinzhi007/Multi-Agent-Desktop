@@ -183,6 +183,10 @@ type subAgentItem struct {
 	Activity string
 	Summary  string
 	Duration time.Duration
+	// 遥测（对齐 pi）：这个子任务跑了多少轮 / 输入 token / 缓存命中。
+	Turns        int
+	PromptTokens int
+	CachedTokens int
 }
 
 type transcriptCell struct {
@@ -938,6 +942,13 @@ func (m *cliModel) renderSubAgentCell(c transcriptCell, w int) string {
 		if it.Duration > 0 {
 			durItem = " (" + humanDuration(it.Duration) + ")"
 		}
+		if it.PromptTokens > 0 {
+			cache := ""
+			if it.CachedTokens > 0 {
+				cache = fmt.Sprintf(" R%d%%", it.CachedTokens*100/it.PromptTokens)
+			}
+			durItem += fmt.Sprintf(" · %d轮 ↑%s%s", it.Turns, formatCompactTokens(it.PromptTokens), cache)
+		}
 		namePart := m.theme.AgentRole.Render(it.Name) + m.theme.Muted.Render(meta)
 		detailStyle := m.theme.Muted
 		if it.Status == "error" {
@@ -1444,6 +1455,16 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseMsg:
 		if m.handleDraftAttachmentMouse(msg) {
 			return m, nil
+		}
+		// 点击顶部会话标签直接切换（不用输命令）。
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && msg.Y < m.viewportOriginY() {
+			if tab, ok := m.tabAtX(msg.X); ok && m.mgr != nil && tab.ID != m.agentID {
+				if a, ok := m.mgr.Get(tab.ID); ok {
+					m.pushSystem(m.switchToAgent(a))
+					m.layout()
+				}
+				return m, nil
+			}
 		}
 		var cmd tea.Cmd
 		m.vp, cmd = m.vp.Update(m.mouseInViewport(msg))
@@ -2542,6 +2563,29 @@ func (m *cliModel) onSubtaskEvent(data any) {
 		title, _ := mp["title"].(string)
 		input, _ := mp["input"].(string)
 		m.updateSubAgentActivity(childID, toolName, path, title, input)
+
+	case "telemetry":
+		childID, _ := mp["childId"].(string)
+		turns := anyToInt(mp["turns"])
+		pt := anyToInt(mp["promptTokens"])
+		ct := anyToInt(mp["cachedReadTokens"])
+		for i := len(m.cells) - 1; i >= 0; i-- {
+			c := &m.cells[i]
+			if c.kind != cellSubAgent || (batchID != "" && c.callID != batchID) {
+				continue
+			}
+			for j := range c.subAgents {
+				if c.subAgents[j].ChildID == childID {
+					c.subAgents[j].Turns = turns
+					c.subAgents[j].PromptTokens = pt
+					c.subAgents[j].CachedTokens = ct
+					c.cacheWidth = 0
+					c.cachedView = ""
+					m.rebuildViewport(false)
+					return
+				}
+			}
+		}
 
 	case "child_done":
 		childID, _ := mp["childId"].(string)

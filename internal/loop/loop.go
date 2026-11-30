@@ -312,6 +312,8 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 	toolsInvokedThisRun := 0
 	dirtyCodeEdit := false
 	nudgedUngrounded := false
+	// 输出截断连续重试次数（对齐 pi 的 length 恢复）：超上限才停。
+	truncRetries := 0
 
 	for {
 		// ── 1. 停止信号。放在最前面，保证任何阶段被打断都能立刻退出。
@@ -444,6 +446,30 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 		if !turn.Usage.Unknown {
 			st.PromptTokens += turn.Usage.PromptTokens
 			st.CachedReadTokens += turn.Usage.CachedReadTokens
+		}
+
+		// ── 5b. 输出截断恢复（对齐 pi）：工具参数因达输出上限而不完整时，
+		// 不硬失败整轮；点名被截断的工具，引导拆小重试。连续多次截断才停。
+		if turn.Truncated {
+			truncRetries++
+			names := strings.Join(turn.TruncatedTools, "、")
+			st.Messages = append(st.Messages, llm.Message{
+				Role: "system",
+				Content: fmt.Sprintf("[输出截断·第%d/%d次] 工具调用（%s）的参数达到输出上限被截断，已丢弃。请把改动拆小后重新发起：edit_file 用小段唯一锚点、apply_patch 分多次、不要一次写整个大文件。", truncRetries, maxTruncRetries, names),
+				Timestamp: time.Now().Unix(),
+			})
+			if truncRetries >= maxTruncRetries {
+				st.Phase = PhaseFailed
+				st.StopReason = fmt.Sprintf("输出连续 %d 次被截断，停下来交给人（请把任务拆小）", truncRetries)
+				r.emit(Event{Kind: "failed", Phase: st.Phase, Iter: st.Iteration, Reason: st.StopReason})
+				r.checkpoint(runCtx, st)
+				return st
+			}
+			if len(turn.Calls) == 0 {
+				r.checkpoint(runCtx, st)
+				continue
+			}
+			// 有完整的工具调用：照常执行，截断提示已进历史。
 		}
 
 		// ── 6. 没有工具调用 = 检查治理门禁后再决定是否结束
@@ -630,6 +656,9 @@ func isRepeatBlock(content string) bool {
 // 3 次足够覆盖"改一处 → 红 → 再改 → 还红"的正常迭代；再红就是方向错了，
 // 继续跑只会烧预算，也会诱使它去改测试。
 const maxVerifyFails = 3
+
+// maxTruncRetries 是输出截断的连续重试上限（对齐 pi：截断不硬失败，引导拆小重试）。
+const maxTruncRetries = 3
 
 // verifyNudge 把失败事实压成一条给模型看的系统消息。
 // 明确给出"可以退出"的口径（无关失败 + 依据），否则它会为了变绿而改断言。

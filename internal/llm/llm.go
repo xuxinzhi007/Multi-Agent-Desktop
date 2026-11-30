@@ -77,6 +77,9 @@ type Config struct {
 	Thinking string `json:"thinking,omitempty"`
 	// ContextWindow 是这次请求能用的上下文长度。0 表示按 provider 的默认窗口。
 	ContextWindow int `json:"contextWindow,omitempty"`
+	// MaxOutputTokens 是单轮输出上限（0 用 provider 默认）。
+	// 代码编辑的工具参数可能很大，上限太低会被截断（对齐 pi：调高 + 可配）。
+	MaxOutputTokens int `json:"maxOutputTokens,omitempty"`
 	// SessionKey 是当轮所属会话标识（不落盘），供支持服务端会话前缀缓存的 provider 生成稳定 session_id。
 	SessionKey string `json:"-"`
 }
