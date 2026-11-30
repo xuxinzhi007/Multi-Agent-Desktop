@@ -3,7 +3,6 @@ package main
 // 模型与诊断：厂商凭据、模型列表、连接检查、进程信息。
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -407,20 +406,7 @@ func (s *API) listModelsWithSavedCreds(ctx context.Context, cfg llm.Config) ([]s
 // ProvidersStatus 返回各 provider 的就绪状态。
 func (s *API) ProvidersStatus() []ProviderStatus {
 	base := s.mgr.LLMConfig()
-	out := []ProviderStatus{
-		{
-			ID:      "llamacpp",
-			Ready:   true,
-			BaseURL: cmp.Or(base.BaseURL, llm.DefaultLlamaCppBaseURL),
-			Reason:  "本地 llama.cpp，不需要 Key",
-		},
-		{
-			ID:      "ollama",
-			Ready:   true,
-			BaseURL: cmp.Or(base.BaseURL, llm.DefaultOllamaBaseURL),
-			Reason:  "本地 Ollama，不需要 Key",
-		},
-	}
+	out := []ProviderStatus{}
 	cloud := []string{"openai", "deepseek", "claude", "qoder"}
 	for _, id := range cloud {
 		st := ProviderStatus{ID: id}

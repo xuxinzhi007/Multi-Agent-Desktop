@@ -183,7 +183,7 @@ func TestSubagentPromptsOnlyMentionAvailableTools(t *testing.T) {
 	who := identity{Name: "查调用链", ID: "sub-1"}
 	work := t.TempDir()
 
-	read := subagentSystemPrompt(who, false, work, nil)
+	read := subagentSystemPrompt(who, spawnModeRead, work, nil)
 	for _, absent := range []string{"verify", "list_notes", "edit_file", "bash"} {
 		if strings.Contains(read, absent) {
 			t.Fatalf("只读子任务的提示词不该提 %s：\n%s", absent, read)
@@ -192,15 +192,43 @@ func TestSubagentPromptsOnlyMentionAvailableTools(t *testing.T) {
 	if !strings.Contains(read, "repo_map") {
 		t.Fatalf("只读子任务有 repo_map，提示词应当提到：\n%s", read)
 	}
+	if strings.Contains(read, "web_search") {
+		t.Fatalf("read 没有联网工具，提示词不该提 web_search：\n%s", read)
+	}
 	names := map[string]bool{}
-	for _, s := range readOnlyRegistry(t.TempDir(), nil).Specs() {
+	for _, s := range readOnlyRegistry(t.TempDir(), nil, spawnModeRead).Specs() {
 		names[s.Name] = true
 	}
 	if !names["repo_map"] {
 		t.Fatalf("只读子任务的工具表里应当有 repo_map：%v", names)
 	}
 
-	write := subagentSystemPrompt(who, true, work, nil)
+	// research 档：工具表里有联网，提示词也必须跟着说。
+	research := subagentSystemPrompt(who, spawnModeResearch, work, nil)
+	for _, want := range []string{"web_search", "web_fetch", "URL"} {
+		if !strings.Contains(research, want) {
+			t.Fatalf("research 子任务的提示词应当提到 %s：\n%s", want, research)
+		}
+	}
+	if strings.Contains(research, "不联网") {
+		t.Fatalf("research 是联网档，提示词不能说不联网：\n%s", research)
+	}
+	researchNames := map[string]bool{}
+	for _, s := range readOnlyRegistry(t.TempDir(), nil, spawnModeResearch).Specs() {
+		researchNames[s.Name] = true
+	}
+	for _, want := range []string{"web_fetch", "web_search", "read_file"} {
+		if !researchNames[want] {
+			t.Fatalf("research 工具表应当包含 %s：%v", want, researchNames)
+		}
+	}
+	for _, blocked := range []string{"write_file", "bash"} {
+		if researchNames[blocked] {
+			t.Fatalf("research 只是只读+联网，不该有 %s", blocked)
+		}
+	}
+
+	write := subagentSystemPrompt(who, spawnModeWrite, work, nil)
 	for _, want := range []string{"verify", "STALE_WRITE", "read_file"} {
 		if !strings.Contains(write, want) {
 			t.Fatalf("写子任务的提示词应当提到 %s：\n%s", want, write)
@@ -218,6 +246,26 @@ func TestSystemPromptTellsWhenToDelegate(t *testing.T) {
 		if !strings.Contains(static, want) {
 			t.Fatalf("系统提示里缺 %q：\n%s", want, static)
 		}
+	}
+}
+
+// 并行有两层，容易被写成一件事：同一轮并发发工具调用，和派子任务并行。
+// 前者是默认，后者要门槛。把「并行是默认」写给派活，实测会让模型把
+// 「多文件调研」也派出去，花 3 分钟和两个子任务的 token，结论质量不如自己并发查。
+func TestSystemPromptSeparatesConcurrencyFromDelegation(t *testing.T) {
+	static := loopSystemPromptStatic(identity{Name: "后端", ID: "a1"})
+	for _, want := range []string{"禁止", "同一轮并发", "查得多不等于要派活", "不回结构化 diff"} {
+		if !strings.Contains(static, want) {
+			t.Fatalf("系统提示缺 %q：\n%s", want, static)
+		}
+	}
+	// 派活不能被写成「默认」。
+	if strings.Contains(static, "并行是默认") {
+		t.Fatalf("派活不该写成默认行动：\n%s", static)
+	}
+	// 对工具自身行为的判断不得靠推断：那是把内部截断误读成回传过载的根源。
+	if !strings.Contains(static, "不得靠自己推断") {
+		t.Fatalf("系统提示应当禁止对工具行为做推断：\n%s", static)
 	}
 }
 

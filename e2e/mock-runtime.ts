@@ -209,7 +209,7 @@ export async function mockRuntime(page: Page, state: MockState = EMPTY_STATE) {
       },
       'API.IsAlwaysOnTop': () => false,
       'API.ListAllModels': () => [
-        { model: 'qwen2.5-0.5b-instruct-q4_k_m.gguf', provider: 'llamacpp', local: true, ready: true, current: true, reasoning: false },
+        { model: 'doubao-seed-code', provider: 'doubao-cli', local: true, ready: true, current: true, reasoning: false },
         { model: 'deepseek-chat', provider: 'deepseek', local: false, ready: true, current: false, reasoning: true, efforts: ['low', 'medium', 'high', 'xhigh'] },
         { model: 'OpenAI（未配置 Key）', provider: 'openai', local: false, ready: false, note: '未配置 Key' },
       ],
@@ -305,12 +305,12 @@ export async function mockRuntime(page: Page, state: MockState = EMPTY_STATE) {
       'API.ListModels': () => ['mock'],
       'API.ListProviderEndpoints': () => [
         {
-          provider: 'llamacpp',
-          baseUrl: 'http://127.0.0.1:8080',
+          provider: 'doubao-cli',
+          baseUrl: '',
           saved: true,
           ok: true,
           hasKey: false,
-          models: ['qwen2.5-0.5b'],
+          models: ['doubao-seed-code'],
         },
         { provider: 'qoder', saved: false, ok: false, reason: '未登录' },
         { provider: 'deepseek', saved: false, ok: false, reason: '未保存' },

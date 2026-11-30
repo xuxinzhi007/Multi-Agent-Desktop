@@ -33,7 +33,6 @@ export const ROLE_PRESETS = [
 
 export const PROVIDERS = [
   { id: 'mock', label: 'Mock（内置）', hint: '本地规则引擎，无需任何配置' },
-  { id: 'ollama', label: 'Ollama', hint: 'http://127.0.0.1:11434，本地免费' },
   { id: 'doubao-cli', label: '豆包 CLI（本机）', hint: '复用本机已登录的 doubao 命令，不填 Key' },
   { id: 'doubao', label: '豆包（方舟 API）', hint: '火山方舟 OpenAI 兼容入口' },
   { id: 'openai', label: 'OpenAI 兼容', hint: 'OpenAI 或各类兼容网关' },
@@ -43,7 +42,6 @@ export const PROVIDERS = [
 ]
 
 export const DEFAULT_BASE: Record<string, string> = {
-  ollama: 'http://127.0.0.1:11434',
   openai: 'https://api.openai.com',
   qoder: 'https://api3.qoder.sh',
   deepseek: 'https://api.deepseek.com',

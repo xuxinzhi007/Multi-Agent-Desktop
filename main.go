@@ -655,7 +655,7 @@ type ModelChoice struct {
 	Model    string `json:"model"`
 	Provider string `json:"provider"`
 	BaseURL  string `json:"baseUrl,omitempty"`
-	// Local 表示本地服务，不需要 Key
+	// Local 表示本机能力（如豆包 CLI），不需要 Key
 	Local bool `json:"local"`
 	// Current 标记当前正在用的那个
 	Current bool `json:"current"`
@@ -670,10 +670,6 @@ type ModelChoice struct {
 
 func providerLabel(p string) string {
 	switch p {
-	case "llamacpp":
-		return "本地 llama.cpp"
-	case "ollama":
-		return "本地 Ollama"
 	case "deepseek":
 		return "DeepSeek"
 	case "openai":
@@ -690,7 +686,7 @@ func providerLabel(p string) string {
 	return p
 }
 
-var knownProviderIDs = []string{"llamacpp", "ollama", "deepseek", "openai", "claude", "qoder", "doubao", "doubao-cli"}
+var knownProviderIDs = []string{"deepseek", "openai", "claude", "qoder", "doubao", "doubao-cli"}
 
 func knownProvider(id string) bool {
 	for _, p := range knownProviderIDs {
@@ -1634,6 +1630,14 @@ func (r planRunner) Run(ctx context.Context, task *scheduler.Task) error {
 
 func main() {
 	cli := parseCLI(os.Args[0], os.Args[1:])
+	// 带了 CLI 专属参数却没 -headless：旧行为是默默进 GUI、挂着不输出，
+	// 看起来就是假死。直接报参数错比让人等四十秒好。
+	if flag, ok := LooksLikeCLIInvocation(cli, os.Args[1:]); ok {
+		fmt.Fprintf(os.Stderr, "参数 %s 只在命令行模式有效，但没给 -headless。\n", flag)
+		fmt.Fprintf(os.Stderr, "你是想跑：multi-agent-desktop -headless %s\n", strings.Join(os.Args[1:], " "))
+		fmt.Fprintf(os.Stderr, "用 npm run cli 时已自带 -headless，见 npm run cli -- -h。\n")
+		os.Exit(2)
+	}
 	if cli.Help {
 		fmt.Print(cliUsage)
 		return
@@ -1657,6 +1661,11 @@ func main() {
 			} else {
 				api.bot.NoteDelta(data)
 			}
+		}
+		// 子任务进度写进父会话那张卡。没这条转发时 NoteSubtask 永远不会被调到，
+		// 飞书里只会看到「派给 2 个子任务」然后一直停在「正在处理」。
+		if api != nil && api.bot != nil && event == "agent.subtask" {
+			api.bot.NoteSubtask(data)
 		}
 		if api != nil && api.bot != nil && event == "tool.approval" {
 			if v, ok := toApprovalEvent(data); ok {
@@ -1733,9 +1742,6 @@ func main() {
 	}
 	if len(effective.Providers) == 0 && effective.LLM.Provider != "" {
 		effective.Providers = []llm.Config{effective.LLM}
-		if err := settings.SetProviders(effective.Providers); err != nil {
-			log.Printf("persist providers: %v", err)
-		}
 	}
 	_ = settings.SetLLM(effective.LLM)
 
@@ -1747,6 +1753,11 @@ func main() {
 			effective.Providers = saved
 		}
 	}
+	effective.LLM, effective.Providers = withoutRemovedLocalProviders(effective.LLM, effective.Providers)
+	if err := settings.SetProviders(effective.Providers); err != nil {
+		log.Printf("persist providers: %v", err)
+	}
+	_ = settings.SetLLM(effective.LLM)
 
 	cfg = effective.LLM
 	mgr = agent.NewManager(cfg, emit)
@@ -1816,6 +1827,7 @@ func main() {
 		}
 		// 会话读回来之后，把落盘的权限档装回审批中心。
 		// 不做这一步，用户上次选的「自动」就白选了。
+		migrateRemovedLocalSessions(mgr)
 		mgr.RestorePermissions()
 
 		// 外部 MCP Server：后台拉起。首次 uv 可能要装依赖（几十秒），
@@ -1824,6 +1836,9 @@ func main() {
 		mgr.SetMCP(mcpMgr)
 		initWD, _ := os.Getwd()
 		mcpServers := discoverEcosystemMCPServers(initWD, toMCPServers(effective.MCP.Servers), effective.ImportExternalMCP)
+		if feishuConfigured(settings) {
+			mcpServers = withoutFeishuMCP(mcpServers)
+		}
 		if len(mcpServers) > 0 {
 			markDone := mcpMgr.BeginStart()
 			go func() {
@@ -1863,6 +1878,9 @@ func main() {
 		pm := plugin.NewManager()
 		_ = pm.Load(plugin.DefaultGlobalDir(), plugin.WorkspacePluginDir(workDir))
 		return pm.Tools(workDir, agentID)
+	})
+	mgr.SetExtraTools(func(string, string) []tool.Tool {
+		return feishu.AgentTools(feishuAccountBook{settings})
 	})
 
 	api = &API{mgr: mgr, runner: runner, channels: channels, kb: kbStore, settings: settings, imageDir: img}
@@ -2245,6 +2263,18 @@ func toMCPServers(in []config.MCPServer) []mcp.ServerConfig {
 			Dir:       s.Dir,
 			TimeoutMS: s.TimeoutMS,
 		})
+	}
+	return out
+}
+
+func withoutFeishuMCP(list []mcp.ServerConfig) []mcp.ServerConfig {
+	out := make([]mcp.ServerConfig, 0, len(list))
+	for _, s := range list {
+		name := strings.ToLower(strings.TrimSpace(s.Name))
+		if name == "feishu" || name == "feishu-mcp" || strings.Contains(name, "feishu") {
+			continue
+		}
+		out = append(out, s)
 	}
 	return out
 }

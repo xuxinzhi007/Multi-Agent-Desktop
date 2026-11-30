@@ -7,12 +7,14 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
 
 	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/channel"
 	"multi-agent-desktop/internal/config"
 	"multi-agent-desktop/internal/feishu"
@@ -27,6 +29,73 @@ func (s *API) feishuRoster() []feishu.Named {
 	for _, a := range list {
 		sn := a.Snapshot()
 		out = append(out, feishu.Named{ID: sn.ID, Name: sn.Name, Status: string(sn.Status)})
+	}
+	return out
+}
+
+// feishuMode 读会话当前的审批档。
+func (s *API) feishuMode(agentID string) string {
+	if s.mgr == nil || s.mgr.Approvals() == nil {
+		return ""
+	}
+	return string(s.mgr.Approvals().ModeOf(agentID))
+}
+
+// feishuSetMode 改审批档。飞书没有选择器，只收全名：
+// 序号一旦对应错，就是给了比用户预期更宽的权限。
+func (s *API) feishuSetMode(agentID, mode string) (bool, string) {
+	if s.mgr == nil || s.mgr.Approvals() == nil {
+		return false, ""
+	}
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	var next approval.Mode
+	switch mode {
+	case string(approval.ModeAsk):
+		next = approval.ModeAsk
+	case string(approval.ModeAuto):
+		next = approval.ModeAuto
+	case string(approval.ModeFull):
+		next = approval.ModeFull
+	case string(approval.ModeReadOnly):
+		next = approval.ModeReadOnly
+	case string(approval.ModePlan):
+		next = approval.ModePlan
+	default:
+		return false, ""
+	}
+	s.mgr.Approvals().SetMode(agentID, next)
+	return true, string(next)
+}
+
+// feishuContext 回一行上下文占用。
+func (s *API) feishuContext(agentID string) string {
+	if s.mgr == nil {
+		return "现在读不到上下文占用。"
+	}
+	a, ok := s.mgr.Get(agentID)
+	if !ok {
+		return "这个会话已经不在了。"
+	}
+	st := s.mgr.EstimateContextUsage(agentID, a.EffectiveWorkDir(s.mgr))
+	if st.WindowLimitTok <= 0 {
+		return fmt.Sprintf("消息 %d 条，约 %d tok", st.SentMessages, st.EstimatedTok)
+	}
+	return fmt.Sprintf("上下文 %d/%d tok（%d%%），本轮发给模型 %d 条（共 %d 条）",
+		st.EstimatedTok, st.WindowLimitTok, st.Percent, st.SentMessages, st.Messages)
+}
+
+// feishuChildren 列出这个会话派出的子会话。
+// 飞书里没有侧边栏，子任务是在跑还是卡住只能靠这个回答。
+func (s *API) feishuChildren(agentID string) []feishu.Named {
+	if s.mgr == nil {
+		return nil
+	}
+	var out []feishu.Named
+	for _, a := range s.mgr.List() {
+		sn := a.Snapshot()
+		if sn.ParentID == agentID {
+			out = append(out, feishu.Named{ID: sn.ID, Name: sn.Name, Status: string(sn.Status)})
+		}
 	}
 	return out
 }
@@ -108,6 +177,7 @@ func (s *API) runFeishu(ctx context.Context, req feishu.RunRequest) (string, err
 		FromFeishu:   true,
 		FeishuChatID: req.ChatID,
 		FeishuJoin:   req.Join,
+		FeishuGroup:  req.IsGroup,
 		Ctx:          ctx,
 	})
 }
@@ -646,6 +716,71 @@ func (s *API) FeishuMedia(messageID, key string) (string, error) {
 	s.media[cacheKey] = mediaBlob{url: url, at: time.Now()}
 	s.mediaMu.Unlock()
 	return url, nil
+}
+
+type feishuAccountBook struct{ settings *config.Store }
+
+func (b feishuAccountBook) Account() (feishu.UserAccount, bool) {
+	appID := strings.TrimSpace(os.Getenv("FEISHU_APP_ID"))
+	secret := strings.TrimSpace(os.Getenv("FEISHU_APP_SECRET"))
+	var bot config.FeishuBot
+	if b.settings != nil {
+		for _, item := range b.settings.Get().FeishuBots {
+			if strings.TrimSpace(item.AppID) != "" && strings.TrimSpace(item.AppSecret) != "" {
+				bot = item
+				break
+			}
+		}
+	}
+	if appID == "" {
+		appID = strings.TrimSpace(bot.AppID)
+		secret = bot.AppSecret
+	}
+	if appID == "" || secret == "" {
+		return feishu.UserAccount{}, false
+	}
+	return feishu.UserAccount{
+		BotID: bot.ID, Name: bot.Name, AppID: appID, Secret: secret,
+		OpenID: bot.OwnerOpenID, Access: bot.UserAccess, Refresh: bot.UserRefresh, Expire: bot.UserExpire,
+	}, true
+}
+
+func (b feishuAccountBook) SaveTokens(botID, access, refresh string, expire int64, openID, name string) {
+	acc, ok := b.Account()
+	appID := acc.AppID
+	if botID == "" {
+		botID = acc.BotID
+	}
+	if access == "" && ok {
+		_ = feishu.RemoveMCPAccount("", appID)
+	} else if access != "" && appID != "" {
+		_ = feishu.UpsertMCPAccounts("", []feishu.MCPAccount{{
+			AppID: appID, OpenID: openID, Name: name,
+			AccessToken: access, RefreshToken: refresh, ExpiresAt: expire,
+		}})
+	}
+	if b.settings == nil || botID == "" {
+		return
+	}
+	for _, bot := range b.settings.Get().FeishuBots {
+		if bot.ID != botID {
+			continue
+		}
+		bot.UserAccess, bot.UserRefresh, bot.UserExpire = access, refresh, expire
+		if openID != "" {
+			bot.OwnerOpenID = openID
+		}
+		if name != "" && bot.Name == "" {
+			bot.Name = name
+		}
+		_, _ = b.settings.SaveFeishuBot(bot)
+		return
+	}
+}
+
+func feishuConfigured(settings *config.Store) bool {
+	_, ok := (feishuAccountBook{settings}).Account()
+	return ok
 }
 
 func feishuMCPStorePath() string {

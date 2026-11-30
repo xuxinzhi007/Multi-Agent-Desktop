@@ -351,3 +351,12 @@ func TestRunCompactsRarelyAcrossManyRounds(t *testing.T) {
 		t.Fatalf("最后一轮发了 %d token，预算 %d", st.Budget.UsedPromptTokens, b.MaxPromptTokens)
 	}
 }
+
+func TestTailKeepBudgetCapsLargeWindows(t *testing.T) {
+	if n := tailKeepBudget(200000); n != compactTailCap {
+		t.Fatalf("tail = %d, want %d", n, compactTailCap)
+	}
+	if n := tailKeepBudget(8000); n >= compactTailCap || n < 512 {
+		t.Fatalf("small window tail = %d", n)
+	}
+}

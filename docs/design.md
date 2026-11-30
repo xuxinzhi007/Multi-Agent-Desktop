@@ -43,7 +43,7 @@ MyGo 主进程（Go）
 ├── agent.Manager      —— N 个会话，每个一个 worker
 ├── loop.Runner        —— 进程内循环（停止、预算、检查点）
 ├── tool.Registry      —— 文件、bash、web、会话与笔记工具
-├── llm.Client         —— mock / llama.cpp / ollama / openai 兼容 / qoder
+├── llm.Client         —— mock / openai 兼容 / qoder / 豆包 CLI
 ├── channel.Manager    —— 频道与回合
 ├── feishu.Hub         —— 每个机器人一条长连接
 ├── browser.Desk       —— 内置浏览器，单独窗口
@@ -55,7 +55,7 @@ React 19 前端（Vite 构建）
 └── events.*.on()      —— 订阅 Go 端事件
 ```
 
-主窗口和内置浏览器各是一块 WebView。浏览器页面不可信，不并进主 WebView。本地模型继续在进程外（`llama-server` 或 Ollama），不拉进应用进程。
+主窗口使用独立 WebView。模型服务均在进程外，不拉进应用进程。
 
 **优势**：
 - 无跨进程通信（之前 Tauri 要 WebSocket + 端口）
@@ -540,8 +540,6 @@ MCP 默认只读工作区 `.mcp.json`（及工作区 `.cursor/mcp.json`）和本
 | Provider | 接入 |
 |---|---|
 | `mock` | 本地规则，假回复 |
-| `llamacpp` | 本机 `llama-server`，默认 `http://127.0.0.1:8080`，不要 API Key |
-| `ollama` | 本机，默认 `http://127.0.0.1:11434` |
 | `openai` / `deepseek` / `claude` | OpenAI 兼容。Claude 需要网关，不是原生接口 |
 | `qoder` | 自己的对话协议。浏览器授权，或 `pt-` Personal Access Token / 访问令牌。默认模型 `DeepSeek-V4-Pro` |
 

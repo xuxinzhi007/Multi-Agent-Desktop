@@ -11,7 +11,7 @@ import (
 // 用户需要知道「这个能力存在，只是还没配」。
 func TestListAllModelsShowsUnconfiguredCloud(t *testing.T) {
 	s := newTestAPI(t)
-	s.SetLLMConfig(llm.Config{Provider: "llamacpp", Model: "local"})
+	s.SetLLMConfig(llm.Config{Provider: "qoder", Model: "Auto", APIKey: "test-key"})
 
 	for _, c := range s.ListAllModels(context.Background()) {
 		if c.Provider == "deepseek" && c.Ready {

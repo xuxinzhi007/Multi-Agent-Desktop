@@ -83,6 +83,7 @@ func cliSlashCommands() []slashCmd {
 	return []slashCmd{
 		{Name: "/help", Hint: "列出指令与快捷键", Group: "帮助"},
 		{Name: "/status", Hint: "查看工作区、Git、会话、上下文与生态状态", Group: "工作区与代码"},
+		{Name: "/tasks", Hint: "列出主对话与所有子会话的状态、当前工具、已跑时长、排队数", Group: "工作区与代码"},
 		{Name: "/context", Hint: "查看上下文窗口占用拆解、AGENTS.md 与挂载能力", Group: "上下文"},
 		{Name: "/compact", Args: "[保留重点]", Hint: "智能压缩历史消息以释放上下文窗口", Group: "上下文"},
 		{Name: "/undo", Args: "[chat|files|both]", Hint: "撤回上一轮：只撤对话 / 只撤文件 / 都撤", Group: "上下文"},
@@ -91,6 +92,7 @@ func cliSlashCommands() []slashCmd {
 		{Name: "/init", Hint: "扫描当前仓库自动生成或更新 AGENTS.md", Group: "工作区与代码"},
 		{Name: "/skills", Args: "[reload|<技能名>]", Hint: "列出技能及来源；/skills <名> 查看正文，/<名> 激活", Group: "扩展与协作"},
 		{Name: "/mcp", Hint: "查看已连接 MCP 服务、状态与工具列表", Group: "扩展与协作"},
+		{Name: "/feishu", Args: "[status|login|logout]", Hint: "查看飞书身份、在浏览器重新登录个人账号，或退出个人身份", Group: "扩展与协作"},
 		{Name: "/doctor", Hint: "自检模型连通性、工具链、规则与 MCP/Skills", Group: "模型与权限"},
 		{Name: "/export", Args: "[路径.md]", Hint: "将当前会话导出为 Markdown 文件", Group: "上下文"},
 		{Name: "/new", Args: "[名字]", Hint: "在当前目录新建会话", Group: "会话"},
@@ -1032,6 +1034,16 @@ func (m *cliModel) renderToolCell(c transcriptCell, w int) string {
 			line += "  " + m.theme.Muted.Render(clitui.FitWidth(outcome, remain))
 		}
 	}
+	// 完成的 edit/write 等带 diff 的工具默认在工具行展开 diff，方便改动时直接核对；
+	// 完整 diff 仍存进单元格，按 Ctrl+O 看带行号的详情。
+	// 走 RenderDiffRows 而不是在这里手写：行号、背景色、截断提示都已经在里面，
+	// 两处各写一份只会一边修好一边还坏。
+	if c.done && strings.TrimSpace(c.diff) != "" {
+		rows := clitui.RenderDiffRows(c.diff, max(12, w-4), 24, "   ", "…（还有 %d 行，Ctrl+O 看完整改动）", false, m.theme)
+		for _, row := range rows {
+			line += "\n" + row
+		}
+	}
 
 	return line
 }
@@ -1369,8 +1381,21 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case cliBangResultMsg:
 		m.onBangResult(msg)
 		return m, nil
+	case cliCompactProgressMsg:
+		m.onCompactProgress(msg)
+		return m, nil
 	case cliCompactDoneMsg:
 		m.onCompactDone(msg)
+		return m, nil
+	case cliFeishuDoneMsg:
+		m.busy = m.sessionStillWorking()
+		m.prepHint = ""
+		if msg.err != nil {
+			m.pushError("飞书登录失败：" + msg.err.Error())
+		} else {
+			m.pushSystem(msg.text)
+		}
+		m.layout()
 		return m, nil
 	case cliMsg:
 		m.onEvent(msg)

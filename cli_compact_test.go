@@ -36,9 +36,12 @@ func summaryServer(t *testing.T, status int, reply string, gate chan struct{}) (
 			http.Error(w, `{"error":{"message":"模型服务拒绝了请求"}}`, status)
 			return
 		}
-		w.Header().Set("content-type", "application/json")
-		body := fmt.Sprintf(`{"choices":[{"message":{"content":%q}}]}`, reply)
-		_, _ = w.Write([]byte(body))
+		// 客户端以 stream:true 调用，真实 OpenAI 兼容端点返回 SSE 流；
+		// 若返回非流式 JSON，TurnStream 会得到空流并报 "llm: empty stream"。
+		w.Header().Set("content-type", "text/event-stream")
+		w.Header().Set("cache-control", "no-cache")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", reply)
+		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	t.Cleanup(srv.Close)
 	return srv.URL, &calls

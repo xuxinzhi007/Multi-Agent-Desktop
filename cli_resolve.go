@@ -3,13 +3,10 @@ package main
 import (
 	"errors"
 	"fmt"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/llm"
@@ -230,30 +227,6 @@ func startCLISession(mgr *agent.Manager, id, cwd string, resume bool, wantModel 
 	return id, nil
 }
 
-func probeLocalEndpoint(baseURL string, timeout time.Duration) bool {
-	if strings.TrimSpace(baseURL) == "" {
-		return false
-	}
-	u, err := url.Parse(baseURL)
-	if err != nil || u.Host == "" {
-		return false
-	}
-	host := u.Host
-	if !strings.Contains(host, ":") {
-		if u.Scheme == "https" {
-			host += ":443"
-		} else {
-			host += ":80"
-		}
-	}
-	conn, err := net.DialTimeout("tcp", host, timeout)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
 func providerDefaultModel(p llm.Config) llm.Config {
 	p = llm.ApplyDefaults(p)
 	if p.Model != "" {
@@ -275,9 +248,6 @@ func providerReadyForCLI(p llm.Config) bool {
 	if p.Provider == "" || p.Provider == "mock" || p.Model == "" {
 		return false
 	}
-	if p.Provider == "llamacpp" || p.Provider == "ollama" {
-		return probeLocalEndpoint(p.BaseURL, 80*time.Millisecond)
-	}
 	if p.Provider == llm.DoubaoCLIProvider {
 		return true
 	}
@@ -287,6 +257,40 @@ func providerReadyForCLI(p llm.Config) bool {
 		}
 	}
 	return p.APIKey != ""
+}
+
+func withoutRemovedLocalProviders(current llm.Config, providers []llm.Config) (llm.Config, []llm.Config) {
+	filtered := make([]llm.Config, 0, len(providers))
+	for _, p := range providers {
+		if !llm.IsRemovedLocalProvider(p.Provider) {
+			filtered = append(filtered, p)
+		}
+	}
+	if llm.IsRemovedLocalProvider(current.Provider) {
+		current = llm.Config{}
+		if best, ok := pickBestCLIProvider(filtered); ok {
+			current = best
+		}
+	}
+	return current, filtered
+}
+
+func migrateRemovedLocalSessions(mgr *agent.Manager) {
+	if mgr == nil {
+		return
+	}
+	best, hasBest := pickBestCLIProvider(mgr.Providers())
+	for _, a := range mgr.List() {
+		cfg := a.Snapshot().LLMCfg
+		if cfg == nil || !llm.IsRemovedLocalProvider(cfg.Provider) {
+			continue
+		}
+		next := llm.Config{}
+		if hasBest {
+			next = best
+		}
+		_ = mgr.SetAgentLLM(a.ID, next)
+	}
 }
 
 func pickBestCLIProvider(providers []llm.Config) (llm.Config, bool) {

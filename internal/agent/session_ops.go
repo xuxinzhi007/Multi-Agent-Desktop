@@ -127,11 +127,15 @@ func (m *Manager) EstimateContextUsage(agentID, workDir string) ContextStats {
 		}
 		m.mu.RLock()
 		plugFn := m.pluginTools
+		extraFn := m.extraTools
 		m.mu.RUnlock()
 		if plugFn != nil {
 			stats.PluginToolCnt = len(plugFn(workDir, agentID))
-			total += stats.PluginToolCnt * 80
 		}
+		if extraFn != nil {
+			stats.PluginToolCnt += len(extraFn(workDir, agentID))
+		}
+		total += stats.PluginToolCnt * 80
 		if summary != "" {
 			total += llm.EstMessages([]llm.Message{{Role: "system", Content: summary}})
 		}
@@ -228,7 +232,7 @@ func (m *Manager) CompactSession(ctx context.Context, agentID, focus string) (Co
 	cfg := llm.ApplyDefaults(m.LLMConfigFor(agentID))
 	window := llm.ContextLimit(cfg)
 	// 最近的一小段原样留下，模型接着干活时不用全靠摘要回忆刚才那几步。
-	cut := llm.TailStart(live, clampInt(window/10, 1000, 8000))
+	cut := llm.TailStart(live, clampInt(window/10, 2000, 20000))
 	if cut <= 0 {
 		return res, fmt.Errorf("没有可压缩的更早对话（最近这段只有约 %d token，会原样保留）", llm.EstMessages(live))
 	}

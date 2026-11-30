@@ -190,7 +190,7 @@ func TestApplyCLIModelMatchesProviderName(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
 	mgr.SetProviders([]llm.Config{
-		{Provider: "llamacpp", Model: "qwen.gguf"},
+		{Provider: "qoder", Model: "Auto", APIKey: "q"},
 		{Provider: "deepseek", Model: "deepseek-chat", APIKey: "k"},
 	})
 	a := mgr.CreateInheriting("", "", "")
@@ -202,10 +202,10 @@ func TestApplyCLIModelMatchesProviderName(t *testing.T) {
 		t.Fatalf("序号 2 应当是 deepseek，实际 %q", got)
 	}
 
-	if err := applyCLIModel(mgr, a.ID, "llamacpp/qwen.gguf"); err != nil {
+	if err := applyCLIModel(mgr, a.ID, "qoder/Auto"); err != nil {
 		t.Fatalf("按 provider/model 选模型失败：%v", err)
 	}
-	if got := a.EffectiveLLM(mgr).Provider; got != "llamacpp" {
+	if got := a.EffectiveLLM(mgr).Provider; got != "qoder" {
 		t.Fatalf("切回去失败，实际 %q", got)
 	}
 
@@ -672,47 +672,43 @@ func TestCLIToolRowSemanticSummary(t *testing.T) {
 	}
 }
 
-func TestCLILocalModelUnreachableFallback(t *testing.T) {
-	// 默认模型指向一个肯定未监听的本地端口，而 providers 里有已填好 APIKey 的 qoder（模型留空）
-	deadLocal := llm.Config{
-		Provider: "llamacpp",
-		BaseURL:  "http://127.0.0.1:19",
-		Model:    "qwen2.5-0.5b-instruct-q4_k_m.gguf",
-	}
-	mgr := agent.NewManager(deadLocal, func(string, any) {})
-	t.Cleanup(mgr.Shutdown)
-	mgr.SetProviders([]llm.Config{
-		deadLocal,
-		{Provider: "deepseek", APIKey: "sk-test", Model: ""},
-		{Provider: "qoder", APIKey: "jt-token", Model: ""},
+func TestRemovedLocalProvidersFallBackToQoder(t *testing.T) {
+	legacy := llm.Config{Provider: "llamacpp", BaseURL: "http://127.0.0.1:19", Model: "old-local"}
+	current, saved := withoutRemovedLocalProviders(legacy, []llm.Config{
+		legacy,
+		{Provider: "deepseek", APIKey: "sk-test"},
+		{Provider: "qoder", APIKey: "jt-token"},
 	})
+	if current.Provider != "qoder" || current.Model == "" {
+		t.Fatalf("全局旧配置应迁移到 qoder 默认模型，实际 %+v", current)
+	}
+	for _, p := range saved {
+		if llm.IsRemovedLocalProvider(p.Provider) {
+			t.Fatalf("保存列表仍包含已移除 provider：%+v", p)
+		}
+	}
 
-	id, err := ensureCLIAgent(mgr, "", testWorkDir(t), false)
-	if err != nil {
-		t.Fatalf("ensureCLIAgent: %v", err)
+	mgr := agent.NewManager(current, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	mgr.SetProviders(saved)
+	a := mgr.CreateInheriting("", "", "")
+	if err := mgr.SetAgentLLM(a.ID, legacy); err != nil {
+		t.Fatal(err)
 	}
-	a, _ := mgr.Get(id)
+	migrateRemovedLocalSessions(mgr)
 	eff := a.EffectiveLLM(mgr)
-	if eff.Provider == "llamacpp" {
-		t.Fatalf("本地端口未监听时不应继续死绑 llamacpp，实际选了 %+v", eff)
-	}
 	if eff.Provider != "qoder" || eff.Model == "" {
-		t.Fatalf("应回退到可用的 qoder 默认模型，实际 %+v", eff)
+		t.Fatalf("旧会话应迁移到 qoder，实际 %+v", eff)
 	}
 }
 
 func TestCLIPickerModelSingleStepFlatSelection(t *testing.T) {
-	deadLocal := llm.Config{
-		Provider: "llamacpp",
-		BaseURL:  "http://127.0.0.1:19",
-		Model:    "qwen2.5.gguf",
-	}
-	mgr := agent.NewManager(deadLocal, func(string, any) {})
+	base := llm.Config{Provider: "qoder", APIKey: "jt-demo"}
+	mgr := agent.NewManager(base, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
 	mgr.SetProviders([]llm.Config{
-		deadLocal,
 		{Provider: "deepseek", APIKey: "sk-demo", Model: ""},
-		{Provider: "qoder", APIKey: "jt-demo", Model: ""},
+		base,
 	})
 
 	m := readyCLIModel(t, mgr, testWorkDir(t))
@@ -1348,10 +1344,10 @@ func TestFileEditShowsNumberedDiffInTranscriptAndApprovalCard(t *testing.T) {
 	m.layout()
 	trView := m.View()
 	if !strings.Contains(trView, "Edit") || !strings.Contains(trView, "src/StatusBar.tsx") {
-		t.Fatalf("主对话流默认应是一行工具摘要：\n%s", trView)
+		t.Fatalf("主对话流默认应有一行工具摘要：\n%s", trView)
 	}
-	if strings.Contains(trView, "旧文案") || strings.Contains(trView, "新文案") {
-		t.Fatalf("默认工具行不应把 diff 展开：\n%s", trView)
+	if !strings.Contains(trView, "旧文案") || !strings.Contains(trView, "新文案") {
+		t.Fatalf("默认工具行应展开 diff 便于核对改动：\n%s", trView)
 	}
 	var stored string
 	for _, c := range m.cells {

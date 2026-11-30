@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -259,19 +260,59 @@ func QoderCurrentAccess() string {
 	return c.Access
 }
 
+type qoderNum float64
+
+func (n *qoderNum) UnmarshalJSON(b []byte) error {
+	b = bytesTrim(b)
+	if len(b) == 0 || string(b) == "null" {
+		return nil
+	}
+	if b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		if s == "" {
+			return nil
+		}
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return err
+		}
+		*n = qoderNum(v)
+		return nil
+	}
+	v, err := strconv.ParseFloat(string(b), 64)
+	if err != nil {
+		return err
+	}
+	*n = qoderNum(v)
+	return nil
+}
+
+func bytesTrim(b []byte) []byte {
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\n' || b[0] == '\t' || b[0] == '\r') {
+		b = b[1:]
+	}
+	for len(b) > 0 && (b[len(b)-1] == ' ' || b[len(b)-1] == '\n' || b[len(b)-1] == '\t' || b[len(b)-1] == '\r') {
+		b = b[:len(b)-1]
+	}
+	return b
+}
+
 type qoderQuotaBucket struct {
-	Total     float64 `json:"total"`
-	Used      float64 `json:"used"`
-	Remaining float64 `json:"remaining"`
-	Unit      string  `json:"unit"`
-	Cap       float64 `json:"cap"`
+	Total     qoderNum `json:"total"`
+	Used      qoderNum `json:"used"`
+	Remaining qoderNum `json:"remaining"`
+	Unit      string   `json:"unit"`
+	Cap       qoderNum `json:"cap"`
 }
 
 func (b qoderQuotaBucket) limit() float64 {
 	if b.Total > 0 {
-		return b.Total
+		return float64(b.Total)
 	}
-	return b.Cap
+	return float64(b.Cap)
 }
 
 func (b qoderQuotaBucket) present() bool {
@@ -294,6 +335,7 @@ func qoderQuotaText(ctx context.Context, c qoderCreds) string {
 	if resp.StatusCode != http.StatusOK {
 		return ""
 	}
+	payload = unwrapQoderData(payload)
 	var data struct {
 		UserQuota          qoderQuotaBucket `json:"userQuota"`
 		AddOnQuota         qoderQuotaBucket `json:"addOnQuota"`
@@ -352,6 +394,27 @@ func qoderQuotaText(ctx context.Context, c qoderCreds) string {
 		bits[i] = fmt.Sprintf("%s剩余 %g / %g %s", p.label, p.bucket.Remaining, p.bucket.limit(), qoderQuotaUnit(p.bucket))
 	}
 	return strings.Join(bits, "；")
+}
+
+func unwrapQoderData(payload []byte) []byte {
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(payload, &envelope) != nil {
+		return payload
+	}
+	raw, ok := envelope["data"]
+	if !ok || len(raw) == 0 || raw[0] != '{' {
+		return payload
+	}
+	var inner map[string]json.RawMessage
+	if json.Unmarshal(raw, &inner) != nil {
+		return payload
+	}
+	for _, key := range []string{"userQuota", "addOnQuota", "orgResourcePackage", "sharedQuota", "isQuotaExceeded"} {
+		if _, ok := inner[key]; ok {
+			return raw
+		}
+	}
+	return payload
 }
 
 func qoderQuotaUnit(b qoderQuotaBucket) string {

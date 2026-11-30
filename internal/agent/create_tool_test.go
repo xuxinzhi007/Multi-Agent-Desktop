@@ -53,7 +53,7 @@ func TestCreateAgentCopiesParent(t *testing.T) {
 }
 
 func TestCreateAgentDoesNotPinGlobalLLM(t *testing.T) {
-	global := llm.Config{Provider: "llamacpp", Model: "qwen2.5-0.5b", BaseURL: "http://127.0.0.1:8080"}
+	global := llm.Config{Provider: "qoder", Model: "DeepSeek-V4-Flash", BaseURL: "https://api3.qoder.sh"}
 	m := NewManager(global, func(string, any) {})
 	a := m.Create("a", "甲", "主")
 	res := (&createAgentTool{m: m, fromID: a.ID}).Execute(context.Background(), []byte(`{"name":"帮手","role":"审查"}`))

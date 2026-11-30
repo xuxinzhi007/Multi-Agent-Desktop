@@ -52,6 +52,8 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 		m.pushSystem(slashHelp(m.cmds))
 	case "/status":
 		m.pushSystem(m.cmdStatus())
+	case "/tasks":
+		m.pushSystem(m.cmdTasks())
 	case "/context":
 		m.pushSystem(m.cmdContext())
 	case "/compact":
@@ -89,6 +91,8 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 		}
 	case "/mcp":
 		m.pushSystem(m.cmdMCP())
+	case "/feishu":
+		return m.startFeishu(arg)
 	case "/doctor":
 		m.pushSystem(m.cmdDoctor())
 	case "/cost":

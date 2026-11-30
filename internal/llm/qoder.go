@@ -402,6 +402,7 @@ func qoderRequestBody(model qoderModel, thinking bool, effort string, msgs []Mes
 }
 
 func qoderRequestBodyWithSession(model qoderModel, thinking bool, effort, sessionKey string, msgs []Message, tools []tool.Spec) ([]byte, error) {
+	msgs = dropStaleReasoning(msgs)
 	wire := make([]map[string]any, 0, len(msgs))
 	lastUser := ""
 	var imageURLs []string

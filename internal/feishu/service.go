@@ -30,6 +30,9 @@ type RunRequest struct {
 	ChatID   string
 	ChatName string
 	Join     bool
+	// IsGroup 表示这条消息来自群聊。群里的回答是公开的，
+	// 不能带本机路径、进程号、文件体积这类细节。
+	IsGroup bool
 }
 
 // Hooks 是飞书包向外要的事。
@@ -52,6 +55,14 @@ type Hooks struct {
 	// Root 把子会话 id 映射到它所属的根会话。审批卡挂在根会话的 run 上，
 	// 子会话自己通常没有飞书 run；为空时按原 id 处理。
 	Root func(agentID string) string
+	// Mode 读会话当前的审批档。空表示不报换。
+	Mode func(agentID string) string
+	// SetMode 改审批档，返回是否接受与改完后的值。
+	SetMode func(agentID, mode string) (ok bool, next string)
+	// Context 回一行上下文占用描述（窗口、消息数、已用 token）。
+	Context func(agentID string) string
+	// Children 列出这个会话派出去的子会话。
+	Children func(agentID string) []Named
 	// Actions 回复一张带按钮的卡片。批准写操作时用。
 	Actions func(ctx context.Context, appID, secret, messageID, text string, buttons []CardButton) (string, error)
 	// Decide 把飞书卡片上的允许或拒绝送回审批。
@@ -102,6 +113,9 @@ type liveRun struct {
 	lines  []string
 	say    string
 	closed bool
+	// subs 是派活批次的进度块，按 batchId 分组。
+	// 与 lines 分开：子任务并发更新，往时间线里混会打散顺序。
+	subs map[string]*subBatch
 }
 
 const (
@@ -127,9 +141,13 @@ const (
 
 // 超长答案折叠：超过 foldThreshold 个 runes 时卡片只显示前 foldHeadRunes 字，
 // 点「展开全文」再 patch 同一张卡显示全文。阈值按 rune 算，不切半中文。
+//
+// 阈值对齐卡片本身的容量（link.go 里 4000 字上限），不再提前砍。
+// 旧值 1500/600 把一条 1500 字的好回答砍成 600 字——丢了 60% 内容，
+// 而「展开全文」按钮大多数人根本不会点，表现为「回答莫名其妙被截断」。
 const (
-	foldThreshold = 1500
-	foldHeadRunes = 600
+	foldThreshold = 4000
+	foldHeadRunes = 2000
 )
 
 // 群级三态：off 不理；mention 只 @ 或回复才答（现状）；active 不 @ 也应答。
@@ -676,6 +694,7 @@ func (s *Service) dispatch(t Turn) {
 		ChatID:   t.ChatID,
 		ChatName: t.ChatName,
 		Join:     join,
+		IsGroup:  t.ChatType == "group",
 	})
 	final := reply
 	failed := false
@@ -794,7 +813,15 @@ func (s *Service) halt(id string) {
 	}
 }
 
-const commandHelp = "/help  列出这些指令\n/stop  停掉正在处理的这一轮\n/status  看现在交给哪个会话\n/use 名字  从下一条起换一个会话回答\n\n写操作需要批准时，卡片会发在这条对话里，直接点允许或拒绝。"
+const commandHelp = "/help  列出这些指令\n" +
+	"/stop  停掉正在处理的这一轮\n" +
+	"/status  看现在交给哪个会话、它在干什么\n" +
+	"/agents  看当前会话派出的子任务\n" +
+	"/context  看上下文占用与消息数\n" +
+	"/mode  看或切换审批档（/mode ask|auto|full|readonly|plan）\n" +
+	"/use 名字  从下一条起换一个会话回答\n" +
+	"/mute 30m  /unmute  暂时不听这个群\n\n" +
+	"写操作需要批准时，卡片会发在这条对话里，直接点允许或拒绝。"
 
 func slashLine(text string) (name, arg string, ok bool) {
 	text = strings.TrimSpace(text)
@@ -837,6 +864,12 @@ func (s *Service) command(t Turn) (string, bool) {
 		return "已停止。", true
 	case "status":
 		return s.statusLine(t.ChatID), true
+	case "agents":
+		return s.agentsLine(t.ChatID), true
+	case "context":
+		return s.contextLine(t.ChatID), true
+	case "mode":
+		return s.modeLine(t.ChatID, arg), true
 	case "use":
 		return s.useLine(t.ChatID, arg), true
 	case "mute":
@@ -918,13 +951,83 @@ func (s *Service) statusLine(chatID string) string {
 			if name == "" {
 				name = n.ID
 			}
-			return "现在交给「" + name + "」。" + statusWord(n.Status)
+			line := "现在交给「" + name + "」。" + statusWord(n.Status)
+			if s.hooks.Mode != nil {
+				if m := s.hooks.Mode(id); m != "" {
+					line += "\n审批档：" + m
+				}
+			}
+			return line
 		}
 	}
 	if id == "" {
 		return "还没有指定本机会话。"
 	}
 	return "现在交给「" + id + "」。"
+}
+
+// agentsLine 列出当前会话派出去的子任务。
+// 飞书里没有侧边栏，子任务是在跑还是卡住只能靠这里回答。
+func (s *Service) agentsLine(chatID string) string {
+	id := s.AgentFor(chatID)
+	if id == "" {
+		return "还没有指定本机会话。"
+	}
+	if s.hooks.Children == nil {
+		return "当前会话没有派子任务。"
+	}
+	kids := s.hooks.Children(id)
+	if len(kids) == 0 {
+		return "当前会话没有派子任务。"
+	}
+	var b strings.Builder
+	b.WriteString("子任务：")
+	for _, k := range kids {
+		name := k.Name
+		if name == "" {
+			name = k.ID
+		}
+		b.WriteString("\n· ")
+		b.WriteString(name)
+		b.WriteString("  ")
+		b.WriteString(statusWord(k.Status))
+	}
+	return b.String()
+}
+
+// contextLine 回上下文占用。飞书没有状态栏，用户想知道「是不是快满了」。
+func (s *Service) contextLine(chatID string) string {
+	id := s.AgentFor(chatID)
+	if id == "" {
+		return "还没有指定本机会话。"
+	}
+	if s.hooks.Context == nil {
+		return "现在读不到上下文占用。"
+	}
+	return s.hooks.Context(id)
+}
+
+// modeLine 看或切审批档。参数为空时只报当前档并把可选值列出来。
+// 切换必须写全名（/mode auto）而不是序号：飞书里没有选择器，
+// 序号一旦对应错就是授予了比预期更宽的权限。
+func (s *Service) modeLine(chatID, arg string) string {
+	id := s.AgentFor(chatID)
+	if id == "" {
+		return "还没有指定本机会话。"
+	}
+	if s.hooks.Mode == nil || s.hooks.SetMode == nil {
+		return "现在改不了审批档。"
+	}
+	cur := s.hooks.Mode(id)
+	arg = strings.ToLower(strings.TrimSpace(arg))
+	if arg == "" {
+		return "当前审批档：" + cur + "\n可选：ask / auto / full / readonly / plan\n切换：/mode auto"
+	}
+	ok, next := s.hooks.SetMode(id, arg)
+	if !ok {
+		return "没有「" + arg + "」这一档。可选：ask / auto / full / readonly / plan"
+	}
+	return "审批档已改为：" + next
 }
 
 func (s *Service) useLine(chatID, name string) string {
@@ -1196,6 +1299,10 @@ func approvalText(v Ask) string {
 const droppedLine = "服务已经停了，这一轮没有做完"
 
 // dropRun 连接不在时，把还挂着停止按钮的卡片收掉，并停掉这一轮。
+//
+// 不能在末尾追加状态，不能把卡片整块重写成一句话：
+// 已经生成的内容是用户等了几分钟的结果，连接抖一下就被抹掉，
+// 用户只看到「服务已经停了」——以为全丢了。实测就是这个现象。
 func (s *Service) dropRun() {
 	if s == nil {
 		return
@@ -1219,13 +1326,28 @@ func (s *Service) dropRun() {
 		if run.cancel != nil {
 			run.cancel()
 		}
-		if run.card != "" {
-			s.clearThrottle(run.card)
-			if s.paint(cfg, run.card, droppedLine, "") == nil && s.log != nil {
-				s.log.Release(run.card)
-			}
+		if run.card == "" {
+			continue
+		}
+		s.clearThrottle(run.card)
+		s.mu.Lock()
+		body := run.renderCardText()
+		s.mu.Unlock()
+		text := appendStatusLine(body, droppedLine)
+		if s.paint(cfg, run.card, text, "") == nil && s.log != nil {
+			s.log.Release(run.card)
 		}
 	}
+}
+
+// appendStatusLine 把一句状态接在已有内容后面。
+// 内容为空时就是纯状态，不复用「覆盖」语义。
+func appendStatusLine(body, status string) string {
+	body = strings.TrimRight(body, "\n")
+	if body == "" {
+		return status
+	}
+	return body + "\n\n" + status
 }
 
 // closeStale 上次进程停掉时没来得及改的卡片，连上后补成已结束。
@@ -1359,11 +1481,16 @@ func (s *Service) flushSay(agentID string) {
 }
 
 func (s *Service) addLine(agentID, line string) {
+	s.addBlock(agentID, clipLine(line))
+}
+
+// addBlock 把一段文本接到 run 的尾部并重绘卡片。段内可含多行（子任务进度块）。
+func (s *Service) addBlock(agentID, block string) {
 	if s == nil || agentID == "" {
 		return
 	}
-	line = clipLine(line)
-	if line == "" {
+	block = strings.TrimRight(block, "\n")
+	if strings.TrimSpace(block) == "" {
 		return
 	}
 	s.mu.Lock()
@@ -1372,16 +1499,220 @@ func (s *Service) addLine(agentID, line string) {
 		s.mu.Unlock()
 		return
 	}
-	run.lines = append(run.lines, line)
+	run.lines = append(run.lines, block)
 	if len(run.lines) > 8 {
 		run.lines = run.lines[len(run.lines)-8:]
 	}
-	text := strings.Join(run.lines, "\n")
+	text := run.renderCardText()
 	cfg := s.cfg
 	card := run.card
 	key := run.key
 	s.mu.Unlock()
 	s.throttledPaint(cfg, card, text, key)
+}
+
+// renderCardText 拼卡片正文：子任务块固定置顶，不随 lines 滚动。
+//
+// 子任务是当前状态，不是历史事件。旧实现把它 append 进 lines，
+// 每来一个 step 就多一团快照，很快撞满 8 块窗口把正文挤掉——
+// 同一个子任务会在卡片里重复出现十几次。
+func (r *liveRun) renderCardText() string {
+	var parts []string
+	if sub := r.subLines(); sub != "" {
+		parts = append(parts, sub)
+	}
+	parts = append(parts, r.lines...)
+	return strings.Join(parts, "\n")
+}
+
+// NoteSubtask 接收派活批次事件，把子任务的开跑/进度/完成写进父会话那张卡片。
+//
+// 之前飞书完全看不到子任务：用户只看到「派给 2 个子任务：A、B」，
+// 然后卡片就一直停在「正在处理」直到整轮结束。CLI 侧早就消费了
+// agent.subtask（cli_tui.go），飞书没有这条链路。
+func (s *Service) NoteSubtask(data any) {
+	m, ok := data.(map[string]any)
+	if !ok {
+		return
+	}
+	parentID, _ := m["parentId"].(string)
+	phase, _ := m["phase"].(string)
+	if parentID == "" || phase == "" {
+		return
+	}
+
+	s.mu.Lock()
+	run := s.runs[parentID]
+	if run == nil || run.closed || run.card == "" {
+		s.mu.Unlock()
+		return
+	}
+	if run.subs == nil {
+		run.subs = map[string]*subBatch{}
+	}
+	batchID, _ := m["batchId"].(string)
+	if batchID == "" {
+		batchID = "default"
+	}
+	b := run.subs[batchID]
+	if b == nil {
+		b = &subBatch{}
+		run.subs[batchID] = b
+	}
+
+	switch phase {
+	case "batch_start":
+		items, _ := m["items"].([]any)
+		for _, it := range items {
+			im, ok := it.(map[string]any)
+			if !ok {
+				continue
+			}
+			cid, _ := im["childId"].(string)
+			name, _ := im["name"].(string)
+			mode, _ := im["mode"].(string)
+			if cid == "" {
+				continue
+			}
+			b.items = append(b.items, subItem{ID: cid, Name: name, Mode: mode, Status: "running"})
+		}
+	case "step":
+		cid, _ := m["childId"].(string)
+		tool, _ := m["tool"].(string)
+		if it := b.find(cid); it != nil {
+			it.Activity = subToolLine(tool)
+			it.Status = "running"
+		}
+	case "child_done":
+		cid, _ := m["childId"].(string)
+		st, _ := m["status"].(string)
+		if it := b.find(cid); it != nil {
+			if st == "error" {
+				it.Status = "failed"
+			} else {
+				it.Status = "done"
+			}
+			it.Activity = ""
+		}
+	case "batch_done":
+		b.done = true
+	}
+	text := run.renderCardText()
+	s.mu.Unlock()
+	if text != "" {
+		s.paintSubtasks(parentID, text)
+	}
+}
+
+// subBatch 是同一个 batchId 下的一组子任务。
+type subBatch struct {
+	items []subItem
+	done  bool
+}
+
+type subItem struct {
+	ID       string
+	Name     string
+	Mode     string
+	Status   string // running / done / failed
+	Activity string
+}
+
+func (b *subBatch) find(id string) *subItem {
+	for i := range b.items {
+		if b.items[i].ID == id {
+			return &b.items[i]
+		}
+	}
+	return nil
+}
+
+// paintSubtasks 用整张卡片的当前内容重绘。子任务块在 renderCardText 里置顶，
+// 所以这里只负责拿锁外的快照重画，不往 lines 里追加任何东西。
+func (s *Service) paintSubtasks(agentID, text string) {
+	s.mu.Lock()
+	run := s.runs[agentID]
+	if run == nil || run.closed || run.card == "" {
+		s.mu.Unlock()
+		return
+	}
+	cfg := s.cfg
+	card := run.card
+	key := run.key
+	s.mu.Unlock()
+	s.throttledPaint(cfg, card, text, key)
+}
+
+// subLines 把子任务渲染成几行带图标的状态。
+// 只给看得懂的信息：在做哪块、到哪一步、完了没有。不铺工具参数。
+func (r *liveRun) subLines() string {
+	if len(r.subs) == 0 {
+		return ""
+	}
+	// 稳定头：一眼看出这批子任务是在跑、在等、还是完了。
+	// 只有一行，不会因为状态变化而跳行。
+	total, done, failed := 0, 0, 0
+	var out []string
+	for _, b := range r.subs {
+		for _, it := range b.items {
+			total++
+			switch it.Status {
+			case "done":
+				done++
+			case "failed":
+				failed++
+			}
+			mark := "⏳"
+			switch it.Status {
+			case "done":
+				mark = "✅"
+			case "failed":
+				mark = "⚠️"
+			}
+			line := mark + " " + it.Name
+			if it.Mode != "" && it.Mode != "read" {
+				line += "（" + it.Mode + "）"
+			}
+			if it.Activity != "" {
+				line += " · " + it.Activity
+			}
+			out = append(out, line)
+		}
+	}
+
+	head := "子任务 "
+	switch {
+	case done+failed == 0:
+		head += fmt.Sprintf("0/%d 进行中", total)
+	case done+failed < total:
+		head += fmt.Sprintf("%d/%d 已完成", done+failed, total)
+	case failed > 0:
+		head += fmt.Sprintf("全部结束（%d 个失败）", failed)
+	default:
+		head += fmt.Sprintf("%d/%d 全部完成", done, total)
+	}
+	return head + "\n" + strings.Join(out, "\n")
+}
+
+// subToolLine 把子任务的工具名收成一句人话。
+// 比主会话的工具行更短：子任务状态行是整块展示的，太长会把卡片撑爆。
+func subToolLine(tool string) string {
+	switch tool {
+	case "bash":
+		return "跑命令"
+	case "read_file":
+		return "读文件"
+	case "grep", "glob":
+		return "搜代码"
+	case "repo_map":
+		return "看结构"
+	case "web_search", "web_fetch":
+		return "查资料"
+	case "write_file", "edit_file", "apply_patch":
+		return "改文件"
+	default:
+		return tool
+	}
 }
 
 func busyClaim(err error) bool {

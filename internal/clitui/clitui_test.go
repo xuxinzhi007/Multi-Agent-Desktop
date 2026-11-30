@@ -256,7 +256,7 @@ func TestVScrollCachesDisplayLines(t *testing.T) {
 func TestPickerFilterAndSelect(t *testing.T) {
 	th := DefaultTheme()
 	p := NewPicker(80, th).Open("model", "选择模型", []PickerItem{
-		{ID: "llamacpp", Label: "llamacpp", Badge: "⚠ 未启动", Hint: "127.0.0.1:8080"},
+		{ID: "qoder", Label: "qoder", Badge: "⚠ 未登录", Hint: "api3.qoder.sh"},
 		{ID: "deepseek", Label: "deepseek", Badge: "✓ 已配置", Hint: "deepseek-chat / reasoner"},
 		{ID: "qoder", Label: "qoder", Badge: "● 当前", Hint: "Auto / Ultimate / Performance"},
 	})

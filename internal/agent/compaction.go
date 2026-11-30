@@ -62,13 +62,70 @@ type chatter interface {
 // HTTP 接口还是本机 CLI。
 type completer func(ctx context.Context, system, user string) (string, error)
 
+type compactProgressKey struct{}
+
+type compactProgress struct {
+	fn          func(step, steps, chars int)
+	step, steps int
+}
+
+// WithCompactProgress 让压缩过程把「第几段 / 已生成多少字」报出来。
+func WithCompactProgress(ctx context.Context, fn func(step, steps, chars int)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, compactProgressKey{}, &compactProgress{fn: fn})
+}
+
+func noteCompactStep(ctx context.Context, step, steps, chars int) {
+	if ctx == nil {
+		return
+	}
+	p, _ := ctx.Value(compactProgressKey{}).(*compactProgress)
+	if p == nil || p.fn == nil {
+		return
+	}
+	p.step, p.steps = step, steps
+	p.fn(step, steps, chars)
+}
+
+func noteCompactChars(ctx context.Context, chars int) {
+	if ctx == nil {
+		return
+	}
+	p, _ := ctx.Value(compactProgressKey{}).(*compactProgress)
+	if p == nil || p.fn == nil {
+		return
+	}
+	p.fn(p.step, p.steps, chars)
+}
+
+type textStreamer interface {
+	TurnStream(ctx context.Context, msgs []llm.Message, tools []tool.Spec, onDelta func(llm.Delta)) (llm.Turn, error)
+}
+
 // chatCompleter 用进程内的模型接口（HTTP provider，或测试替身）。
 func chatCompleter(model chatter) completer {
 	return func(ctx context.Context, system, user string) (string, error) {
-		turn, err := model.Turn(ctx, []llm.Message{
+		msgs := []llm.Message{
 			{Role: "system", Content: system},
 			{Role: "user", Content: user},
-		}, nil)
+		}
+		if sm, ok := model.(textStreamer); ok {
+			var n int
+			turn, err := sm.TurnStream(ctx, msgs, nil, func(d llm.Delta) {
+				if d.Text == "" {
+					return
+				}
+				n += len([]rune(d.Text))
+				noteCompactChars(ctx, n)
+			})
+			if err != nil {
+				return "", err
+			}
+			return turn.Text, nil
+		}
+		turn, err := model.Turn(ctx, msgs, nil)
 		if err != nil {
 			return "", err
 		}
@@ -198,8 +255,13 @@ func (j summaryJob) run(ctx context.Context, previous string, msgs []llm.Message
 	if len(chunks) == 0 {
 		return "", errors.New("没有可以摘要的内容")
 	}
+	if len(chunks) > 2 {
+		older := clipTokens(strings.Join(chunks[:len(chunks)-1], "\n\n"), j.chunkTokens)
+		chunks = []string{older, chunks[len(chunks)-1]}
+	}
 	summary := strings.TrimSpace(previous)
 	for i, chunk := range chunks {
+		noteCompactStep(ctx, i+1, len(chunks), 0)
 		var b strings.Builder
 		b.WriteString("已有摘要：\n")
 		if summary == "" {

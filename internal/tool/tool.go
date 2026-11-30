@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"sync"
 	"time"
 )
@@ -63,6 +64,10 @@ type Preview struct {
 	// Blocked 为 true 表示策略层直接拒绝，不必再问用户。
 	Blocked bool   `json:"blocked,omitempty"`
 	Reason  string `json:"reason,omitempty"`
+	// ReadOnly 为 true 表示这一次调用实际上不改环境（例如只读的 bash）。
+	// 工具级 Writes() 是静态能力，而一条 `find` 和一条 `rm -rf` 是两回事；
+	// 无交互终端时审批一律拒绝，不区分的话只读命令也会被拒。
+	ReadOnly bool `json:"readOnly,omitempty"`
 }
 
 // Previewer 可选实现：写操作执行前给出可读说明。
@@ -236,6 +241,7 @@ func (r *Registry) Specs() []Spec {
 			Schema:      t.Schema(),
 		})
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 
@@ -334,7 +340,7 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 		}
 	}
 
-	if t.Writes() && r.Approver != nil {
+	if t.Writes() && r.Approver != nil && !c.Preview.ReadOnly {
 		allowed, reason := r.Approver.Approve(ctx, c)
 		if !allowed {
 			msg := "operation denied by user"
@@ -346,7 +352,7 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 		}
 	}
 
-	if t.Writes() && r.OnWrite != nil {
+	if t.Writes() && r.OnWrite != nil && !c.Preview.ReadOnly {
 		r.OnWrite(c)
 	}
 

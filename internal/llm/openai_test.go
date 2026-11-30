@@ -62,7 +62,7 @@ func TestListModelsEndpointNormalization(t *testing.T) {
 	}
 }
 
-// TC-012 补充 —— 空 API Key 不应发送 authorization 头（本地 Ollama 场景）。
+// TC-012 补充 —— 本机已登录能力不应发送 authorization 头。
 func TestListModelsNoAuthHeaderWithoutKey(t *testing.T) {
 	var gotAuth string
 	var hasAuth bool
@@ -73,7 +73,7 @@ func TestListModelsNoAuthHeaderWithoutKey(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	models, err := ListModels(context.Background(), Config{Provider: "ollama", BaseURL: srv.URL})
+	models, err := ListModels(context.Background(), Config{Provider: DoubaoCLIProvider, BaseURL: srv.URL})
 	if err != nil {
 		t.Fatalf("ListModels(no key): %v", err)
 	}
@@ -236,7 +236,7 @@ func TestStreamCompletesWithoutDeadline(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(Config{Provider: "llamacpp", BaseURL: srv.URL, Model: "m"})
+	c := New(Config{Provider: "openai", BaseURL: srv.URL, Model: "m", APIKey: "test-key"})
 
 	// 关键：不带 deadline，和 internal/agent 里 runCtx 的构造方式一致
 	ch, err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}})
@@ -281,7 +281,7 @@ func TestStreamRetriesStaleConnection(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(Config{Provider: "llamacpp", BaseURL: srv.URL, Model: "m"})
+	c := New(Config{Provider: "openai", BaseURL: srv.URL, Model: "m", APIKey: "test-key"})
 	ch, err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}})
 	if err != nil {
 		t.Fatalf("连接层抖动不应该直接失败，应重试一次：%v", err)
@@ -295,5 +295,43 @@ func TestStreamRetriesStaleConnection(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&hits); n != 2 {
 		t.Fatalf("应当正好重试一次，实际请求数 %d", n)
+	}
+}
+
+// 上游超时必须冒泡成错误，不能变成「没有任何回应」。
+//
+// Scanner 在流被切断时只返回 false，旧实现直接发 Done、不发 Err，
+// 调用方拿到一条空流——界面上就是静默卡死。
+func TestStreamSurfacesDeadlineAsError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
+		// 发一条就停住不动，等客户端超时。
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	c := New(Config{
+		Provider: "openai", BaseURL: srv.URL, APIKey: "k", Model: "gpt-4o-mini",
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	stream, err := c.Stream(ctx, []Message{{Role: "user", Content: "hi"}})
+	if err != nil {
+		t.Fatalf("Stream 不该在这里失败：%v", err)
+	}
+	var gotErr string
+	for ch := range stream {
+		if ch.Err != "" {
+			gotErr = ch.Err
+		}
+	}
+	if gotErr == "" {
+		t.Fatal("超时必须作为 Err 冒泡，否则调用方看到的是空回复")
+	}
+	if !strings.Contains(gotErr, "超时") && !strings.Contains(gotErr, "timeout") {
+		t.Fatalf("错误应当说明是超时：%q", gotErr)
 	}
 }

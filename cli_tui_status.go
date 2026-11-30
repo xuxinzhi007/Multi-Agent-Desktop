@@ -183,10 +183,6 @@ func (m *cliModel) currentBannerInfo() clitui.BannerInfo {
 	if m.plugins != nil {
 		info.PluginCount = len(m.plugins.List())
 	}
-	cfg := view.Model
-	if (cfg.Provider == "llamacpp" || cfg.Provider == "ollama") && !probeLocalEndpoint(cfg.BaseURL, 40*time.Millisecond) {
-		info.Warning = fmt.Sprintf("本地模型 %s 未启动，按 Ctrl+K 切换可用模型", cfg.BaseURL)
-	}
 	return info
 }
 

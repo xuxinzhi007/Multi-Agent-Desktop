@@ -18,6 +18,7 @@ import (
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/clitui"
+	"multi-agent-desktop/internal/feishu"
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/proc"
 	"multi-agent-desktop/internal/skill"
@@ -30,6 +31,15 @@ type cliCompactDoneMsg struct {
 	res     agent.CompactResult
 	err     error
 	took    time.Duration
+}
+
+type cliCompactProgressMsg struct {
+	step, steps, chars int
+}
+
+type cliFeishuDoneMsg struct {
+	text string
+	err  error
 }
 
 type cliBangResultMsg struct {
@@ -479,6 +489,12 @@ func (m *cliModel) startCompact(arg string) (tea.Model, tea.Cmd) {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
+	pump := m.uiPump
+	ctx = agent.WithCompactProgress(ctx, func(step, steps, chars int) {
+		if pump != nil {
+			pump.Send(cliCompactProgressMsg{step: step, steps: steps, chars: chars})
+		}
+	})
 	m.compactCancel = cancel
 	m.compactAborted = false
 	m.busy = true
@@ -492,6 +508,17 @@ func (m *cliModel) startCompact(arg string) (tea.Model, tea.Cmd) {
 		res, err := mgr.CompactSession(ctx, id, arg)
 		return cliCompactDoneMsg{agentID: id, res: res, err: err, took: time.Since(start)}
 	}
+}
+
+func (m *cliModel) onCompactProgress(msg cliCompactProgressMsg) {
+	if msg.steps <= 0 {
+		msg.steps = 1
+	}
+	if msg.step <= 0 {
+		msg.step = 1
+	}
+	m.prepHint = fmt.Sprintf("正在写摘要 %d/%d · 已生成 %d 字（Esc 取消，历史不会丢）", msg.step, msg.steps, msg.chars)
+	m.layout()
 }
 
 func (m *cliModel) onCompactDone(msg cliCompactDoneMsg) {
@@ -534,6 +561,84 @@ func (m *cliModel) onCompactDone(msg cliCompactDoneMsg) {
 	m.refreshContextStats()
 	m.layout()
 }
+func (m *cliModel) startFeishu(arg string) (tea.Model, tea.Cmd) {
+	cmd, rest := splitSlash(arg)
+	if cmd == "" {
+		cmd = "status"
+	}
+	switch cmd {
+	case "status":
+		m.pushSystem(feishuStatusText())
+		m.layout()
+		return m, nil
+	case "logout":
+		m.pushSystem(feishuLogout())
+		m.layout()
+		return m, nil
+	case "login":
+		if m.busy {
+			m.pushSystem("这一轮还在运行，结束后再登录飞书。")
+			m.layout()
+			return m, nil
+		}
+		acc, ok := feishuAccountBook{cliSettings}.Account()
+		if !ok {
+			m.pushSystem("还没有飞书应用。先在桌面端填写 App ID 和 App Secret，或设置 FEISHU_APP_ID / FEISHU_APP_SECRET。")
+			m.layout()
+			return m, nil
+		}
+		d, err := feishu.StartDeviceAuth(m.ctx, acc.AppID, acc.Secret)
+		if err != nil {
+			m.pushSystem("飞书登录失败：" + err.Error())
+			m.layout()
+			return m, nil
+		}
+		_ = exec.Command("open", d.VerifyURL).Start()
+		m.busy = true
+		m.prepHint = "在浏览器确认飞书授权，验证码 " + d.UserCode + "（Esc 不可中断这一步）"
+		m.pushSystem("打开授权页：" + d.VerifyURL + "\n验证码 " + d.UserCode)
+		m.layout()
+		book := feishuAccountBook{cliSettings}
+		return m, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), d.Expires)
+			defer cancel()
+			access, refresh, exp, err := feishu.WaitDeviceAuth(ctx, acc.AppID, acc.Secret, d)
+			if err != nil {
+				return cliFeishuDoneMsg{err: err}
+			}
+			who, _ := feishu.WhoAmI(context.Background(), feishu.Cred{AppID: acc.AppID, Secret: acc.Secret, UserToken: access, UserRefresh: refresh, UserExpire: exp.Unix()})
+			book.SaveTokens(acc.BotID, access, refresh, exp.Unix(), who.OpenID, who.Name)
+			name := who.Name
+			if name == "" {
+				name = who.OpenID
+			}
+			return cliFeishuDoneMsg{text: "飞书个人身份已生效：" + name}
+		}
+	default:
+		m.pushSystem("用法：/feishu status | login | logout。多余参数：" + rest)
+		m.layout()
+		return m, nil
+	}
+}
+
+func feishuStatusText() string {
+	tools := feishu.AgentTools(feishuAccountBook{cliSettings})
+	if len(tools) == 0 {
+		return "飞书工具没有装上。"
+	}
+	res := tools[0].Execute(context.Background(), nil)
+	return res.Content
+}
+
+func feishuLogout() string {
+	acc, ok := feishuAccountBook{cliSettings}.Account()
+	if !ok {
+		return "当前没有飞书个人身份。"
+	}
+	feishuAccountBook{cliSettings}.SaveTokens(acc.BotID, "", "", 0, acc.OpenID, acc.Name)
+	return "已清除个人令牌，之后飞书主动调用走应用身份。重新登录：/feishu login"
+}
+
 func (m *cliModel) cmdUndo(arg string) string {
 	if m.mgr == nil || m.agentID == "" {
 		return "还没有当前会话"
@@ -962,8 +1067,6 @@ func (m *cliModel) cmdDoctor() string {
 		cfg := llm.ApplyDefaults(m.mgr.LLMConfigFor(m.agentID))
 		if cfg.Provider == "" || cfg.Provider == "mock" {
 			b.WriteString("  ! 模型      尚未配置真实大模型（按 Ctrl+K 选择）\n")
-		} else if (cfg.Provider == "ollama" || cfg.Provider == "llamacpp") && !probeLocalEndpoint(cfg.BaseURL, 200*time.Millisecond) {
-			fmt.Fprintf(&b, "  ✗ 模型      %s/%s 本地端点不可达 (%s)\n", cfg.Provider, cfg.Model, cfg.BaseURL)
 		} else {
 			fmt.Fprintf(&b, "  ✓ 模型      %s/%s\n", cfg.Provider, cfg.Model)
 		}
@@ -1025,4 +1128,140 @@ func isSafeSlashSkillName(name string) bool {
 		return false
 	}
 	return true
+}
+
+// cmdTasks 列主对话与所有子会话的实时状态。
+//
+// /agents（切会话）只回答「有哪些会话」，/status 回答「当前这个会话怎么样」，
+// 但长任务里真正要问的是「现在到底哪几个在跑、跑到哪一步、卡了多久」。
+// 这三件事原来得在标签栏、状态行、检查器之间来回看。
+func (m *cliModel) cmdTasks() string {
+	if m.mgr == nil {
+		return "没有会话内核"
+	}
+	root := m.conversationRootID()
+	if root == "" {
+		root = m.agentID
+	}
+	var b strings.Builder
+	b.WriteString("运行中的任务\n")
+
+	rows := 0
+	add := func(a *agent.Agent, label string) {
+		sn := a.Snapshot()
+		if sn.Status == agent.StatusIdle {
+			return
+		}
+		rows++
+		mark := "·"
+		switch sn.Status {
+		case agent.StatusRunning:
+			mark = "▶"
+		case agent.StatusQueued:
+			mark = "⏳"
+		case agent.StatusBlocked:
+			mark = "⏸"
+		case agent.StatusError:
+			mark = "✗"
+		}
+		line := fmt.Sprintf("  %s %-16s %s", mark, label, statusText(sn.Status))
+		if d := taskElapsed(sn); d != "" {
+			line += "  " + d
+		}
+		if sn.QueueLen > 0 {
+			line += fmt.Sprintf("  排队 %d", sn.QueueLen)
+		}
+		if sn.Status == agent.StatusBlocked && strings.TrimSpace(sn.BlockedReason) != "" {
+			line += "  " + sn.BlockedReason
+		}
+		b.WriteString(line + "\n")
+
+		// 正在跑的子会话多给一行「在干什么」。主对话自己的当前工具
+		// 已经在状态行里，但切走之后看不到，这里统一给出。
+		if sn.ID == m.agentID {
+			if act := m.currentToolLabel(); act != "" {
+				b.WriteString("      当前 " + act + "\n")
+			}
+		}
+	}
+
+	if a, ok := m.mgr.Get(root); ok {
+		add(a, "主对话 "+a.Snapshot().Name)
+	}
+	for _, c := range childrenOf(m.mgr, root) {
+		add(c, "子会话 "+c.Snapshot().Name)
+	}
+
+	if rows == 0 {
+		b.WriteString("  没有在跑的任务。\n")
+		// 空闲时也把最近一轮的结果说清楚，否则用户不知道上一步到哪了。
+		if m.toolCallCount() > 0 {
+			fmt.Fprintf(&b, "  本次共 %d 次工具调用\n", m.toolCallCount())
+		}
+		return strings.TrimRight(b.String(), "\n")
+	}
+	if m.toolCallCount() > 0 {
+		fmt.Fprintf(&b, "\n  本次共 %d 次工具调用\n", m.toolCallCount())
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// statusText 把会话状态翻成中文。与界面提示保持同一套说法。
+func statusText(st agent.Status) string {
+	switch st {
+	case agent.StatusRunning:
+		return "运行中"
+	case agent.StatusQueued:
+		return "排队中"
+	case agent.StatusBlocked:
+		return "等你处理"
+	case agent.StatusError:
+		return "出错"
+	default:
+		return "空闲"
+	}
+}
+
+// taskElapsed 回本轮已经跑了多久。没在跑时为空。
+func taskElapsed(sn *agent.Agent) string {
+	if sn.Status != agent.StatusRunning && sn.Status != agent.StatusBlocked {
+		return ""
+	}
+	if sn.StartedAt <= 0 {
+		return ""
+	}
+	d := time.Since(time.Unix(sn.StartedAt, 0))
+	if d < 0 {
+		return ""
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+}
+
+// currentToolLabel 是当前正在跑的工具描述。空表示没有活跃工具。
+func (m *cliModel) currentToolLabel() string {
+	for i := len(m.cells) - 1; i >= 0; i-- {
+		c := m.cells[i]
+		if c.kind == cellTool && !c.done {
+			label := strings.TrimSpace(c.title)
+			if label == "" {
+				label = c.role
+			}
+			return label
+		}
+	}
+	return ""
+}
+
+// toolCallCount 是本次进程内跑过的工具次数。
+func (m *cliModel) toolCallCount() int {
+	n := 0
+	for _, c := range m.cells {
+		if c.kind == cellTool {
+			n++
+		}
+	}
+	return n
 }

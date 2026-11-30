@@ -69,7 +69,7 @@ func guideCLISetup(h *headlessIO, settings *config.Store, mgr *agent.Manager) er
 	}
 	fmt.Fprint(out, `还没有配置模型。在这里填一次即可，不用先去桌面端。
 
-厂商（deepseek / openai / claude / ollama / llamacpp / qoder / doubao-cli）：`)
+厂商（deepseek / openai / claude / qoder / doubao-cli）：`)
 	provider, err := readSetupLine(h)
 	if err != nil {
 		return err
@@ -79,14 +79,14 @@ func guideCLISetup(h *headlessIO, settings *config.Store, mgr *agent.Manager) er
 		provider = llm.DoubaoCLIProvider
 	}
 	switch provider {
-	case "deepseek", "openai", "claude", "ollama", "llamacpp", "qoder", llm.DoubaoCLIProvider:
+	case "deepseek", "openai", "claude", "qoder", llm.DoubaoCLIProvider:
 	case "":
 		return errors.New("没有填写厂商")
 	default:
 		return fmt.Errorf("还不支持这个厂商：%s", provider)
 	}
 
-	fmt.Fprint(out, "API Key（ollama / llamacpp / doubao-cli / 已登录的 qoder 可留空）：")
+	fmt.Fprint(out, "API Key（doubao-cli / 已登录的 qoder 可留空）：")
 	key, err := readSetupLine(h)
 	if err != nil {
 		return err
@@ -101,14 +101,8 @@ func guideCLISetup(h *headlessIO, settings *config.Store, mgr *agent.Manager) er
 	model = strings.TrimSpace(model)
 
 	cfg := llm.Config{Provider: provider, APIKey: key, Model: model}
-	if provider == "ollama" && cfg.BaseURL == "" {
-		cfg.BaseURL = "http://127.0.0.1:11434"
-	}
-	if provider == "llamacpp" && cfg.BaseURL == "" {
-		cfg.BaseURL = "http://127.0.0.1:8080"
-	}
 	cfg = providerDefaultModel(cfg)
-	if !providerReadyForCLI(cfg) && provider != "ollama" && provider != "llamacpp" && provider != llm.DoubaoCLIProvider && provider != "qoder" {
+	if !providerReadyForCLI(cfg) && provider != llm.DoubaoCLIProvider && provider != "qoder" {
 		return errors.New("这个厂商需要 API Key 才能用")
 	}
 	if settings != nil {

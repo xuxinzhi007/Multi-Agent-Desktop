@@ -107,14 +107,14 @@ func TestApplyEnvOverridesOnlyGivenFields(t *testing.T) {
 		WorkDir: "/from/file",
 	}
 
-	t.Setenv("MAD_LLM_PROVIDER", "ollama")
-	t.Setenv("MAD_LLM_BASE_URL", "http://127.0.0.1:11434")
+	t.Setenv("MAD_LLM_PROVIDER", "openai")
+	t.Setenv("MAD_LLM_BASE_URL", "https://api.openai.com")
 
 	got := ApplyEnv(base)
-	if got.LLM.Provider != "ollama" {
-		t.Errorf("Provider = %q, want ollama", got.LLM.Provider)
+	if got.LLM.Provider != "openai" {
+		t.Errorf("Provider = %q, want openai", got.LLM.Provider)
 	}
-	if got.LLM.BaseURL != "http://127.0.0.1:11434" {
+	if got.LLM.BaseURL != "https://api.openai.com" {
 		t.Errorf("BaseURL = %q", got.LLM.BaseURL)
 	}
 	if got.LLM.Model != "from-file" {
@@ -135,7 +135,7 @@ func TestFileIsReadableJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if err := st.SetLLM(llm.Config{Provider: "ollama", Model: "qwen"}); err != nil {
+	if err := st.SetLLM(llm.Config{Provider: "openai", Model: "qwen"}); err != nil {
 		t.Fatalf("SetLLM: %v", err)
 	}
 
@@ -151,8 +151,8 @@ func TestFileIsReadableJSON(t *testing.T) {
 	if !ok {
 		t.Fatalf("配置缺少 llm 段: %s", buf)
 	}
-	if llmRaw["provider"] != "ollama" {
-		t.Errorf("llm.provider = %v, want ollama", llmRaw["provider"])
+	if llmRaw["provider"] != "openai" {
+		t.Errorf("llm.provider = %v, want openai", llmRaw["provider"])
 	}
 }
 
@@ -162,8 +162,8 @@ func TestUpsertProviderKeepsSeveral(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := st.UpsertProvider(llm.Config{Provider: "llamacpp", BaseURL: "http://127.0.0.1:8080"}); err != nil {
-		t.Fatalf("upsert llamacpp: %v", err)
+	if _, err := st.UpsertProvider(llm.Config{Provider: "qoder", BaseURL: "https://api3.qoder.sh", APIKey: "qk"}); err != nil {
+		t.Fatalf("upsert qoder: %v", err)
 	}
 	if _, err := st.UpsertProvider(llm.Config{Provider: "deepseek", BaseURL: "https://api.deepseek.com", APIKey: "sk"}); err != nil {
 		t.Fatalf("upsert deepseek: %v", err)
@@ -173,7 +173,7 @@ func TestUpsertProviderKeepsSeveral(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	got := again.Get().Providers
-	if len(got) != 2 || got[0].Provider != "llamacpp" || got[1].APIKey != "sk" {
+	if len(got) != 2 || got[0].Provider != "qoder" || got[1].APIKey != "sk" {
 		t.Fatalf("providers = %+v", got)
 	}
 }

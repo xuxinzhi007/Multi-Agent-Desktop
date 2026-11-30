@@ -262,6 +262,17 @@ func TestSpecsExposesSchema(t *testing.T) {
 	}
 }
 
+func TestSpecsSortedByName(t *testing.T) {
+	r := NewRegistry()
+	r.Register(&stubTool{name: "zeta", schema: `{"type":"object"}`})
+	r.Register(&stubTool{name: "alpha", schema: `{"type":"object"}`})
+	r.Register(&stubTool{name: "mid", schema: `{"type":"object"}`})
+	specs := r.Specs()
+	if len(specs) != 3 || specs[0].Name != "alpha" || specs[1].Name != "mid" || specs[2].Name != "zeta" {
+		t.Fatalf("specs = %+v", specs)
+	}
+}
+
 func TestTimeoutIsNotRunTwice(t *testing.T) {
 	stub := &stubTool{
 		name:   "slow",

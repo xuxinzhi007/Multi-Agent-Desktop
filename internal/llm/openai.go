@@ -193,7 +193,7 @@ func ListModels(ctx context.Context, cfg Config) ([]string, error) {
 func (c *openAICompat) Stream(ctx context.Context, msgs []Message) (<-chan Chunk, error) {
 	// 需要鉴权的 provider 缺 Key 时立刻失败。
 	// 否则请求会被发出去（要么被拒要么挂起），用户只看到「排队中」不知原因。
-	// ollama / llamacpp 是本地服务，不需要 Key。
+	// 豆包 CLI 复用本机登录，不需要 Key。
 	if c.cfg.APIKey == "" && !IsLocalProvider(c.name) {
 		return nil, fmt.Errorf("%w（当前 provider: %s）", ErrMissingAPIKey, c.name)
 	}
@@ -304,6 +304,20 @@ func (c *openAICompat) Stream(ctx context.Context, msgs []Message) (<-chan Chunk
 			case out <- Chunk{Err: err.Error()}:
 			case <-time.After(time.Second):
 			}
+		}
+		// ctx 先结束时不能再吞：Scanner 在流被切断时只返回 false，
+		// 不发错误，调用方拿到的是一条空流——表现就是「没有任何回应地卡住」。
+		// 超时和取消必须分开说：一个是上游慢，一个是用户停。
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			msg := "请求被取消"
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				msg = fmt.Sprintf("请求超时（%s 内没有拿到完整响应），可以重试或换个模型", StreamTimeout)
+			}
+			select {
+			case out <- Chunk{Err: msg}:
+			case <-time.After(time.Second):
+			}
+			return
 		}
 		select {
 		case out <- Chunk{Done: true}:

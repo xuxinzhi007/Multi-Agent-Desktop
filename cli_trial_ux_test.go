@@ -210,11 +210,8 @@ func TestCollapsedThinkingIsSingleLineAfterReplyStarts(t *testing.T) {
 	if !strings.Contains(view, "已思考") || !strings.Contains(view, "Ctrl+T 展开") {
 		t.Fatalf("正文开始后思考应收成一行摘要：\n%s", view)
 	}
-	if strings.Contains(view, "第一行思考") {
-		t.Fatalf("默认折叠后不应再摊开全部思考正文：\n%s", view)
-	}
-	if !strings.Contains(view, "第二行思考") {
-		t.Fatalf("折叠摘要应保留最后一行思考预览：\n%s", view)
+	if strings.Contains(view, "第一行思考") || strings.Contains(view, "第二行思考") {
+		t.Fatalf("未展开时不应把思考正文铺在对话里：\n%s", view)
 	}
 }
 

@@ -68,7 +68,7 @@ func TestPermissionModeCycleIncludesPlan(t *testing.T) {
 
 func TestApprovalBarProjectKey(t *testing.T) {
 	th := clitui.DefaultTheme()
-	ab := clitui.NewApprovalBar(70, th).Enqueue(clitui.ApprovalReq{ID: "ap-1", Tool: "bash", Title: "go test"})
+	ab := clitui.NewApprovalBar(70, th).Enqueue(clitui.ApprovalReq{ID: "ap-1", Tool: "bash", Title: "go test", Root: "/tmp/proj"})
 	view := ab.View()
 	for _, want := range []string{"y 允许本次", "a 本会话记住", "p 本项目总是允许", "n 拒绝"} {
 		if !strings.Contains(view, want) {
@@ -80,7 +80,7 @@ func TestApprovalBarProjectKey(t *testing.T) {
 		t.Fatalf("p 应为本项目总是允许：%+v used=%v", choice, used)
 	}
 	// 未声明的按键仍只是占用，不当成拒绝
-	ab = clitui.NewApprovalBar(70, th).Enqueue(clitui.ApprovalReq{ID: "ap-2", Tool: "bash", Title: "ls"})
+	ab = clitui.NewApprovalBar(70, th).Enqueue(clitui.ApprovalReq{ID: "ap-2", Tool: "bash", Title: "ls", Root: "/tmp/proj"})
 	_, choice, used = ab.HandleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("x")})
 	if !used || choice != nil {
 		t.Fatalf("其他字母不得当成拒绝：choice=%+v used=%v", choice, used)

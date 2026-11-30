@@ -158,6 +158,35 @@ func UpsertMCPAccounts(path string, accounts []MCPAccount) error {
 	return os.Rename(tmp, storePath)
 }
 
+func RemoveMCPAccount(path, appID string) error {
+	appID = strings.TrimSpace(appID)
+	if appID == "" {
+		return nil
+	}
+	storePath := resolveStorePath(path)
+	raw, err := os.ReadFile(storePath)
+	if err != nil {
+		return nil
+	}
+	var sf mcpStoreFile
+	if json.Unmarshal(raw, &sf) != nil || sf.Accounts == nil {
+		return nil
+	}
+	if _, ok := sf.Accounts[appID]; !ok {
+		return nil
+	}
+	delete(sf.Accounts, appID)
+	out, err := json.MarshalIndent(sf, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := storePath + ".tmp"
+	if err := os.WriteFile(tmp, append(out, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, storePath)
+}
+
 func asString(v any) string {
 	if s, ok := v.(string); ok {
 		return strings.TrimSpace(s)

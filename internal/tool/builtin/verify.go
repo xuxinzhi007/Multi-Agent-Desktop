@@ -127,11 +127,33 @@ type verifyReport struct {
 // Go / TS 各自有默认命令，both 依序两条。
 func (v *Verify) plan(in verifyInput) (scope string, steps []verifyStep, override string, err error) {
 	scope = strings.TrimSpace(in.Scope)
+	// override 优先：用户明确指定了要跑什么，就不需要推断，也不需要项目标记。
+	// 旧顺序是先校验 scope，于是非 Go/Node 目录里连 cmd 都用不了。
+	override = strings.TrimSpace(in.Cmd)
+	if override != "" {
+		if scope == "" {
+			scope = inferScope(v.WorkDir)
+			if scope == "none" {
+				scope = "go" // 仅用于标注，不影响执行
+			}
+		}
+		kind := "go"
+		if scope == "ts" {
+			kind = "ts"
+		}
+		return scope, []verifyStep{{Kind: kind, Command: override}}, override, nil
+	}
+
 	if scope == "" {
 		scope = inferScope(v.WorkDir)
 	}
 	switch scope {
 	case "go", "ts", "both":
+	case "none":
+		// 目录里既没 go.mod 也没 package.json。旧实现在这里回落 go，
+		// 于是 go build ./... 永远报 “does not contain main module” 而直接失败——
+		// 实测表现为「改了代码却永远验证不了」，且只花 64ms 就报错。
+		return "", nil, "", fmt.Errorf("这个目录既不是 Go module（没有 go.mod）也不是 Node 项目（没有 package.json），不知道该验什么；在正确的项目根目录里重试，或用 cmd 显式指定一条检查命令")
 	default:
 		return "", nil, "", fmt.Errorf("scope must be go, ts or both, got %q", in.Scope)
 	}
@@ -145,7 +167,15 @@ func (v *Verify) plan(in verifyInput) (scope string, steps []verifyStep, overrid
 		}
 		return scope, []verifyStep{{Kind: kind, Command: override}}, override, nil
 	}
-
+	override = strings.TrimSpace(in.Cmd)
+	if override != "" {
+		// 覆盖模式：只跑这一条命令。kind 取 scope 的首个语言用于标注。
+		kind := "go"
+		if scope == "ts" {
+			kind = "ts"
+		}
+		return scope, []verifyStep{{Kind: kind, Command: override}}, override, nil
+	}
 	switch scope {
 	case "go":
 		steps = append(steps, goVerifySteps()...)
@@ -186,8 +216,7 @@ func inferScope(workDir string) string {
 	case hasTS:
 		return "ts"
 	default:
-		// 两种标记都没有：保守回落 Go，避免静默跳过编译检查。
-		return "go"
+		return "none"
 	}
 }
 
@@ -529,7 +558,18 @@ func parseFailure(kind, out string) (pkgs []string, lines []string, errCount int
 				pkgSeen[m[1]] = true
 				pkgs = append(pkgs, m[1])
 			}
-			if strings.Contains(line, "error") || strings.Contains(line, "FAIL") {
+			// 只看 error/FAIL 会漏掉 go 的另一种失败形态：
+			// `pattern ./...: directory prefix . does not contain main module`
+			// 这类不含 error 字样的行。它们是唯一的线索，不能丢。
+			switch {
+			case strings.Contains(line, "error"),
+				strings.Contains(line, "FAIL"),
+				strings.Contains(line, "pattern "),
+				strings.Contains(line, "does not contain"),
+				strings.Contains(line, "cannot find"),
+				strings.Contains(line, "no Go files"),
+				strings.Contains(line, "undefined:"),
+				strings.Contains(line, "cannot use"):
 				lines = append(lines, line)
 			}
 		default:
@@ -577,6 +617,15 @@ func renderVerifyReport(rep verifyReport) string {
 			b.WriteString("\n失败摘要：")
 			for _, l := range vc.ErrorLines {
 				b.WriteString("\n  " + l)
+			}
+		}
+		// 解析不出失败行时别静默：把原始尾巴贴出来。
+		// 否则用户只看到「失败（3 条命令 64ms）」，不知道错在哪。
+		if vc.Status != "ok" && len(vc.ErrorLines) == 0 {
+			if tail := strings.TrimSpace(vc.RawTail); tail != "" {
+				b.WriteString("\n失败输出：\n  " + strings.ReplaceAll(tail, "\n", "\n  "))
+			} else {
+				b.WriteString("\n失败输出：（命令没有任何输出就失败了，检查命令本身是否适用于这个目录）")
 			}
 		}
 		if vc.Status != "ok" && vc.RawTail != "" {
