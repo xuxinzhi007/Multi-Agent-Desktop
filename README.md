@@ -25,7 +25,9 @@ npm run cli -- -C ~/proj -m 2        # 换目录、换第 2 个已保存模型
 npm run cli -- -h                    # 全部参数
 ```
 
-可选桌面窗口（开发用 `npm run dev`，打包用 `npm run build`）。当前没有经过平台签名的安装包，自己编译的应用在别人机器上可能被系统拦截。
+可选桌面窗口：开发用 `npm run dev`，打包用 `npm run build`（含 NSIS 安装包）或 `npm run build:app`（仅可执行文件，跳过安装包）。当前没有经过平台签名的安装包，自己编译的应用在别人机器上可能被系统拦截。
+
+> 关于 `mygo_windows_amd64.syso`：它是 `mygo build` / `mygo dev` 在 Windows 编译前临时写进主包目录、编译后立即删除的 COFF 资源文件（图标 / manifest / 版本信息），因此被 `.gitignore` 的 `*.syso` 忽略。它不是 `go build ./...` 的输入——干净 checkout 里没有它也能直接通过 `go build`；只有要给桌面可执行文件嵌入图标与版本信息时，才由 mygo 现场生成。想从干净 checkout 一条命令产出 Windows 可执行文件（并顺带验证 Go 编译），跑 `npm run build:windows` 即可。
 
 ## 怎么用
 

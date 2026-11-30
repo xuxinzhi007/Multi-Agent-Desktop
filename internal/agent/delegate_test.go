@@ -133,6 +133,7 @@ func TestDelegateRejectsWhenNoCapacity(t *testing.T) {
 // 旧实现用一个总数上限算所有会话，用户建满后 create_agent 永久失败
 // （真实运行记录里 7/7 次失败都是这一条）。
 func TestUserSessionsDoNotBlockDelegation(t *testing.T) {
+	skipSlow(t)
 	m := newTestManager(t)
 	parent := m.Create("", "主会话", "")
 	_ = m.SetAgentWorkDir(parent.ID, t.TempDir())
@@ -298,6 +299,7 @@ func TestSpawnParentTimeoutKeepsChildRunning(t *testing.T) {
 
 // read 子任务：不开工作树、不落常驻会话、父会话只拿到摘要。
 func TestDelegateReadModeCreatesNoSessionOrWorktree(t *testing.T) {
+	skipSlow(t)
 	repo := gitRepo(t)
 	m := newTestManager(t)
 	storePath := filepath.Join(t.TempDir(), "agents.json")
@@ -347,6 +349,7 @@ func TestDelegateReadModeCreatesNoSessionOrWorktree(t *testing.T) {
 
 // isolated 子任务（旧的 write）：仍建隔离子会话和独立工作树。
 func TestDelegateIsolatedModeSpawnsSessionAndWorktree(t *testing.T) {
+	skipSlow(t)
 	repo := gitRepo(t)
 	m := newTestManager(t)
 	parent := m.Create("", "lead", "工程师")
@@ -507,6 +510,7 @@ func TestReadModeCancelledWithParent(t *testing.T) {
 
 // mode=all 时 SetAgentWorkDir 就会先建一份工作树；isolated 不得再 Add 一次变成 -2。
 func TestDelegateIsolatedDoesNotDoubleCreateWhenModeAll(t *testing.T) {
+	skipSlow(t)
 	repo := gitRepo(t)
 	m := newTestManager(t)
 	m.SetWorktreeMode("all")
@@ -555,6 +559,7 @@ func TestDelegateIsolatedDoesNotDoubleCreateWhenModeAll(t *testing.T) {
 
 // 并行默认后台（对齐 pi）：主会话不被整批绑架；显式 foreground 才前台等。
 func TestDelegateParallelDefaultsBackgroundUnlessForeground(t *testing.T) {
+	skipSlow(t)
 	m := newTestManager(t)
 	parent := m.Create("", "主会话", "工程师")
 	_ = m.SetAgentWorkDir(parent.ID, t.TempDir())

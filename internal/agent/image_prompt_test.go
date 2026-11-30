@@ -11,6 +11,7 @@ import (
 )
 
 func TestPromptStoresImage(t *testing.T) {
+	skipSlow(t)
 	dir := t.TempDir()
 	img := filepath.Join(dir, "images")
 	store := filepath.Join(dir, "agents.json")

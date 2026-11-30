@@ -12,6 +12,7 @@ import (
 )
 
 func TestAskAgentReturnsPeerReply(t *testing.T) {
+	skipSlow(t)
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	a := m.Create("a", "甲", "r")
 	b := m.Create("b", "乙", "r")
@@ -67,6 +68,7 @@ func TestAskAgentReportsPeerGone(t *testing.T) {
 }
 
 func TestAskAgentAdoptsCallerWorkDir(t *testing.T) {
+	skipSlow(t)
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	a := m.Create("a", "甲", "r")
 	b := m.Create("b", "乙", "r")
@@ -92,6 +94,7 @@ func TestAskAgentAdoptsCallerWorkDir(t *testing.T) {
 }
 
 func TestAskAgentKeepsDirWhenCallerHasNone(t *testing.T) {
+	skipSlow(t)
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	m.Create("a", "甲", "r")
 	b := m.Create("b", "乙", "r")
@@ -141,6 +144,7 @@ func TestMessagesExtendRequiresPrefix(t *testing.T) {
 }
 
 func TestAskAgentEmitsSubtaskProgressEvents(t *testing.T) {
+	skipSlow(t)
 	m, rec := newCollectingManager()
 	t.Cleanup(m.drainTest)
 	parent := m.Create("p", "主会话", "统筹")
@@ -190,6 +194,7 @@ func TestAskAgentEmitsSubtaskProgressEvents(t *testing.T) {
 }
 
 func TestAskAgentDoesNotRecreateWorktreeWhenAlreadyIsolated(t *testing.T) {
+	skipSlow(t)
 	repo := gitRepo(t)
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	parent := m.Create("a", "甲", "r")

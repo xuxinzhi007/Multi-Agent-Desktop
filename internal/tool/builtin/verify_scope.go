@@ -209,15 +209,6 @@ func tsNativeSteps(workDir string) []verifyStep {
 	return steps
 }
 
-// tsLintStep 只在仓库里真的配了 lint 脚本时才跑。
-// 没配就别假装验过 —— 跑一条不存在的脚本只会给模型一条误导性的红。
-func tsLintStep(workDir string) (verifyStep, bool) {
-	if strings.TrimSpace(packageScripts(workDir)["lint"]) == "" {
-		return verifyStep{}, false
-	}
-	return verifyStep{Kind: "ts", Command: "npm run lint", Direct: []string{"npm", "run", "lint"}}, true
-}
-
 // changedTestFiles 是本次改动里的测试文件。
 //
 // 用途不是"禁止改测试"，而是让"测试从红变绿"这件事**可见**：

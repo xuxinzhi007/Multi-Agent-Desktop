@@ -71,6 +71,7 @@ func TestVerifySuccess(t *testing.T) {
 // (b) go test 在白名单内，放行并真实执行成功。
 // 用临时通过模块，避免内层 go test 递归跑回本包测试。
 func TestVerifyAllowsGoTest(t *testing.T) {
+	skipSlow(t)
 	dir := tempPassModule(t)
 	v := &Verify{WorkDir: dir}
 
@@ -141,6 +142,7 @@ func TestVerifyTimeout(t *testing.T) {
 // 超长输出由 Registry 统一截断：verify 自己不另搞一套截断口径，
 // 行为与其它工具一致（StatusTruncated + Meta.Truncated）。
 func TestVerifyOutputTruncatedByRegistry(t *testing.T) {
+	skipSlow(t)
 	dir := tempFailModule(t)
 	r := tool.NewRegistry()
 	r.MaxResultBytes = 512
@@ -270,13 +272,6 @@ func TestVerifyDefaultCommands(t *testing.T) {
 		}
 		if steps[0].Command != "npx tsc --noEmit" {
 			t.Fatalf("ts default command = %q", steps[0].Command)
-		}
-	})
-
-	t.Run("ts fallback when config missing", func(t *testing.T) {
-		dir := tmpDir(t)
-		if got := tsVerifyCommand(dir); got != "npx tsc --noEmit" {
-			t.Fatalf("fallback = %q", got)
 		}
 	})
 

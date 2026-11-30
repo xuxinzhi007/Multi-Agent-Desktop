@@ -50,20 +50,6 @@ func TestChangedTestFiles(t *testing.T) {
 	}
 }
 
-// lint 只在仓库真配了脚本时才跑：配了就跑，没配就跳过。
-func TestTSLintStepOnlyWhenScriptExists(t *testing.T) {
-	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"scripts":{"dev":"vite"}}`), 0o644)
-	if _, ok := tsLintStep(dir); ok {
-		t.Fatal("没有 lint 脚本时不应生成步骤")
-	}
-	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"scripts":{"lint":"eslint ."}}`), 0o644)
-	step, ok := tsLintStep(dir)
-	if !ok || step.Command != "npm run lint" {
-		t.Fatalf("step = %+v ok=%v", step, ok)
-	}
-}
-
 // 在真仓库里改一个 .go 文件后，应生成只测该包的命令。
 func TestGoTestStepFromGitStatus(t *testing.T) {
 	dir := t.TempDir()

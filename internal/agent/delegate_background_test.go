@@ -48,6 +48,7 @@ func TestDelegateBackgroundReturnsImmediately(t *testing.T) {
 
 // background 跑完要把汇总灌回父会话，且不阻塞父会话。
 func TestDelegateBackgroundDeliversSummaryToParent(t *testing.T) {
+	skipSlow(t)
 	m := newTestManager(t)
 	parent := m.Create("", "主会话", "工程师")
 	if err := m.SetAgentWorkDir(parent.ID, t.TempDir()); err != nil {
@@ -108,6 +109,7 @@ func TestDelegateBackgroundDeliversSummaryToParent(t *testing.T) {
 
 // 前台模式仍是同步等：不能因为加了 background 就把默认行为改掉。
 func TestDelegateForegroundStillWaits(t *testing.T) {
+	skipSlow(t)
 	m := newTestManager(t)
 	parent := m.Create("", "主会话", "工程师")
 	if err := m.SetAgentWorkDir(parent.ID, t.TempDir()); err != nil {

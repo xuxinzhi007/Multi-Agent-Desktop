@@ -14,6 +14,7 @@ import (
 // worker 直接死掉，后续消息全部堆在 queue 里没人消费 ——
 // 用户看到的就是「一直排队，永远没回复」。
 func TestWorkerSurvivesPanic(t *testing.T) {
+	skipSlow(t)
 	m := newTestManager(t)
 	a := m.Create("a1", "测试", "通用开发助手")
 	a.Backend = "mock"

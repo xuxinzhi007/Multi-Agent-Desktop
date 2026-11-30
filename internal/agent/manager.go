@@ -329,19 +329,6 @@ func (m *Manager) Emit(event string, data any) {
 	}
 }
 
-// buildSystemPrompt 生成会话首条 system。知识库不在这里注入。
-func (m *Manager) buildSystemPrompt(role string) string {
-	return systemPromptFor(role)
-}
-
-// systemPromptFor 是旧的会话首条 system 文本。新会话不再把它写入历史；
-// 每轮系统提示由 loopSystemForTurn 现拼。已有会话的历史原样保留。
-func systemPromptFor(role string) string {
-	_ = role
-	return "你在 multi-agent-desktop 里工作。工具规则、工作目录和安全约束由应用持有。回答要具体、可执行。" +
-		" 声称任务完成前必须调用 verify，只有 verify 通过才算完成；不要用 bash 跑一次命令代替 verify。"
-}
-
 // SetObservDir 指定工具输出原文放在哪。空则不做上下文折叠（宁可多花 token，
 // 也不能折叠了却还原不了）。
 func (m *Manager) SetObservDir(dir string) {

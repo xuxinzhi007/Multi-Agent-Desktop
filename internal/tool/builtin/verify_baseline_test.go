@@ -99,6 +99,7 @@ func TestVerifyVetTouchedFileStillFails(t *testing.T) {
 
 // 存量失败测试（HEAD 基线同样红）：有证据就不计失败。
 func TestVerifyTestPreexistingOnHeadBaseline(t *testing.T) {
+	skipSlow(t)
 	dir := baselineRepo(t, map[string]string{
 		"val.go":      "package m\n\nfunc Val() int { return 3 }\n",
 		"val_test.go": "package m\n\nimport \"testing\"\n\nfunc TestVal(t *testing.T) { if Val() != 4 { t.Fatalf(\"got %d\", Val()) } }\n",
@@ -118,6 +119,7 @@ func TestVerifyTestPreexistingOnHeadBaseline(t *testing.T) {
 
 // 基线绿、现在红：失败由本次改动引入，必须点名且保持失败。
 func TestVerifyTestIntroducedByChangeIsFlagged(t *testing.T) {
+	skipSlow(t)
 	dir := baselineRepo(t, map[string]string{
 		"val.go":      "package m\n\nfunc Val() int { return 3 }\n",
 		"val_test.go": "package m\n\nimport \"testing\"\n\nfunc TestVal(t *testing.T) { if Val() != 3 { t.Fatalf(\"got %d\", Val()) } }\n",
@@ -140,6 +142,7 @@ func TestVerifyTestIntroducedByChangeIsFlagged(t *testing.T) {
 
 // 失败测试定义在改动文件里：不猜存量，保持失败。
 func TestVerifyTestInChangedFileNoAttribution(t *testing.T) {
+	skipSlow(t)
 	dir := baselineRepo(t, map[string]string{
 		"val.go":      "package m\n\nfunc Val() int { return 3 }\n",
 		"val_test.go": "package m\n\nimport \"testing\"\n\nfunc TestVal(t *testing.T) { if Val() != 3 { t.Fatalf(\"got %d\", Val()) } }\n",

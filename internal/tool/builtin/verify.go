@@ -250,16 +250,6 @@ func inferScope(workDir string) string {
 	}
 }
 
-// tsVerifyCommand 读仓库根 config.yaml 的 verify: 值。
-// 文件缺失、键缺失或为空时回落 npx tsc --noEmit。
-// 注意：这个值只服务 TS 侧，绝不拿去验 Go 改动。
-func tsVerifyCommand(workDir string) string {
-	if cmd, ok := tsConfigVerify(workDir); ok {
-		return cmd
-	}
-	return "npx tsc --noEmit"
-}
-
 func fileExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && st.Mode().IsRegular()

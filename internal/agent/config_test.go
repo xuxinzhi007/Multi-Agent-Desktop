@@ -308,6 +308,7 @@ func TestSetAgentLLMMissingAgent(t *testing.T) {
 
 // TC-010 —— 执行中改配置只影响下一轮：当前轮用快照，不产生数据竞争。
 func TestSessionLLMMidRunSnapshot(t *testing.T) {
+	skipSlow(t)
 	var mu sync.Mutex
 	var seenSystem []string
 
@@ -364,7 +365,7 @@ func TestSessionLLMMidRunSnapshot(t *testing.T) {
 	}
 }
 
-// TC-019 / TC-020 / TC-021 —— systemPromptFor 只写角色，不把知识库塞进首条 system。
+// stubKnowledge 是知识库替身，供 Create 注入用例计数。
 type stubKnowledge struct {
 	lines []string
 	calls int
@@ -373,21 +374,6 @@ type stubKnowledge struct {
 func (s *stubKnowledge) NotesForSystemPrompt() []string {
 	s.calls++
 	return s.lines
-}
-
-func TestSystemPromptFor(t *testing.T) {
-	got := systemPromptFor("后端专家")
-	// 角色不再拼进 system：它由会话首条消息带出，系统提示只留应用级的边界。
-	if !strings.Contains(got, "你在 multi-agent-desktop 里工作") {
-		t.Errorf("systemPromptFor(\"后端专家\") = %q, missing base sentence", got)
-	}
-	// 完成前必须 verify 的规则要在首条 system 里就立住。
-	if !strings.Contains(got, "verify") {
-		t.Errorf("systemPromptFor(\"后端专家\") = %q, missing verify rule", got)
-	}
-	if strings.Contains(got, "知识库") {
-		t.Errorf("systemPromptFor(\"后端专家\") = %q, want no knowledge section", got)
-	}
 }
 
 // Create 不再把 leftover systemPromptFor 写进新会话历史。

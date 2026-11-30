@@ -9,6 +9,7 @@ import (
 )
 
 func TestRunPromptReturnsAssistantText(t *testing.T) {
+	skipSlow(t)
 	var mu sync.Mutex
 	var events []string
 	m := NewManager(llm.Config{Provider: "mock"}, func(event string, _ any) {

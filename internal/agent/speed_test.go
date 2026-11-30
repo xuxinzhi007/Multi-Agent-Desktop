@@ -19,8 +19,8 @@ func TestCompactSummarizerDisablesThinking(t *testing.T) {
 	var got map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&got)
-		w.Header().Set("content-type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"目标：修延迟\n进度：已完成"}}]}`))
+		w.Header().Set("content-type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"目标：修延迟\\n进度：已完成\"}}]}\n\ndata: [DONE]\n\n"))
 	}))
 	defer srv.Close()
 
@@ -74,8 +74,8 @@ func newHeavySession(t *testing.T, rounds int) heavySession {
 		}
 		if isSummarize {
 			atomic.AddInt32(&summarizeCalls, 1)
-			w.Header().Set("content-type", "application/json")
-			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"## 用户的要求\n模型现写的摘要"}}]}`))
+			w.Header().Set("content-type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"## 用户的要求\\n模型现写的摘要\"}}]}\n\ndata: [DONE]\n\n"))
 			return
 		}
 		atomic.AddInt32(&turnCalls, 1)

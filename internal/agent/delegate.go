@@ -67,6 +67,12 @@ const (
 // 所以比常驻子会话的 1200 字宽得多。
 const transientResultRunes = 4000
 
+// changeLogDiffBudget 是一个子任务回传 diff 的内联总量上限（按 rune 计）。
+// 必须远小于工具结果的 8KB 总上限（DefaultMaxResultBytes）：多个子任务的
+// 文字结论 + 内联 diff 合起来要塞进那 8KB，否则注册表会从中间截断、丢掉正文。
+// 超过的 diff 整份落盘，回传只留路径（大回传走盘，回传给路径）。
+const changeLogDiffBudget = 2 << 10
+
 // spawnTask 是一块要派出去的活。
 type spawnTask struct {
 	Name string `json:"name"`
@@ -319,7 +325,7 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 				task:      t,
 				transient: true,
 				iso:       iso,
-				log:       &changeLog{},
+				log:       &changeLog{observDir: m.ObservDir(), childID: stub.ID, budget: changeLogDiffBudget},
 			})
 			continue
 		}
@@ -462,7 +468,22 @@ func spawnBrief(t spawnTask, branch, iso string) string {
 // 做了什么 / 改了什么 / 卡在哪，而不是一段被砍掉尾巴的散文。
 // 超过上限时把全文落到 ObservDir，回传里附路径——静默补一个「…」
 // 会让父会话以为子任务只写了这么多，实测会被误读成「回传被截了」。
+// spawnSummaryBudget 是整批回传的总上限（rune）。工具结果按字节截到 8KB
+// （DefaultMaxResultBytes），CJK 一字最多 3 字节，2000 rune 留足余量。
+// 超总预算时整份落盘、回传只给精简版 + 路径，绝不让注册表从中间截断丢正文。
+const spawnSummaryBudget = 2000
+
 func (m *Manager) spawnSummary(results []spawnResult) string {
+	full := m.spawnSummaryFull(results)
+	if len([]rune(full)) <= spawnSummaryBudget {
+		return full
+	}
+	// 总回传超预算：整份落盘，回传只给头段 + 路径（父会话 read_file 取全文）。
+	id := fmt.Sprintf("batch-summary-%d", time.Now().UnixNano())
+	return clipWithSpill(m.ObservDir(), id, full, spawnSummaryBudget)
+}
+
+func (m *Manager) spawnSummaryFull(results []spawnResult) string {
 	ok, failed, partial := 0, 0, 0
 	for _, r := range results {
 		switch {
@@ -508,6 +529,20 @@ func (m *Manager) spawnSummary(results []spawnResult) string {
 			lines = append(lines, "   改动文件（已经写进你的工作目录）：")
 			for _, c := range r.changes {
 				lines = append(lines, fmt.Sprintf("   - %s (+%d -%d)", c.Path, c.Added, c.Removed))
+				if r.log == nil {
+					continue
+				}
+				dv := r.log.diffView(c.Path)
+				switch {
+				case dv.SpillPath != "":
+					lines = append(lines, "     diff 已落盘："+dv.SpillPath+"（要用就 read_file 这个路径）")
+				case strings.TrimSpace(dv.Inline) != "":
+					inline := strings.TrimRight(dv.Inline, "\n")
+					if len([]rune(inline)) > 800 {
+						inline = clipResult(inline, 800) + "\n（diff 预览，完整内容已落盘，要用就 read_file）"
+					}
+					lines = append(lines, "     "+strings.ReplaceAll(inline, "\n", "\n     "))
+				}
 			}
 		}
 		if r.err != "" && !r.partial {
@@ -801,6 +836,18 @@ type fileChange struct {
 	Removed int
 }
 
+// spillEntry 记一份溢出到观察目录的 diff 全文：callID 用于后续追加，path 给父会话回传。
+type spillEntry struct {
+	callID string
+	path   string
+}
+
+// diffView 是一个文件回传 diff 的呈现方式：小 diff 内联，大 diff 给观察目录路径。
+type diffView struct {
+	Inline    string
+	SpillPath string
+}
+
 // changeLog 按文件累计一个临时子任务的写入。它记的是工具真正落盘的结果，
 // 父会话拿到的改动清单以它为准，不靠子任务在结论里自己说改了什么。
 //
@@ -809,35 +856,181 @@ type changeLog struct {
 	mu    sync.Mutex
 	order []string
 	stat  map[string]*fileChange
+
+	// diffs 按文件累计 unified diff 全文（内联部分）；spill 记录溢出到观察目录的路径。
+	diffs map[string]string
+	spill map[string]spillEntry
+	// used 是 diffs 里当前内联的 rune 总量；budget 是内联上限，0 表示用默认值。
+	used   int
+	budget int
+	// observDir / childID 用于溢出落盘；childID 决定观察目录里的文件名前缀。
+	observDir string
+	childID   string
+	spillSeq  int
 }
 
 // add 记一次写工具的结果。diff 是工具给出的统一 diff，可能是几个文件拼在一起的
 // （apply_patch）：按 `+++ b/<路径>` 头拆开分别统计。没有头时整段算在 path 上。
+// 除了 +N/-M 统计，这里还按文件保留 unified diff 全文，超总量的溢出到观察目录。
 func (l *changeLog) add(path, diff string) {
 	if l == nil {
 		return
 	}
+	for _, p := range splitUnifiedDiff(path, diff) {
+		l.bump(p.path, p.added, p.removed)
+		if strings.TrimSpace(p.text) != "" {
+			l.storeDiff(p.path, p.text)
+		}
+	}
+}
+
+// diffPart 是一次解析出的单文件改动：路径、统计和 unified diff 全文。
+type diffPart struct {
+	path    string
+	added   int
+	removed int
+	text    string
+}
+
+// splitUnifiedDiff 把一段（可能多文件的）unified diff 拆成按文件累计的片段。
+// 只认 diff.Unified 写出来的头（`--- a/` / `+++ b/`）：只看三个加减号的话，
+// 正文里以 "++ " 或 "-- " 开头的行（SQL 注释之类）会被当成文件头。
+func splitUnifiedDiff(path, diff string) []diffPart {
+	var parts []diffPart
+	idx := map[string]int{}
 	cur := ""
 	counted := false
+	var pending []string // `--- a/` 头先攒着，等 `+++ b/` 头来了再归到对应文件。
+
+	ensure := func(p string) int {
+		if i, ok := idx[p]; ok {
+			return i
+		}
+		parts = append(parts, diffPart{path: p})
+		i := len(parts) - 1
+		idx[p] = i
+		return i
+	}
+
 	for _, line := range strings.Split(diff, "\n") {
 		switch {
-		// 只认 diff.Unified 写出来的头（`--- a/` / `+++ b/`）。只看三个加减号的话，
-		// 正文里以 "++ " 或 "-- " 开头的行（SQL 注释之类）会被当成文件头。
 		case strings.HasPrefix(line, "+++ b/"):
-			cur = strings.TrimSpace(strings.TrimPrefix(line, "+++ b/"))
-			l.bump(cur, 0, 0)
+			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ b/"))
+			cur = p
 			counted = true
+			i := ensure(p)
+			for _, pl := range pending {
+				parts[i].text += pl + "\n"
+			}
+			pending = nil
+			parts[i].text += line + "\n"
 		case strings.HasPrefix(line, "--- a/"):
+			pending = append(pending, line)
 		case strings.HasPrefix(line, "+") && cur != "":
-			l.bump(cur, 1, 0)
+			i := ensure(cur)
+			parts[i].added++
+			parts[i].text += line + "\n"
 		case strings.HasPrefix(line, "-") && cur != "":
-			l.bump(cur, 0, 1)
+			i := ensure(cur)
+			parts[i].removed++
+			parts[i].text += line + "\n"
+		default:
+			if cur != "" {
+				i := ensure(cur)
+				parts[i].text += line + "\n"
+			} else if len(pending) > 0 {
+				pending = append(pending, line)
+			}
 		}
 	}
 	if !counted {
 		added, removed := diffStat(diff)
-		l.bump(strings.TrimSpace(path), added, removed)
+		parts = append(parts, diffPart{path: strings.TrimSpace(path), added: added, removed: removed, text: diff})
 	}
+	return parts
+}
+
+// storeDiff 把一个文件的 diff 全文并进累计。内联总量超预算时整份落盘到观察目录。
+func (l *changeLog) storeDiff(path, chunk string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.diffs == nil {
+		l.diffs = map[string]string{}
+	}
+	if l.spill == nil {
+		l.spill = map[string]spillEntry{}
+	}
+	budget := l.budget
+	if budget <= 0 {
+		budget = changeLogDiffBudget
+	}
+
+	// 已经溢出过：把后续改动追加到观察目录那份全文里，内存里不再留。
+	if se, ok := l.spill[path]; ok {
+		prev := ""
+		if b, err := tool.ReadObservation(l.observDir, se.callID); err == nil {
+			prev = string(b)
+		}
+		combined := prev + chunk
+		p, err := tool.SaveObservation(l.observDir, se.callID, []byte(combined))
+		if err != nil {
+			return // 旧的那份还在，至少之前的改动可查；这次 chunk 只能放弃。
+		}
+		se.path = p
+		l.spill[path] = se
+		return
+	}
+
+	existing := l.diffs[path]
+	combined := existing + chunk
+	existingRunes := len([]rune(existing))
+	combinedRunes := len([]rune(combined))
+	if l.used-existingRunes+combinedRunes <= budget {
+		l.diffs[path] = combined
+		l.used = l.used - existingRunes + combinedRunes
+		return
+	}
+
+	// 超预算：整份落盘，回传里只留路径。
+	if strings.TrimSpace(l.observDir) != "" && strings.TrimSpace(l.childID) != "" {
+		callID := fmt.Sprintf("subagent-%s-diff-%d", l.childID, l.spillSeq)
+		l.spillSeq++
+		p, err := tool.SaveObservation(l.observDir, callID, []byte(combined))
+		if err == nil {
+			l.spill[path] = spillEntry{callID: callID, path: p}
+			l.diffs[path] = ""
+			l.used -= existingRunes
+			return
+		}
+	}
+
+	// 没有观察目录，或落盘失败：退回截断内联，别把改动弄丢。
+	keep := budget - (l.used - existingRunes)
+	if keep < 0 {
+		keep = 0
+	}
+	cut := clipResult(combined, keep)
+	if strings.TrimSpace(l.observDir) == "" || strings.TrimSpace(l.childID) == "" {
+		cut += "\n（diff 超出内联上限已截断；未配置观察目录，全文不可用）"
+	} else {
+		cut += "\n（diff 超出内联上限已截断；全文保存失败）"
+	}
+	l.diffs[path] = cut
+	l.used = l.used - existingRunes + len([]rune(cut))
+}
+
+// diffView 返回一个文件 diff 的呈现方式：内联全文，或观察目录路径。
+func (l *changeLog) diffView(path string) diffView {
+	if l == nil {
+		return diffView{}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if se, ok := l.spill[path]; ok {
+		return diffView{SpillPath: se.path}
+	}
+	return diffView{Inline: l.diffs[path]}
 }
 
 func (l *changeLog) bump(path string, added, removed int) {
