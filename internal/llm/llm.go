@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 )
@@ -67,7 +68,7 @@ type Client interface {
 
 // Config 描述一个 provider 的接入参数。
 type Config struct {
-	Provider string `json:"provider"` // llamacpp | openai | deepseek | claude
+	Provider string `json:"provider"` // qoder | openai | deepseek | claude | doubao | doubao-cli
 	BaseURL  string `json:"baseUrl"`
 	APIKey   string `json:"apiKey"`
 	Model    string `json:"model"`
@@ -94,19 +95,32 @@ var ErrMissingAPIKey = errors.New("llm: API Key 未填写")
 // 队列里所有消息就一直停在「排队中」——用户完全没法自救。
 const StreamTimeout = 120 * time.Second
 
-// DefaultLlamaCppBaseURL 是 llama-server 的默认监听地址。
-const DefaultLlamaCppBaseURL = "http://127.0.0.1:8080"
-
-// DefaultOllamaBaseURL 是 ollama 的默认监听地址。
-//
-// 必须和前端 presets 里的默认值一致（src/lib/presets.ts）。
-// 两边不一致时，用户点「Ollama」选完模型什么也不需要填，
-// 但发出去的请求会打到空 baseUrl 上。
-const DefaultOllamaBaseURL = "http://127.0.0.1:11434"
-
 // DefaultDoubaoBaseURL 是火山方舟（豆包）的 OpenAI 兼容入口。
 // 它的协议是 /api/v3/chat/completions，不是 /v1，所以路径单独拼。
 const DefaultDoubaoBaseURL = "https://ark.cn-beijing.volces.com/api/v3"
+
+// dropStaleReasoning 去掉上一轮用户消息之前的思考全文。
+//
+// 同一轮里「助手发起工具调用 → 工具结果」仍要带回 reasoning_content，
+// 否则思考模型会拒收。更早轮次的思考只增加预填充，不参与这一轮。
+func dropStaleReasoning(msgs []Message) []Message {
+	lastUser := -1
+	for i := range msgs {
+		if msgs[i].Role == "user" {
+			lastUser = i
+		}
+	}
+	if lastUser < 0 {
+		return msgs
+	}
+	out := append([]Message(nil), msgs...)
+	for i := 0; i < lastUser; i++ {
+		if out[i].Role == "assistant" {
+			out[i].Reasoning = ""
+		}
+	}
+	return out
+}
 
 // Redacted 返回一份去掉 API Key 的副本。磁盘上的配置不动，只用于交给窗口。
 func Redacted(cfg Config) Config {
@@ -123,10 +137,14 @@ func RedactedPtr(cfg *Config) *Config {
 	return &c
 }
 
-// IsLocalProvider 表示服务跑在本机、不需要 API Key。
-// 鉴权检查靠它短路，否则本地服务会被误判成「Key 未填写」而直接拒绝。
+// IsRemovedLocalProvider 识别旧配置里的本地模型，供启动迁移与明确报错使用。
+func IsRemovedLocalProvider(name string) bool {
+	return name == "llamacpp" || name == "ollama"
+}
+
+// IsLocalProvider 表示仍支持的本机能力：豆包 CLI 复用本机登录，不需要 API Key。
 func IsLocalProvider(name string) bool {
-	return name == "llamacpp" || name == "ollama" || name == DoubaoCLIProvider
+	return name == DoubaoCLIProvider
 }
 
 // ApplyDefaults 补齐 provider 的默认 BaseURL / Model / Provider 本身。
@@ -135,14 +153,6 @@ func IsLocalProvider(name string) bool {
 // 免得改了一处忘了另一处（loop 走 ChatModel，聊天走 Client）。
 func ApplyDefaults(cfg Config) Config {
 	switch cfg.Provider {
-	case "llamacpp":
-		if cfg.BaseURL == "" {
-			cfg.BaseURL = DefaultLlamaCppBaseURL
-		}
-	case "ollama":
-		if cfg.BaseURL == "" {
-			cfg.BaseURL = DefaultOllamaBaseURL
-		}
 	case "qoder":
 		if cfg.BaseURL == "" {
 			cfg.BaseURL = DefaultQoderBaseURL
@@ -175,11 +185,7 @@ var httpClient = &http.Client{}
 func New(cfg Config) Client {
 	switch cfg.Provider {
 	case "llamacpp", "ollama":
-		// 两者都是本地 openai 兼容服务，只差默认端口。
-		// 曾经 ollama 掉进 default 分支变成 mock：
-		// 用户以为在用本地模型，看到的却是内置假回复。
-		cfg = ApplyDefaults(cfg)
-		return &openAICompat{name: cfg.Provider, cfg: cfg, client: httpClient}
+		return &removedLocalClient{provider: cfg.Provider}
 	case "openai", "deepseek", "claude":
 		return &openAICompat{name: cfg.Provider, cfg: cfg, client: httpClient}
 	case "doubao":
@@ -191,4 +197,11 @@ func New(cfg Config) Client {
 	default:
 		return &mockClient{}
 	}
+}
+
+type removedLocalClient struct{ provider string }
+
+func (c *removedLocalClient) Name() string { return c.provider }
+func (c *removedLocalClient) Stream(context.Context, []Message) (<-chan Chunk, error) {
+	return nil, fmt.Errorf("%s 本地模型已移除，请改用 Qoder 或其他已保存的云端模型", c.provider)
 }

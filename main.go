@@ -655,7 +655,7 @@ type ModelChoice struct {
 	Model    string `json:"model"`
 	Provider string `json:"provider"`
 	BaseURL  string `json:"baseUrl,omitempty"`
-	// Local 表示本地服务，不需要 Key
+	// Local 表示本机能力（如豆包 CLI），不需要 Key
 	Local bool `json:"local"`
 	// Current 标记当前正在用的那个
 	Current bool `json:"current"`
@@ -670,10 +670,6 @@ type ModelChoice struct {
 
 func providerLabel(p string) string {
 	switch p {
-	case "llamacpp":
-		return "本地 llama.cpp"
-	case "ollama":
-		return "本地 Ollama"
 	case "deepseek":
 		return "DeepSeek"
 	case "openai":
@@ -690,7 +686,7 @@ func providerLabel(p string) string {
 	return p
 }
 
-var knownProviderIDs = []string{"llamacpp", "ollama", "deepseek", "openai", "claude", "qoder", "doubao", "doubao-cli"}
+var knownProviderIDs = []string{"deepseek", "openai", "claude", "qoder", "doubao", "doubao-cli"}
 
 func knownProvider(id string) bool {
 	for _, p := range knownProviderIDs {
@@ -1733,9 +1729,6 @@ func main() {
 	}
 	if len(effective.Providers) == 0 && effective.LLM.Provider != "" {
 		effective.Providers = []llm.Config{effective.LLM}
-		if err := settings.SetProviders(effective.Providers); err != nil {
-			log.Printf("persist providers: %v", err)
-		}
 	}
 	_ = settings.SetLLM(effective.LLM)
 
@@ -1747,6 +1740,11 @@ func main() {
 			effective.Providers = saved
 		}
 	}
+	effective.LLM, effective.Providers = withoutRemovedLocalProviders(effective.LLM, effective.Providers)
+	if err := settings.SetProviders(effective.Providers); err != nil {
+		log.Printf("persist providers: %v", err)
+	}
+	_ = settings.SetLLM(effective.LLM)
 
 	cfg = effective.LLM
 	mgr = agent.NewManager(cfg, emit)
@@ -1816,6 +1814,7 @@ func main() {
 		}
 		// 会话读回来之后，把落盘的权限档装回审批中心。
 		// 不做这一步，用户上次选的「自动」就白选了。
+		migrateRemovedLocalSessions(mgr)
 		mgr.RestorePermissions()
 
 		// 外部 MCP Server：后台拉起。首次 uv 可能要装依赖（几十秒），
@@ -1824,6 +1823,9 @@ func main() {
 		mgr.SetMCP(mcpMgr)
 		initWD, _ := os.Getwd()
 		mcpServers := discoverEcosystemMCPServers(initWD, toMCPServers(effective.MCP.Servers), effective.ImportExternalMCP)
+		if feishuConfigured(settings) {
+			mcpServers = withoutFeishuMCP(mcpServers)
+		}
 		if len(mcpServers) > 0 {
 			markDone := mcpMgr.BeginStart()
 			go func() {
@@ -1863,6 +1865,9 @@ func main() {
 		pm := plugin.NewManager()
 		_ = pm.Load(plugin.DefaultGlobalDir(), plugin.WorkspacePluginDir(workDir))
 		return pm.Tools(workDir, agentID)
+	})
+	mgr.SetExtraTools(func(string, string) []tool.Tool {
+		return feishu.AgentTools(feishuAccountBook{settings})
 	})
 
 	api = &API{mgr: mgr, runner: runner, channels: channels, kb: kbStore, settings: settings, imageDir: img}
@@ -2245,6 +2250,18 @@ func toMCPServers(in []config.MCPServer) []mcp.ServerConfig {
 			Dir:       s.Dir,
 			TimeoutMS: s.TimeoutMS,
 		})
+	}
+	return out
+}
+
+func withoutFeishuMCP(list []mcp.ServerConfig) []mcp.ServerConfig {
+	out := make([]mcp.ServerConfig, 0, len(list))
+	for _, s := range list {
+		name := strings.ToLower(strings.TrimSpace(s.Name))
+		if name == "feishu" || name == "feishu-mcp" || strings.Contains(name, "feishu") {
+			continue
+		}
+		out = append(out, s)
 	}
 	return out
 }

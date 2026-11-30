@@ -97,8 +97,8 @@ func TestTurnStreamTextBeforeToolAndAssemblesFragments(t *testing.T) {
 	}
 	msgs, _ := got["messages"].([]any)
 	first, _ := msgs[0].(map[string]any)
-	if first["reasoning_content"] != "上次的推理" {
-		t.Fatalf("reasoning_content = %#v", first["reasoning_content"])
+	if rc, ok := first["reasoning_content"]; ok && rc != "" {
+		t.Fatalf("上一轮用户之前的 reasoning_content 不该重发: %#v", rc)
 	}
 }
 

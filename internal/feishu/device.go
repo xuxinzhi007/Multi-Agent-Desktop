@@ -20,10 +20,23 @@ var authHost = "https://accounts.feishu.cn"
 // im:chat.members:read 用来把发送人 open_id 换成名字，
 // offline_access 换 refresh_token，之后令牌过期能自己续，不用每次重新授权。
 var UserScopes = []string{
+	"offline_access",
+	"im:message",
+	"im:message:send_as_user",
 	"im:message:readonly",
 	"im:chat:read",
 	"im:chat.members:read",
+	"docx:document",
+	"docx:document:readonly",
+	"wiki:wiki:readonly",
+	"drive:drive:readonly",
+}
+
+var userScopesFallback = []string{
 	"offline_access",
+	"im:message:readonly",
+	"im:chat:read",
+	"im:chat.members:read",
 }
 
 // DeviceAuth 是一次设备授权流程。
@@ -46,10 +59,21 @@ func StartDeviceAuth(ctx context.Context, appID, secret string) (DeviceAuth, err
 	if appID == "" || secret == "" {
 		return DeviceAuth{}, fmt.Errorf("先填写 App ID 和 App Secret")
 	}
+	d, err := startDeviceAuth(ctx, appID, secret, UserScopes)
+	if err == nil {
+		return d, nil
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "scope") {
+		return DeviceAuth{}, err
+	}
+	return startDeviceAuth(ctx, appID, secret, userScopesFallback)
+}
+
+func startDeviceAuth(ctx context.Context, appID, secret string, scopes []string) (DeviceAuth, error) {
 	body, _ := json.Marshal(map[string]string{
 		"client_id":     appID,
 		"client_secret": secret,
-		"scope":         strings.Join(UserScopes, " "),
+		"scope":         strings.Join(scopes, " "),
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, authHost+"/oauth/v1/device_authorization", bytes.NewReader(body))
 	if err != nil {

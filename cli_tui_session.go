@@ -230,13 +230,11 @@ func (m *cliModel) openModelPicker() bool {
 		cur = llm.ApplyDefaults(view.Model)
 	}
 
-	var currentItems, readyItems, offlineItems []clitui.PickerItem
+	var currentItems, readyItems []clitui.PickerItem
 	seen := make(map[string]bool)
 
 	for _, p := range list {
 		eff := llm.ApplyDefaults(p)
-		isLocal := eff.Provider == "llamacpp" || eff.Provider == "ollama"
-		localOnline := !isLocal || probeLocalEndpoint(eff.BaseURL, 60*time.Millisecond)
 
 		models := candidateModelsForProvider(p)
 		if len(models) == 0 && eff.Model != "" {
@@ -257,12 +255,6 @@ func (m *cliModel) openModelPicker() bool {
 			hint := cfg.Provider
 			if isCurrent {
 				badge = "● 当前"
-			} else if isLocal && !localOnline {
-				badge = "⚠ 未启动"
-				hint = eff.BaseURL
-			} else if isLocal {
-				badge = "✓ 本地"
-				hint = eff.BaseURL
 			}
 
 			it := clitui.PickerItem{
@@ -275,15 +267,13 @@ func (m *cliModel) openModelPicker() bool {
 			}
 			if isCurrent {
 				currentItems = append(currentItems, it)
-			} else if isLocal && !localOnline {
-				offlineItems = append(offlineItems, it)
 			} else {
 				readyItems = append(readyItems, it)
 			}
 		}
 	}
 
-	items := append(append(currentItems, readyItems...), offlineItems...)
+	items := append(currentItems, readyItems...)
 	if len(items) == 0 {
 		return false
 	}
@@ -317,12 +307,6 @@ func candidateModelsForProvider(p llm.Config) []string {
 		add("gpt-4o", "gpt-4.1", "gpt-4.1-mini", "o3-mini")
 	case "claude":
 		add("claude-sonnet-4-5", "claude-opus-4-1", "claude-3-5-haiku-latest")
-	case "ollama", "llamacpp":
-		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
-		if names, err := llm.ListModels(ctx, eff); err == nil {
-			add(names...)
-		}
-		cancel()
 	case llm.DoubaoCLIProvider:
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		if metas, err := llm.ListDoubaoCLIModels(ctx); err == nil {

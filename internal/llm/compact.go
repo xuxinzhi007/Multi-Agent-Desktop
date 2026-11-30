@@ -10,8 +10,7 @@ import (
 // 以前两处各有一张，对同一个模型给出 8192 和 128000 两个答案——
 // 状态栏显示「才用了 4%」，循环那边其实早就在丢历史了。
 //
-// 显式配置优先。本地服务按 8192：真实窗口取决于服务怎么启动，猜大了会直接报错。
-// 远程模型按型号认；认不出的型号按 32768，宁可早一点压缩，也不要撑爆。
+// 显式配置优先。远程模型按型号认；认不出的型号按 32768，宁可早一点压缩，也不要撑爆。
 // 估小了只是压缩得早；估大了服务端会拒绝，循环再把预算减半重试。
 func ContextLimit(cfg Config) int {
 	if cfg.ContextWindow > 0 {
@@ -19,8 +18,6 @@ func ContextLimit(cfg Config) int {
 	}
 	switch cfg.Provider {
 	case "", "mock":
-		return 8192
-	case "llamacpp", "ollama":
 		return 8192
 	case "qoder":
 		return 131072

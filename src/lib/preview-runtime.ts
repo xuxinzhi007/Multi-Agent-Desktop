@@ -144,7 +144,7 @@ const handlers: Record<string, (...args: unknown[]) => unknown> = {
   'API.ListModelsFor': () => ['demo-model'],
   'API.ListModels': () => ['demo-model'],
   'API.ListProviderEndpoints': () => [
-    { provider: 'llamacpp', baseUrl: 'http://127.0.0.1:8080', saved: false, ok: false, reason: '未保存' },
+    { provider: 'qoder', baseUrl: 'https://api3.qoder.sh', saved: false, ok: false, reason: '未登录' },
   ],
   'API.SaveProvider': (cfg: unknown) => {
     const c = cfg as { provider?: string; baseUrl?: string; apiKey?: string }

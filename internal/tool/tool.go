@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"sync"
 	"time"
 )
@@ -236,6 +237,7 @@ func (r *Registry) Specs() []Spec {
 			Schema:      t.Schema(),
 		})
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 

@@ -6,12 +6,10 @@ import (
 )
 
 func TestContextLimitUsesWindowOrProvider(t *testing.T) {
-	// llamacpp/ollama 默认按 8192 算：项目自己的本地模型常见就是 8k 窗口，
-	// 真实窗口不一致时用 ContextWindow 覆盖。
-	if got := ContextLimit(Config{Provider: "llamacpp"}); got != 8192 {
-		t.Fatalf("llamacpp=%d", got)
+	if got := ContextLimit(Config{Provider: "mock"}); got != 8192 {
+		t.Fatalf("mock=%d", got)
 	}
-	if got := ContextLimit(Config{Provider: "llamacpp", ContextWindow: 16384}); got != 16384 {
+	if got := ContextLimit(Config{Provider: "mock", ContextWindow: 16384}); got != 16384 {
 		t.Fatalf("override=%d", got)
 	}
 	if got := ContextLimit(Config{Provider: "deepseek"}); got != 65536 {
@@ -38,10 +36,8 @@ func TestContextLimitRecognizesModelFamilies(t *testing.T) {
 		{Config{Provider: DoubaoCLIProvider, Model: "person-qwen4-max"}, 128000},
 		{Config{Provider: "qoder", Model: "Auto"}, 131072},
 		{Config{Provider: "openai", Model: "某个没见过的型号"}, 32768},
-		// 本地服务不看型号：窗口是启动参数定的。
-		{Config{Provider: "ollama", Model: "qwen2.5-coder"}, 8192},
 		// 显式配置永远优先。
-		{Config{Provider: "ollama", Model: "qwen2.5-coder", ContextWindow: 32768}, 32768},
+		{Config{Provider: "openai", Model: "qwen2.5-coder", ContextWindow: 32768}, 32768},
 	}
 	for _, c := range cases {
 		if got := ContextLimit(c.cfg); got != c.want {

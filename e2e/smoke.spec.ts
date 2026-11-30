@@ -185,7 +185,7 @@ test('连接页按厂商保存，生效的会标出来', async ({ page, callLog 
   const saved = dialog.getByRole('list', { name: '已保存的服务' })
   await expect(saved).toBeVisible()
   await expect(saved.getByRole('listitem').filter({ hasText: '生效' })).toBeVisible()
-  await expect(saved.getByText('qwen2.5-0.5b')).toBeVisible()
+  await expect(saved.getByText('doubao-seed-code')).toBeVisible()
   await expect(dialog.getByRole('listbox', { name: '可用模型' })).toHaveCount(0)
 
   await dialog.getByRole('list', { name: '服务厂商' }).getByRole('button', { name: /DeepSeek/ }).click()

@@ -62,7 +62,7 @@ func TestListModelsEndpointNormalization(t *testing.T) {
 	}
 }
 
-// TC-012 补充 —— 空 API Key 不应发送 authorization 头（本地 Ollama 场景）。
+// TC-012 补充 —— 本机已登录能力不应发送 authorization 头。
 func TestListModelsNoAuthHeaderWithoutKey(t *testing.T) {
 	var gotAuth string
 	var hasAuth bool
@@ -73,7 +73,7 @@ func TestListModelsNoAuthHeaderWithoutKey(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	models, err := ListModels(context.Background(), Config{Provider: "ollama", BaseURL: srv.URL})
+	models, err := ListModels(context.Background(), Config{Provider: DoubaoCLIProvider, BaseURL: srv.URL})
 	if err != nil {
 		t.Fatalf("ListModels(no key): %v", err)
 	}
@@ -236,7 +236,7 @@ func TestStreamCompletesWithoutDeadline(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(Config{Provider: "llamacpp", BaseURL: srv.URL, Model: "m"})
+	c := New(Config{Provider: "openai", BaseURL: srv.URL, Model: "m", APIKey: "test-key"})
 
 	// 关键：不带 deadline，和 internal/agent 里 runCtx 的构造方式一致
 	ch, err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}})
@@ -281,7 +281,7 @@ func TestStreamRetriesStaleConnection(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := New(Config{Provider: "llamacpp", BaseURL: srv.URL, Model: "m"})
+	c := New(Config{Provider: "openai", BaseURL: srv.URL, Model: "m", APIKey: "test-key"})
 	ch, err := c.Stream(context.Background(), []Message{{Role: "user", Content: "hi"}})
 	if err != nil {
 		t.Fatalf("连接层抖动不应该直接失败，应重试一次：%v", err)

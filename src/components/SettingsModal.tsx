@@ -15,8 +15,6 @@ type Props = {
 }
 
 const VENDORS: { id: string; label: string; local: boolean; baseUrl: string; login?: boolean }[] = [
-  { id: 'llamacpp', label: '本地 llama.cpp', local: true, baseUrl: 'http://127.0.0.1:8080' },
-  { id: 'ollama', label: '本地 Ollama', local: true, baseUrl: 'http://127.0.0.1:11434' },
   { id: 'qoder', label: 'Qoder', local: false, baseUrl: 'https://api3.qoder.sh', login: true },
   { id: 'doubao-cli', label: '豆包 CLI（本机）', local: true, baseUrl: '' },
   { id: 'doubao', label: '豆包（方舟 API）', local: false, baseUrl: 'https://ark.cn-beijing.volces.com/api/v3' },

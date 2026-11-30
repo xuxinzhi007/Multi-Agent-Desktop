@@ -222,9 +222,9 @@ func TestSessionLLMConfig(t *testing.T) {
 		},
 		{
 			name:     "会话没写模型时不借用连接上的模型名",
-			global:   llm.Config{Provider: "llamacpp", BaseURL: "http://127.0.0.1:8080", APIKey: "k", Model: "local-m"},
-			agentCfg: &llm.Config{Provider: "llamacpp", BaseURL: "http://127.0.0.1:8080"},
-			want:     llm.Config{Provider: "llamacpp", BaseURL: "http://127.0.0.1:8080", APIKey: "k"},
+			global:   llm.Config{Provider: "qoder", BaseURL: "https://api3.qoder.sh", APIKey: "k", Model: "Auto"},
+			agentCfg: &llm.Config{Provider: "qoder", BaseURL: "https://api3.qoder.sh"},
+			want:     llm.Config{Provider: "qoder", BaseURL: "https://api3.qoder.sh", APIKey: "k"},
 		},
 		{
 			name:     "会话只选定模型，凭据仍用连接",

@@ -72,7 +72,7 @@ export default function ModelList({
 
         {!busy && ready.length === 0 && (
           <p className="c-settings__prose">
-            没有可用的模型。本地模型需要先启动服务（<code className="c-settings__code">npm run dev:llama</code>）。
+            没有可用的模型。请先在「连接」里保存一个云端模型。
           </p>
         )}
 

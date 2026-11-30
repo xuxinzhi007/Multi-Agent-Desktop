@@ -18,6 +18,7 @@ import (
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/clitui"
+	"multi-agent-desktop/internal/feishu"
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/proc"
 	"multi-agent-desktop/internal/skill"
@@ -30,6 +31,15 @@ type cliCompactDoneMsg struct {
 	res     agent.CompactResult
 	err     error
 	took    time.Duration
+}
+
+type cliCompactProgressMsg struct {
+	step, steps, chars int
+}
+
+type cliFeishuDoneMsg struct {
+	text string
+	err  error
 }
 
 type cliBangResultMsg struct {
@@ -479,6 +489,12 @@ func (m *cliModel) startCompact(arg string) (tea.Model, tea.Cmd) {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
+	pump := m.uiPump
+	ctx = agent.WithCompactProgress(ctx, func(step, steps, chars int) {
+		if pump != nil {
+			pump.Send(cliCompactProgressMsg{step: step, steps: steps, chars: chars})
+		}
+	})
 	m.compactCancel = cancel
 	m.compactAborted = false
 	m.busy = true
@@ -492,6 +508,17 @@ func (m *cliModel) startCompact(arg string) (tea.Model, tea.Cmd) {
 		res, err := mgr.CompactSession(ctx, id, arg)
 		return cliCompactDoneMsg{agentID: id, res: res, err: err, took: time.Since(start)}
 	}
+}
+
+func (m *cliModel) onCompactProgress(msg cliCompactProgressMsg) {
+	if msg.steps <= 0 {
+		msg.steps = 1
+	}
+	if msg.step <= 0 {
+		msg.step = 1
+	}
+	m.prepHint = fmt.Sprintf("正在写摘要 %d/%d · 已生成 %d 字（Esc 取消，历史不会丢）", msg.step, msg.steps, msg.chars)
+	m.layout()
 }
 
 func (m *cliModel) onCompactDone(msg cliCompactDoneMsg) {
@@ -534,6 +561,84 @@ func (m *cliModel) onCompactDone(msg cliCompactDoneMsg) {
 	m.refreshContextStats()
 	m.layout()
 }
+func (m *cliModel) startFeishu(arg string) (tea.Model, tea.Cmd) {
+	cmd, rest := splitSlash(arg)
+	if cmd == "" {
+		cmd = "status"
+	}
+	switch cmd {
+	case "status":
+		m.pushSystem(feishuStatusText())
+		m.layout()
+		return m, nil
+	case "logout":
+		m.pushSystem(feishuLogout())
+		m.layout()
+		return m, nil
+	case "login":
+		if m.busy {
+			m.pushSystem("这一轮还在运行，结束后再登录飞书。")
+			m.layout()
+			return m, nil
+		}
+		acc, ok := feishuAccountBook{cliSettings}.Account()
+		if !ok {
+			m.pushSystem("还没有飞书应用。先在桌面端填写 App ID 和 App Secret，或设置 FEISHU_APP_ID / FEISHU_APP_SECRET。")
+			m.layout()
+			return m, nil
+		}
+		d, err := feishu.StartDeviceAuth(m.ctx, acc.AppID, acc.Secret)
+		if err != nil {
+			m.pushSystem("飞书登录失败：" + err.Error())
+			m.layout()
+			return m, nil
+		}
+		_ = exec.Command("open", d.VerifyURL).Start()
+		m.busy = true
+		m.prepHint = "在浏览器确认飞书授权，验证码 " + d.UserCode + "（Esc 不可中断这一步）"
+		m.pushSystem("打开授权页：" + d.VerifyURL + "\n验证码 " + d.UserCode)
+		m.layout()
+		book := feishuAccountBook{cliSettings}
+		return m, func() tea.Msg {
+			ctx, cancel := context.WithTimeout(context.Background(), d.Expires)
+			defer cancel()
+			access, refresh, exp, err := feishu.WaitDeviceAuth(ctx, acc.AppID, acc.Secret, d)
+			if err != nil {
+				return cliFeishuDoneMsg{err: err}
+			}
+			who, _ := feishu.WhoAmI(context.Background(), feishu.Cred{AppID: acc.AppID, Secret: acc.Secret, UserToken: access, UserRefresh: refresh, UserExpire: exp.Unix()})
+			book.SaveTokens(acc.BotID, access, refresh, exp.Unix(), who.OpenID, who.Name)
+			name := who.Name
+			if name == "" {
+				name = who.OpenID
+			}
+			return cliFeishuDoneMsg{text: "飞书个人身份已生效：" + name}
+		}
+	default:
+		m.pushSystem("用法：/feishu status | login | logout。多余参数：" + rest)
+		m.layout()
+		return m, nil
+	}
+}
+
+func feishuStatusText() string {
+	tools := feishu.AgentTools(feishuAccountBook{cliSettings})
+	if len(tools) == 0 {
+		return "飞书工具没有装上。"
+	}
+	res := tools[0].Execute(context.Background(), nil)
+	return res.Content
+}
+
+func feishuLogout() string {
+	acc, ok := feishuAccountBook{cliSettings}.Account()
+	if !ok {
+		return "当前没有飞书个人身份。"
+	}
+	feishuAccountBook{cliSettings}.SaveTokens(acc.BotID, "", "", 0, acc.OpenID, acc.Name)
+	return "已清除个人令牌，之后飞书主动调用走应用身份。重新登录：/feishu login"
+}
+
 func (m *cliModel) cmdUndo(arg string) string {
 	if m.mgr == nil || m.agentID == "" {
 		return "还没有当前会话"
@@ -962,8 +1067,6 @@ func (m *cliModel) cmdDoctor() string {
 		cfg := llm.ApplyDefaults(m.mgr.LLMConfigFor(m.agentID))
 		if cfg.Provider == "" || cfg.Provider == "mock" {
 			b.WriteString("  ! 模型      尚未配置真实大模型（按 Ctrl+K 选择）\n")
-		} else if (cfg.Provider == "ollama" || cfg.Provider == "llamacpp") && !probeLocalEndpoint(cfg.BaseURL, 200*time.Millisecond) {
-			fmt.Fprintf(&b, "  ✗ 模型      %s/%s 本地端点不可达 (%s)\n", cfg.Provider, cfg.Model, cfg.BaseURL)
 		} else {
 			fmt.Fprintf(&b, "  ✓ 模型      %s/%s\n", cfg.Provider, cfg.Model)
 		}

@@ -89,6 +89,8 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 		}
 	case "/mcp":
 		m.pushSystem(m.cmdMCP())
+	case "/feishu":
+		return m.startFeishu(arg)
 	case "/doctor":
 		m.pushSystem(m.cmdDoctor())
 	case "/cost":

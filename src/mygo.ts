@@ -535,7 +535,7 @@ export interface ModelChoice {
   model: string;
   provider: string;
   baseUrl?: string;
-  /** Local 表示本地服务，不需要 Key */
+  /** Local 表示本机能力（如豆包 CLI），不需要 Key */
   local: boolean;
   /** Current 标记当前正在用的那个 */
   current: boolean;

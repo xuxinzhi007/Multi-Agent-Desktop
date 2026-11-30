@@ -186,6 +186,7 @@ type Manager struct {
 	testAside      loop.Model
 	testTools      []tool.Tool
 	pluginTools    func(workDir, agentID string) []tool.Tool
+	extraTools     func(workDir, agentID string) []tool.Tool
 	externalSkills bool
 	externalMCP    bool
 
@@ -224,6 +225,16 @@ func NewManager(cfg llm.Config, emit Emitter) *Manager {
 func (m *Manager) SetPluginTools(fn func(workDir, agentID string) []tool.Tool) {
 	m.mu.Lock()
 	m.pluginTools = fn
+	m.mu.Unlock()
+}
+
+// SetExtraTools 注入内置扩展工具（飞书等）。和插件工具分开，避免 CLI 重载插件时把它清掉。
+func (m *Manager) SetExtraTools(fn func(workDir, agentID string) []tool.Tool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.extraTools = fn
 	m.mu.Unlock()
 }
 

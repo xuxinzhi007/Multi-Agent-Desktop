@@ -212,9 +212,15 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 	registerWorktreeTools(reg, m, a.ID)
 	m.mu.RLock()
 	plugFn := m.pluginTools
+	extraFn := m.extraTools
 	m.mu.RUnlock()
 	if plugFn != nil {
 		for _, pt := range plugFn(workDir, a.ID) {
+			reg.Register(pt)
+		}
+	}
+	if extraFn != nil {
+		for _, pt := range extraFn(workDir, a.ID) {
 			reg.Register(pt)
 		}
 	}
@@ -271,6 +277,15 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 		AgentID:  a.ID,
 		Messages: history,
 		Budget:   loop.DefaultBudget(),
+	}
+	// 飞书进线历史是编程会话的前缀再加本轮不信任输入。分界点仍落在前缀里，
+	// 不接的话每一句飞书消息都会把已经压过的全文再压一遍。
+	if in.FromFeishu {
+		if s, _ := contextView(history, ctxSummary, ctxCovered); s != "" && ctxCovered <= len(history) {
+			st.Summary = ctxSummary
+			st.SummaryCovered = ctxCovered
+			st.SummaryAtIter = 1
+		}
 	}
 	if !in.ephemeral() {
 		// 接着用上一轮的摘要和分界点。不接的话，每发一条新消息都要把整段长历史

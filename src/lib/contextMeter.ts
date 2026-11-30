@@ -2,9 +2,6 @@
 export function contextLimit(provider: string, configured?: number, model?: string): number {
   if (configured && configured > 0) return configured
   switch (provider) {
-    case 'llamacpp':
-    case 'ollama':
-      return 8192
     case 'deepseek':
       return 65536
     case 'qoder':

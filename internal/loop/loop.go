@@ -651,7 +651,21 @@ const (
 	// tailPercent 是压缩之后原样保留的最近历史占预算的比例。
 	// 留四成：最近读的文件、刚跑的命令都还在；腾出的一半多够再干很久。
 	tailPercent = 40
+	// compactTailCap 是压缩后原文尾巴的硬上限。大窗口的 40% 会留下十几万 token，
+	// 下一句仍然要先预填充很久。和 Codex / OpenCode 一样，压完落在大约两万 token。
+	compactTailCap = 20000
 )
+
+func tailKeepBudget(room int) int {
+	n := room * tailPercent / 100
+	if n > compactTailCap {
+		n = compactTailCap
+	}
+	if n < 512 {
+		n = 512
+	}
+	return n
+}
 
 // promptBudget 是这一轮请求的上限：窗口的四分之三，小窗口七成。
 // 没配窗口时不裁。
@@ -761,7 +775,7 @@ func (r *Runner) advanceSummary(st *State, budget, used int) (tried, ok bool) {
 	live := st.Messages[covered:]
 	// 按「真正会发出去的样子」量尾巴：较早的工具输出发出去时是折叠过的，
 	// 拿原文量会把尾巴算得过大、收走太多。折叠不改条数，下标仍然对得上。
-	cut := llm.TailStart(maskObservations(live, MaskWindowTurns, r.ObservDir), room*tailPercent/100)
+	cut := llm.TailStart(maskObservations(live, MaskWindowTurns, r.ObservDir), tailKeepBudget(room))
 	if cut <= 0 {
 		return false, false
 	}
@@ -779,6 +793,7 @@ func (r *Runner) advanceSummary(st *State, budget, used int) (tried, ok bool) {
 	st.Summary = made
 	st.SummaryCovered = covered + cut
 	st.SummaryAtIter = st.Iteration
+	r.checkpoint(context.Background(), st)
 	return true, true
 }
 func (r *Runner) turn(ctx context.Context, msgs []llm.Message) (llm.Turn, bool, string, error) {

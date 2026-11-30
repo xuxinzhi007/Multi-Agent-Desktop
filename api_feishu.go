@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -646,6 +647,71 @@ func (s *API) FeishuMedia(messageID, key string) (string, error) {
 	s.media[cacheKey] = mediaBlob{url: url, at: time.Now()}
 	s.mediaMu.Unlock()
 	return url, nil
+}
+
+type feishuAccountBook struct{ settings *config.Store }
+
+func (b feishuAccountBook) Account() (feishu.UserAccount, bool) {
+	appID := strings.TrimSpace(os.Getenv("FEISHU_APP_ID"))
+	secret := strings.TrimSpace(os.Getenv("FEISHU_APP_SECRET"))
+	var bot config.FeishuBot
+	if b.settings != nil {
+		for _, item := range b.settings.Get().FeishuBots {
+			if strings.TrimSpace(item.AppID) != "" && strings.TrimSpace(item.AppSecret) != "" {
+				bot = item
+				break
+			}
+		}
+	}
+	if appID == "" {
+		appID = strings.TrimSpace(bot.AppID)
+		secret = bot.AppSecret
+	}
+	if appID == "" || secret == "" {
+		return feishu.UserAccount{}, false
+	}
+	return feishu.UserAccount{
+		BotID: bot.ID, Name: bot.Name, AppID: appID, Secret: secret,
+		OpenID: bot.OwnerOpenID, Access: bot.UserAccess, Refresh: bot.UserRefresh, Expire: bot.UserExpire,
+	}, true
+}
+
+func (b feishuAccountBook) SaveTokens(botID, access, refresh string, expire int64, openID, name string) {
+	acc, ok := b.Account()
+	appID := acc.AppID
+	if botID == "" {
+		botID = acc.BotID
+	}
+	if access == "" && ok {
+		_ = feishu.RemoveMCPAccount("", appID)
+	} else if access != "" && appID != "" {
+		_ = feishu.UpsertMCPAccounts("", []feishu.MCPAccount{{
+			AppID: appID, OpenID: openID, Name: name,
+			AccessToken: access, RefreshToken: refresh, ExpiresAt: expire,
+		}})
+	}
+	if b.settings == nil || botID == "" {
+		return
+	}
+	for _, bot := range b.settings.Get().FeishuBots {
+		if bot.ID != botID {
+			continue
+		}
+		bot.UserAccess, bot.UserRefresh, bot.UserExpire = access, refresh, expire
+		if openID != "" {
+			bot.OwnerOpenID = openID
+		}
+		if name != "" && bot.Name == "" {
+			bot.Name = name
+		}
+		_, _ = b.settings.SaveFeishuBot(bot)
+		return
+	}
+}
+
+func feishuConfigured(settings *config.Store) bool {
+	_, ok := (feishuAccountBook{settings}).Account()
+	return ok
 }
 
 func feishuMCPStorePath() string {

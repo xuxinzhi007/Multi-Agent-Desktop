@@ -153,23 +153,13 @@ func TestListModelsForUsesSavedCredentials(t *testing.T) {
 	}
 }
 
-// 本地 provider（ollama / llamacpp）不需要用户填任何东西：
-// 默认地址由 llm.ApplyDefaults 补齐，Key 也免。
-// 这里只断言「没有以配置缺失为由拒绝」，连不上服务不算错 ——
-// 那是运行时问题，该由真实调用时的报错呈现。
-func TestLocalProvidersNeedNoCredentials(t *testing.T) {
-	// ollama 已下线：本地模型只有 llamacpp 一个入口。
-	for _, provider := range []string{"llamacpp"} {
-		t.Run(provider, func(t *testing.T) {
-			mgr := agent.NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
-			mgr.Create("a1", "A1", "r")
-			s := &API{mgr: mgr, channels: channel.NewManager(), win: &mygo.Window{}}
-
-			_, err := s.ListModelsFor(context.Background(), "a1", provider)
-			if errors.Is(err, llm.ErrNotConfigured) {
-				t.Fatalf("本地 provider 不该要求填配置，实际: %v", err)
-			}
-		})
+func TestDoubaoCLIProviderNeedsNoCredentials(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	mgr.Create("a1", "A1", "r")
+	s := &API{mgr: mgr, channels: channel.NewManager(), win: &mygo.Window{}}
+	_, err := s.ListModelsFor(context.Background(), "a1", llm.DoubaoCLIProvider)
+	if errors.Is(err, llm.ErrNotConfigured) {
+		t.Fatalf("豆包 CLI 不该要求填 API Key，实际: %v", err)
 	}
 }
 
@@ -188,16 +178,14 @@ func TestProvidersStatus(t *testing.T) {
 		byID[st.ID] = st
 	}
 
-	if _, ok := byID["llamacpp"]; !ok {
-		t.Error("列表里必须有本地模型这一项，否则界面上看不到它")
+	if _, ok := byID["llamacpp"]; ok {
+		t.Error("llamacpp 已移除，不该再出现在列表里")
 	}
 	if _, ok := byID["mock"]; ok {
 		t.Error("mock 已下线，不该再出现在列表里")
 	}
-	// Ollama 仍是支持的本地 provider（README 与设置页都还在用），
-	// 只有 mock 退出了这个列表。
-	if byID["ollama"].ID == "" {
-		t.Error("ollama 仍是支持的本地 provider，应当出现在列表里")
+	if byID["ollama"].ID != "" {
+		t.Error("ollama 已移除，不该再出现在列表里")
 	}
 	ds := byID["deepseek"]
 	if !ds.Ready || !ds.HasKey || ds.Model != "deepseek-chat" {
@@ -221,7 +209,7 @@ func TestSaveProviderKeepsList(t *testing.T) {
 	s.settings = st
 	ctx := context.Background()
 	dead := "http://127.0.0.1:1"
-	if _, err := s.SaveProvider(ctx, llm.Config{Provider: "llamacpp", BaseURL: dead}); err != nil {
+	if _, err := s.SaveProvider(ctx, llm.Config{Provider: "openai", BaseURL: dead, APIKey: "sk-test"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.SaveProvider(ctx, llm.Config{Provider: "deepseek", BaseURL: dead, APIKey: "sk-1"}); err != nil {

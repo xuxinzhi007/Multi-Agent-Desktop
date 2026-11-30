@@ -50,8 +50,31 @@ func TestDeepSeekThinkingRequestAndReasoning(t *testing.T) {
 	}
 	msgs, _ := got["messages"].([]any)
 	first, _ := msgs[0].(map[string]any)
-	if first["reasoning_content"] != "上次的推理" {
-		t.Fatalf("reasoning_content = %#v, want 上次的推理", first["reasoning_content"])
+	if rc, ok := first["reasoning_content"]; ok && rc != "" {
+		t.Fatalf("上一轮用户之前的 reasoning_content 不该重发: %#v", rc)
+	}
+}
+
+func TestKeepsReasoningAfterLatestUser(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"ok"}}]}`))
+	}))
+	defer srv.Close()
+	cm := NewChatModel(Config{Provider: "deepseek", BaseURL: srv.URL, Model: "deepseek-flash", Thinking: "on"})
+	_, err := cm.Turn(context.Background(), []Message{
+		{Role: "user", Content: "读文件"},
+		{Role: "assistant", Content: "", Reasoning: "先读", ToolCalls: []ToolCall{{ID: "c1", Name: "read_file", Input: json.RawMessage(`{}`)}}},
+		{Role: "tool", ToolID: "c1", Content: "内容"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("Turn: %v", err)
+	}
+	msgs, _ := got["messages"].([]any)
+	assistant, _ := msgs[1].(map[string]any)
+	if assistant["reasoning_content"] != "先读" {
+		t.Fatalf("reasoning_content = %#v", assistant["reasoning_content"])
 	}
 }
 
@@ -89,7 +112,7 @@ func TestNonDeepSeekOmitsThinking(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cm := NewChatModel(Config{Provider: "ollama", BaseURL: srv.URL, Model: "qwen", Thinking: "on"})
+	cm := NewChatModel(Config{Provider: "openai", BaseURL: srv.URL, Model: "qwen", Thinking: "on", APIKey: "test-key"})
 	if _, err := cm.Turn(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil); err != nil {
 		t.Fatalf("Turn: %v", err)
 	}

@@ -91,6 +91,7 @@ func cliSlashCommands() []slashCmd {
 		{Name: "/init", Hint: "扫描当前仓库自动生成或更新 AGENTS.md", Group: "工作区与代码"},
 		{Name: "/skills", Args: "[reload|<技能名>]", Hint: "列出技能及来源；/skills <名> 查看正文，/<名> 激活", Group: "扩展与协作"},
 		{Name: "/mcp", Hint: "查看已连接 MCP 服务、状态与工具列表", Group: "扩展与协作"},
+		{Name: "/feishu", Args: "[status|login|logout]", Hint: "查看飞书身份、在浏览器重新登录个人账号，或退出个人身份", Group: "扩展与协作"},
 		{Name: "/doctor", Hint: "自检模型连通性、工具链、规则与 MCP/Skills", Group: "模型与权限"},
 		{Name: "/export", Args: "[路径.md]", Hint: "将当前会话导出为 Markdown 文件", Group: "上下文"},
 		{Name: "/new", Args: "[名字]", Hint: "在当前目录新建会话", Group: "会话"},
@@ -1369,8 +1370,21 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case cliBangResultMsg:
 		m.onBangResult(msg)
 		return m, nil
+	case cliCompactProgressMsg:
+		m.onCompactProgress(msg)
+		return m, nil
 	case cliCompactDoneMsg:
 		m.onCompactDone(msg)
+		return m, nil
+	case cliFeishuDoneMsg:
+		m.busy = m.sessionStillWorking()
+		m.prepHint = ""
+		if msg.err != nil {
+			m.pushError("飞书登录失败：" + msg.err.Error())
+		} else {
+			m.pushSystem(msg.text)
+		}
+		m.layout()
 		return m, nil
 	case cliMsg:
 		m.onEvent(msg)
