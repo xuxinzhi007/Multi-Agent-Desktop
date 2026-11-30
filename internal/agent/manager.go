@@ -740,6 +740,9 @@ type PromptRequest struct {
 	FeishuChatID string `json:"-"`
 	// FeishuJoin 为真表示这是主动接话的群：系统提示用「不用别人 @」那套措辞。
 	FeishuJoin bool `json:"-"`
+	// FeishuGroup 为真表示这条来自群聊。输出是公开的，
+	// 系统提示要约束「不写本机细节、不拿工具输出当答案」。
+	FeishuGroup bool `json:"-"`
 	// Images 是这一轮附上的图。发出前会落成 Blocks。
 	Images []llm.ImageIn `json:"images,omitempty"`
 	// Blocks 是已经落盘的图和穿插的字。不进前端请求。

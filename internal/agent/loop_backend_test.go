@@ -299,7 +299,7 @@ func TestLoopSystemOmitsUnattachedNotes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	empty := loopSystemForTurn(m, a, dir, a.Role, "看一下接口", nil, false, false)
+	empty := loopSystemForTurn(m, a, turnPromptOpts{WorkDir: dir, Role: a.Role, Text: "看一下接口"})
 	if strings.Contains(empty, "全库噪音") || strings.Contains(empty, "已挂约定") {
 		t.Fatalf("unattached library must not appear when nothing is pinned:\n%s", empty)
 	}
@@ -307,7 +307,7 @@ func TestLoopSystemOmitsUnattachedNotes(t *testing.T) {
 	if err := m.AttachNote(a.ID, "keep"); err != nil {
 		t.Fatal(err)
 	}
-	pinned := loopSystemForTurn(m, a, dir, a.Role, "看一下接口", a.Snapshot().Knowledge, false, false)
+	pinned := loopSystemForTurn(m, a, turnPromptOpts{WorkDir: dir, Role: a.Role, Text: "看一下接口", KnowledgeIDs: a.Snapshot().Knowledge})
 	if !strings.Contains(pinned, "已挂约定") {
 		t.Fatalf("attached note should appear in the catalog:\n%s", pinned)
 	}

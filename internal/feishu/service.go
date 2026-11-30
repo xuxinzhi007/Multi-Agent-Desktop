@@ -30,6 +30,9 @@ type RunRequest struct {
 	ChatID   string
 	ChatName string
 	Join     bool
+	// IsGroup 表示这条消息来自群聊。群里的回答是公开的，
+	// 不能带本机路径、进程号、文件体积这类细节。
+	IsGroup bool
 }
 
 // Hooks 是飞书包向外要的事。
@@ -138,9 +141,13 @@ const (
 
 // 超长答案折叠：超过 foldThreshold 个 runes 时卡片只显示前 foldHeadRunes 字，
 // 点「展开全文」再 patch 同一张卡显示全文。阈值按 rune 算，不切半中文。
+//
+// 阈值对齐卡片本身的容量（link.go 里 4000 字上限），不再提前砍。
+// 旧值 1500/600 把一条 1500 字的好回答砍成 600 字——丢了 60% 内容，
+// 而「展开全文」按钮大多数人根本不会点，表现为「回答莫名其妙被截断」。
 const (
-	foldThreshold = 1500
-	foldHeadRunes = 600
+	foldThreshold = 4000
+	foldHeadRunes = 2000
 )
 
 // 群级三态：off 不理；mention 只 @ 或回复才答（现状）；active 不 @ 也应答。
@@ -687,6 +694,7 @@ func (s *Service) dispatch(t Turn) {
 		ChatID:   t.ChatID,
 		ChatName: t.ChatName,
 		Join:     join,
+		IsGroup:  t.ChatType == "group",
 	})
 	final := reply
 	failed := false
@@ -1291,6 +1299,10 @@ func approvalText(v Ask) string {
 const droppedLine = "服务已经停了，这一轮没有做完"
 
 // dropRun 连接不在时，把还挂着停止按钮的卡片收掉，并停掉这一轮。
+//
+// 不能在末尾追加状态，不能把卡片整块重写成一句话：
+// 已经生成的内容是用户等了几分钟的结果，连接抖一下就被抹掉，
+// 用户只看到「服务已经停了」——以为全丢了。实测就是这个现象。
 func (s *Service) dropRun() {
 	if s == nil {
 		return
@@ -1314,13 +1326,28 @@ func (s *Service) dropRun() {
 		if run.cancel != nil {
 			run.cancel()
 		}
-		if run.card != "" {
-			s.clearThrottle(run.card)
-			if s.paint(cfg, run.card, droppedLine, "") == nil && s.log != nil {
-				s.log.Release(run.card)
-			}
+		if run.card == "" {
+			continue
+		}
+		s.clearThrottle(run.card)
+		s.mu.Lock()
+		body := run.renderCardText()
+		s.mu.Unlock()
+		text := appendStatusLine(body, droppedLine)
+		if s.paint(cfg, run.card, text, "") == nil && s.log != nil {
+			s.log.Release(run.card)
 		}
 	}
+}
+
+// appendStatusLine 把一句状态接在已有内容后面。
+// 内容为空时就是纯状态，不复用「覆盖」语义。
+func appendStatusLine(body, status string) string {
+	body = strings.TrimRight(body, "\n")
+	if body == "" {
+		return status
+	}
+	return body + "\n\n" + status
 }
 
 // closeStale 上次进程停掉时没来得及改的卡片，连上后补成已结束。

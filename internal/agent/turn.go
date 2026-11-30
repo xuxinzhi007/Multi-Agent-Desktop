@@ -18,6 +18,7 @@ type turnInput struct {
 	FromFeishu   bool
 	FeishuChatID string
 	FeishuJoin   bool
+	FeishuGroup  bool
 }
 
 func turnFromRequest(req PromptRequest) turnInput {
@@ -29,6 +30,7 @@ func turnFromRequest(req PromptRequest) turnInput {
 		FromFeishu:   req.FromFeishu,
 		FeishuChatID: req.FeishuChatID,
 		FeishuJoin:   req.FeishuJoin,
+		FeishuGroup:  req.FeishuGroup,
 	}
 }
 

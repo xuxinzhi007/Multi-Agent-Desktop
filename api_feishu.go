@@ -177,6 +177,7 @@ func (s *API) runFeishu(ctx context.Context, req feishu.RunRequest) (string, err
 		FromFeishu:   true,
 		FeishuChatID: req.ChatID,
 		FeishuJoin:   req.Join,
+		FeishuGroup:  req.IsGroup,
 		Ctx:          ctx,
 	})
 }
