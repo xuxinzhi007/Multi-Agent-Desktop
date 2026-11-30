@@ -1344,10 +1344,10 @@ func TestFileEditShowsNumberedDiffInTranscriptAndApprovalCard(t *testing.T) {
 	m.layout()
 	trView := m.View()
 	if !strings.Contains(trView, "Edit") || !strings.Contains(trView, "src/StatusBar.tsx") {
-		t.Fatalf("主对话流默认应是一行工具摘要：\n%s", trView)
+		t.Fatalf("主对话流默认应有一行工具摘要：\n%s", trView)
 	}
-	if strings.Contains(trView, "旧文案") || strings.Contains(trView, "新文案") {
-		t.Fatalf("默认工具行不应把 diff 展开：\n%s", trView)
+	if !strings.Contains(trView, "旧文案") || !strings.Contains(trView, "新文案") {
+		t.Fatalf("默认工具行应展开 diff 便于核对改动：\n%s", trView)
 	}
 	var stored string
 	for _, c := range m.cells {

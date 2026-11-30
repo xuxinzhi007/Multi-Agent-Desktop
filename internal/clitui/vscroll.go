@@ -23,6 +23,11 @@ type VScroll struct {
 	offset       int
 	followBottom bool
 
+	// anchorOffset 非负时表示用户刚刚手动翻过页，流式更新不要把他拽回底部。
+	// 追踪到底部后自动解除。否则「一边看历史、一边有输出」时每来一个 token 都被拽回去，
+	// 表现就是「停不下来」的缓动感。
+	anchorOffset int
+
 	selDragging  bool
 	selActive    bool
 	selStartLine int
@@ -36,7 +41,31 @@ func NewVScroll(width, height int) VScroll {
 		width:        width,
 		height:       height,
 		followBottom: true,
+		anchorOffset: -1,
 	}
+}
+
+// keepAnchor 在内容增长后把「用户当时看到的位置」固定住。
+// 用户没手动翻过（anchorOffset < 0）就不做任何事，跟随到底照旧。
+func (m *VScroll) keepAnchor() {
+	if m.anchorOffset < 0 {
+		return
+	}
+	m.followBottom = false
+	m.offset = m.anchorOffset
+	m.clamp()
+	// 用户盯的那一段已经滚到底了（内容没变长或已接近尾部），重新跟随。
+	if m.offset >= m.maxOffset() {
+		m.followBottom = true
+		m.anchorOffset = -1
+	}
+}
+
+// stickToBottom 是用户明确要看最新（发送、切会话、End）时才调。
+func (m *VScroll) stickToBottom() {
+	m.followBottom = true
+	m.anchorOffset = -1
+	m.offset = m.maxOffset()
 }
 
 func (m VScroll) SetSize(width, height int) VScroll {
@@ -52,9 +81,10 @@ func (m VScroll) SetSize(width, height int) VScroll {
 func (m VScroll) SetItems(items []string) VScroll {
 	m.items = items
 	m.lines = expandItems(items)
-	if m.followBottom {
+	if m.followBottom && m.anchorOffset < 0 {
 		m.offset = m.maxOffset()
 	}
+	m.keepAnchor()
 	m.clamp()
 	return m
 }
@@ -69,9 +99,10 @@ func (m VScroll) ReplaceItem(idx int, rendered string) VScroll {
 	}
 	m.items[idx] = rendered
 	m.lines = expandItems(m.items)
-	if m.followBottom {
+	if m.followBottom && m.anchorOffset < 0 {
 		m.offset = m.maxOffset()
 	}
+	m.keepAnchor()
 	m.clamp()
 	return m
 }
@@ -84,9 +115,10 @@ func (m VScroll) AppendItem(rendered string) VScroll {
 		}
 		m.lines = append(m.lines, strings.Split(strings.TrimRight(rendered, "\n"), "\n")...)
 	}
-	if m.followBottom {
+	if m.followBottom && m.anchorOffset < 0 {
 		m.offset = m.maxOffset()
 	}
+	m.keepAnchor()
 	m.clamp()
 	return m
 }
@@ -96,14 +128,14 @@ func (m VScroll) ItemCount() int {
 }
 
 func (m VScroll) GotoBottom() VScroll {
-	m.followBottom = true
-	m.offset = m.maxOffset()
+	m.stickToBottom()
 	return m
 }
 
 func (m VScroll) GotoTop() VScroll {
 	m.followBottom = false
 	m.offset = 0
+	m.anchorOffset = 0
 	return m
 }
 
@@ -131,13 +163,17 @@ func (m VScroll) Update(msg tea.Msg) (VScroll, tea.Cmd) {
 		switch msg.String() {
 		case "pgup", "ctrl+u":
 			m.followBottom = false
-			m.offset -= max(1, m.height-2)
+			m.offset = m.effectiveOffset() - max(1, m.height-2)
 			m.clamp()
+			m.anchorOffset = m.offset
 		case "pgdown", "ctrl+d":
-			m.offset += max(1, m.height-2)
+			m.offset = m.effectiveOffset() + max(1, m.height-2)
 			m.clamp()
 			if m.AtBottom() {
 				m.followBottom = true
+				m.anchorOffset = -1
+			} else {
+				m.anchorOffset = m.offset
 			}
 		case "home":
 			m = m.GotoTop()
@@ -151,12 +187,18 @@ func (m VScroll) Update(msg tea.Msg) (VScroll, tea.Cmd) {
 				m.followBottom = false
 				m.offset = m.effectiveOffset() - wheelStep
 				m.clamp()
+				// 定住位置：接下来的流式输出不能把人从正在看的地方拽走。
+				m.anchorOffset = m.offset
 				return m, nil
 			case tea.MouseButtonWheelDown:
 				m.offset = m.effectiveOffset() + wheelStep
 				m.clamp()
 				if m.AtBottom() {
 					m.followBottom = true
+					m.anchorOffset = -1
+				} else {
+					m.followBottom = false
+					m.anchorOffset = m.offset
 				}
 				return m, nil
 			case tea.MouseButtonLeft:

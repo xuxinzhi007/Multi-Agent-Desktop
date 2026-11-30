@@ -237,8 +237,9 @@ func TestSpawnBriefCarriesAllFourFields(t *testing.T) {
 
 // 部分产出要回传并标成 partial，不能整块丢掉（调研 §7.6）。
 func TestSpawnSummaryKeepsPartialOutput(t *testing.T) {
+	m := &Manager{}
 	agent := &Agent{Name: "查前端"}
-	out := spawnSummary([]spawnResult{
+	out := m.spawnSummary([]spawnResult{
 		{agent: agent, text: "已经找到 3 个文件", err: "wall clock limit reached", partial: true},
 	})
 	if !strings.Contains(out, "已经找到 3 个文件") {
@@ -250,8 +251,9 @@ func TestSpawnSummaryKeepsPartialOutput(t *testing.T) {
 }
 
 func TestSpawnSummaryReportsPureFailure(t *testing.T) {
+	m := &Manager{}
 	agent := &Agent{Name: "查后端"}
-	out := spawnSummary([]spawnResult{
+	out := m.spawnSummary([]spawnResult{
 		{agent: agent, err: "模型调用失败"},
 	})
 	if !strings.Contains(out, "原因：模型调用失败") {
@@ -380,7 +382,8 @@ func TestDelegateIsolatedModeSpawnsSessionAndWorktree(t *testing.T) {
 	}
 }
 
-// 缺省 mode 的文本推断：只读词 → read；改代码/跑测试 → write；拿不准 → write。
+// 缺省 mode 的文本推断：只读词 → read；调研词 → research；改代码/跑测试 → write；
+// 拿不准 → read（最小权限，不能拿不准就放开写）。
 func TestInferSpawnModeClassifiesTypicalTasks(t *testing.T) {
 	cases := []struct {
 		name string
@@ -388,9 +391,12 @@ func TestInferSpawnModeClassifiesTypicalTasks(t *testing.T) {
 		want string
 	}{
 		{"只读分析", "分析这段代码的调用链，总结结论", spawnModeRead},
-		{"调研查找", "调研一下相关实现，找出所有调用点", spawnModeRead},
+		{"本地查找", "找出所有调用点", spawnModeRead},
+		{"调研对比", "调研一下相关实现，和主流工具对比", spawnModeResearch},
+		{"最新方案", "看看业界最新的做法", spawnModeResearch},
 		{"改代码", "修改这个 handler，补一个参数并跑测试", spawnModeWrite},
-		{"拿不准", "把那件事办了", spawnModeWrite},
+		{"拿不准", "把那件事办了", spawnModeRead},
+		{"空任务", "", spawnModeRead},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -398,6 +404,13 @@ func TestInferSpawnModeClassifiesTypicalTasks(t *testing.T) {
 				t.Fatalf("inferSpawnMode(%q) = %q, want %q", c.task, got, c.want)
 			}
 		})
+	}
+}
+
+// 写词优先于调研词："调研完再改这块" 要 dispatch 成 write。
+func TestInferSpawnModePrefersWriteOverResearch(t *testing.T) {
+	if got := inferSpawnMode(spawnTask{Task: "调研一下主流做法，然后改这个文件"}); got != spawnModeWrite {
+		t.Fatalf("命中写词就该是 write，实际 %q", got)
 	}
 }
 
@@ -419,17 +432,23 @@ func TestResolveSpawnModePrecedence(t *testing.T) {
 }
 
 // read 模式的工具白名单：只读工具在；写工具/命令工具根本没注册，调用即拒。
+// 联网工具只给 research：read 是「读这个仓库」，research 是「查仓库之外」。
 func TestReadOnlyRegistryWithholdsWriteTools(t *testing.T) {
 	dir := t.TempDir()
-	reg := readOnlyRegistry(dir, nil)
+	reg := readOnlyRegistry(dir, nil, spawnModeRead)
 	names := map[string]bool{}
 	for _, s := range reg.Specs() {
 		names[s.Name] = true
 	}
 
-	for _, want := range []string{"read_file", "grep", "glob", "web_fetch", "web_search"} {
+	for _, want := range []string{"read_file", "grep", "glob"} {
 		if !names[want] {
 			t.Fatalf("只读白名单应当包含 %s：%v", want, names)
+		}
+	}
+	for _, absent := range []string{"web_fetch", "web_search"} {
+		if names[absent] {
+			t.Fatalf("read 不该有联网工具 %s，要联网得用 research：%v", absent, names)
 		}
 	}
 	for _, blocked := range []string{"write_file", "edit_file", "apply_patch", "bash", "verify"} {

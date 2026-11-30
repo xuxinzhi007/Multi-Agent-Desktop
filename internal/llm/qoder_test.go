@@ -217,6 +217,20 @@ func TestQoderIdentityUsesSavedLoginWhenKeyIsStale(t *testing.T) {
 	}
 }
 
+func TestQoderQuotaReadsWrappedData(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"userQuota":{"total":"100","remaining":"12","unit":"Credits"}}}`))
+	}))
+	defer srv.Close()
+	prevAPI := qoderOpenAPI
+	qoderOpenAPI = srv.URL
+	t.Cleanup(func() { qoderOpenAPI = prevAPI })
+	got := qoderQuotaText(context.Background(), qoderCreds{Access: "dt-wrap"})
+	if got != "剩余 12 / 100 Credits" {
+		t.Fatalf("quota = %q", got)
+	}
+}
+
 func TestQoderQuotaIncludesResourcePackage(t *testing.T) {
 	dir := t.TempDir()
 	prev := qoderAuthPath

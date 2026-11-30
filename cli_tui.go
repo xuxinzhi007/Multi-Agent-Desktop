@@ -1033,6 +1033,24 @@ func (m *cliModel) renderToolCell(c transcriptCell, w int) string {
 			line += "  " + m.theme.Muted.Render(clitui.FitWidth(outcome, remain))
 		}
 	}
+	// 完成的 edit/write 等带 diff 的工具默认在工具行展开 diff，方便改动时直接核对；
+	// 完整 diff 仍存进单元格，按 Ctrl+O 看带行号的详情。
+	if c.done && strings.TrimSpace(c.diff) != "" {
+		for _, ln := range strings.Split(strings.TrimRight(c.diff, "\n"), "\n") {
+			switch {
+			case strings.HasPrefix(ln, "---") || strings.HasPrefix(ln, "+++"):
+				continue
+			case strings.HasPrefix(ln, "@@"):
+				line += "\n   " + m.theme.DiffHunk.Render(clitui.FitWidth(ln, max(8, w-3)))
+			case strings.HasPrefix(ln, "+"):
+				line += "\n   " + m.theme.DiffAdd.Render(clitui.FitWidth(ln, max(8, w-3)))
+			case strings.HasPrefix(ln, "-"):
+				line += "\n   " + m.theme.DiffDel.Render(clitui.FitWidth(ln, max(8, w-3)))
+			case strings.TrimSpace(ln) != "":
+				line += "\n   " + m.theme.Text.Render(clitui.FitWidth(ln, max(8, w-3)))
+			}
+		}
+	}
 
 	return line
 }
