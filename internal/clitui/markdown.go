@@ -437,6 +437,9 @@ func RenderDiffRows(diff string, innerW, maxLines int, prefix, moreFmt string, s
 	hasNums := false
 
 	for _, ln := range rawLines {
+		// Go 代码行带制表符：runewidth 把 \t 算 0 列，终端却按制表位跳，
+		// 宽度算错会让截断/补齐错位，整行文字 scattered。先展开成空格。
+		ln = expandDiffTabs(ln)
 		switch {
 		case strings.HasPrefix(ln, "diff --git "),
 			strings.HasPrefix(ln, "index "),
@@ -493,15 +496,18 @@ func RenderDiffRows(diff string, innerW, maxLines int, prefix, moreFmt string, s
 			break
 		}
 		cut := FitWidth(e.text, max(8, innerW))
+		// 不用整行背景填充：背景色在非 truecolor 环境（管道 / 旧 ConPTY / ANSI 回落）
+		// 会被降采样成饱和绿/红色块，文字降成黑色，整屏不可读（实测截图）。
+		// 左侧色条 + 前景色在任何色彩 profile 下都可读，也不会形成色墙。
 		switch e.kind {
 		case '+':
-			out = append(out, prefix+th.DiffAddBg.Render(padCell(cut, innerW)))
+			out = append(out, prefix+th.DiffAdd.Render("▎ "+cut))
 		case '-':
-			out = append(out, prefix+th.DiffDelBg.Render(padCell(cut, innerW)))
+			out = append(out, prefix+th.DiffDel.Render("▎ "+cut))
 		case '~':
 			out = append(out, prefix+th.DiffHunk.Render(cut))
 		default:
-			out = append(out, prefix+th.Muted.Render(padCell(cut, innerW)))
+			out = append(out, prefix+th.Muted.Render(cut))
 		}
 	}
 	return out
@@ -534,14 +540,35 @@ func parseHunkStart(ln string) (oldStart, newStart int, ok bool) {
 	return o, n, ok1 && ok2
 }
 
-// padCell 把一行补到固定宽度。背景色只在字符下面，不补齐的话
-// 每一行背景块长短不一，看起来像锯齿。
+// padCell 把一行补到固定宽度。保留给需要等宽背景的场景；
+// diff 行渲染已改为前景色 + 色条，不再用背景填充（见 RenderDiffRows）。
 func padCell(s string, cols int) string {
 	w := runewidth.StringWidth(s)
 	if cols <= 0 || w >= cols {
 		return s
 	}
 	return s + strings.Repeat(" ", cols-w)
+}
+
+// expandDiffTabs 把制表符按 8 列制表位展开成空格。
+// runewidth 与终端对 \t 的宽度口径不一致，不展开会让 diff 行截断/补齐错位。
+func expandDiffTabs(s string) string {
+	if !strings.ContainsRune(s, '\t') {
+		return s
+	}
+	var b strings.Builder
+	col := 0
+	for _, r := range s {
+		if r == '\t' {
+			n := 8 - col%8
+			b.WriteString(strings.Repeat(" ", n))
+			col += n
+			continue
+		}
+		b.WriteRune(r)
+		col += runewidth.RuneWidth(r)
+	}
+	return b.String()
 }
 
 func FitWidth(s string, maxCols int) string {

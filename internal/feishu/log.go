@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -75,8 +76,10 @@ func NewLog() *Log {
 	return &Log{rooms: map[string]*room{}}
 }
 
-// Remember 记下还挂着「停止」的那张卡片。同时可以有多张。进程掉了之后，下次连上再收掉。
-func (l *Log) Remember(id string) {
+// Remember 记下还挂着「停止」的那张卡片，并把当前已生成的正文一起落盘。
+// 正文不落盘的话，进程一重启，closeStale 只能把卡片整块覆盖成一句话，
+// 用户几分钟跑出来的内容照样丢。同时可以有多张卡片。
+func (l *Log) Remember(id, body string) {
 	if l == nil || id == "" {
 		return
 	}
@@ -86,24 +89,59 @@ func (l *Log) Remember(id string) {
 	if path == "" {
 		return
 	}
-	ids := readLive(path)
-	for _, have := range ids {
-		if have == id {
-			return
-		}
+	cards := readLive(path)
+	if _, ok := cards[id]; ok {
+		return
 	}
-	ids = append(ids, id)
-	_ = os.WriteFile(path, []byte(strings.Join(ids, "\n")+"\n"), 0o600)
+	cards[id] = body
+	writeLive(path, cards)
 }
 
-// OpenCards 返回还没收掉的卡片。
+// SetCardBody 更新一张还挂着的卡片的落盘正文。进度每次推进都调一次，
+// 保证进程随时崩溃，重启后 closeStale 也能按最后一次进度追加状态行，
+// 而不是整块覆盖。
+func (l *Log) SetCardBody(id, body string) {
+	if l == nil || id == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	path := livePath(l.path)
+	if path == "" {
+		return
+	}
+	cards := readLive(path)
+	if _, ok := cards[id]; !ok {
+		return
+	}
+	cards[id] = body
+	writeLive(path, cards)
+}
+
+// CardBody 返回一张还挂着的卡片最后一次落盘的正文；没记过或已收掉就是空。
+func (l *Log) CardBody(id string) string {
+	if l == nil || id == "" {
+		return ""
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return readLive(livePath(l.path))[id]
+}
+
+// OpenCards 返回还没收掉的卡片 id。
 func (l *Log) OpenCards() []string {
 	if l == nil {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return readLive(livePath(l.path))
+	cards := readLive(livePath(l.path))
+	ids := make([]string, 0, len(cards))
+	for id := range cards {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // Recall 返回还没收掉的第一张卡片。
@@ -126,17 +164,13 @@ func (l *Log) Release(id string) {
 	if path == "" {
 		return
 	}
-	var keep []string
-	for _, have := range readLive(path) {
-		if have != id {
-			keep = append(keep, have)
-		}
-	}
-	if len(keep) == 0 {
+	cards := readLive(path)
+	delete(cards, id)
+	if len(cards) == 0 {
 		_ = os.Remove(path)
 		return
 	}
-	_ = os.WriteFile(path, []byte(strings.Join(keep, "\n")+"\n"), 0o600)
+	writeLive(path, cards)
 }
 
 // Forget 全部卡片都已经改完，不再补收。
@@ -153,22 +187,45 @@ func (l *Log) Forget() {
 	_ = os.Remove(path)
 }
 
-func readLive(path string) []string {
+// readLive 读还挂着的卡片映射（id -> 正文）。文件不存在或空返回空 map。
+// 兼容旧格式：历史文件是每行一个 id 的纯文本，读进来正文置空。
+func readLive(path string) map[string]string {
 	if path == "" {
 		return nil
 	}
 	buf, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return map[string]string{}
 	}
-	var ids []string
+	cards := map[string]string{}
+	trimmed := strings.TrimSpace(string(buf))
+	if trimmed == "" {
+		return cards
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		_ = json.Unmarshal(buf, &cards)
+		return cards
+	}
 	for _, line := range strings.Split(string(buf), "\n") {
 		line = strings.TrimSpace(line)
 		if line != "" {
-			ids = append(ids, line)
+			cards[line] = ""
 		}
 	}
-	return ids
+	return cards
+}
+
+// writeLive 原子落盘卡片映射。先写临时文件再 rename，避免写一半崩溃留下坏文件。
+func writeLive(path string, cards map[string]string) {
+	buf, err := json.Marshal(cards)
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if os.WriteFile(tmp, buf, 0o600) != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
 func livePath(path string) string {

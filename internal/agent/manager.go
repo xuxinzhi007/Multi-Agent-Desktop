@@ -190,6 +190,12 @@ type Manager struct {
 	externalSkills bool
 	externalMCP    bool
 
+	// cacheMu 保护下面两个「每轮系统提示」的只读缓存：避免每轮 loop 都去读盘。
+	// 键都带 workDir，/new、/compact 切目录后自然换键；内容变化靠 mtime 指纹。
+	cacheMu       sync.Mutex
+	guideCache    map[string]guideCacheEntry
+	skillCatCache map[string]skillCatalogCacheEntry
+
 	// saveMu 串行化本进程的落盘：Create/SetAgent*/Delete 都会 goSave。
 	// SQLite 路径靠事务保护；JSON 回退路径仍靠这把锁避免交错截断。
 	saveMu      sync.Mutex
@@ -211,11 +217,13 @@ type Manager struct {
 
 func NewManager(cfg llm.Config, emit Emitter) *Manager {
 	return &Manager{
-		agents:       make(map[string]*Agent),
-		llmCfg:       cfg,
-		emit:         emit,
-		worktreeMode: "children",
-		loadedCanon:  make(map[string]string),
+		agents:        make(map[string]*Agent),
+		llmCfg:        cfg,
+		emit:          emit,
+		worktreeMode:  "children",
+		loadedCanon:   make(map[string]string),
+		guideCache:    make(map[string]guideCacheEntry),
+		skillCatCache: make(map[string]skillCatalogCacheEntry),
 	}
 }
 

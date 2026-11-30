@@ -263,6 +263,13 @@ type cliModel struct {
 	pendingMode      approval.Mode
 	quitArmed        bool
 	quitArmedAt      time.Time
+	// Windows 控制台粘贴无 bracketed paste，靠按键节奏识别粘贴突发（见 cli_paste_burst.go）
+	pasteBurstChars   int
+	pasteBurstLastKey time.Time
+	pasteBurstEnterAt time.Time
+	crossWriteNotice  string // 别的终端会话正在改的文件（跨进程写意图板）
+	promptTok         int    // 累计输入 token（上游真实用量）
+	cachedTok         int    // 累计命中前缀缓存的输入 token
 }
 
 func newCLIModel(ctx context.Context, mgr *agent.Manager, agentID, cwd string, resume bool, wantModel ...string) *cliModel {
@@ -381,6 +388,15 @@ func (m *cliModel) syncAgentState(a *agent.Agent, banner bool) {
 	for _, msg := range turns {
 		switch msg.Role {
 		case "user":
+			if agent.IsCompactSummaryContent(msg.Content) {
+				// 压缩摘要已注入模型上下文；对话流里折成一行，不全文灌屏。
+				m.cells = append(m.cells, transcriptCell{
+					kind: cellSystem,
+					raw:  fmt.Sprintf("📦 前序上下文已压缩为摘要（%d 字，已注入模型上下文）", len([]rune(msg.Content))),
+					done: true,
+				})
+				continue
+			}
 			m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: msg.Content, done: true})
 		case "assistant":
 			reasoning := msg.Reasoning
@@ -1360,6 +1376,10 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.copyNotice != "" && time.Now().After(m.copyNoticeUntil) {
 			m.copyNotice = ""
 		}
+		if cw := m.crossWriteStatus(); cw != m.crossWriteNotice {
+			m.crossWriteNotice = cw
+			dirty = true
+		}
 		if dirty {
 			m.refreshActiveCells()
 		}
@@ -1417,6 +1437,7 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case clitui.SubmitMsg:
 		line := strings.TrimSpace(m.input.Value())
 		m.input = m.input.PushHistory(line).Reset()
+		m.pasteBurstChars = 0
 		m.suggest = m.suggest.Close()
 		m.layout()
 		return m.submit(line)
@@ -1707,6 +1728,10 @@ func (m *cliModel) onEvent(msg cliMsg) {
 			case "act":
 				m.phase = "tool"
 				m.prepHint = ""
+			}
+			if kind, _ := mp["kind"].(string); kind == "done" {
+				m.promptTok += anyToInt(mp["promptTokens"])
+				m.cachedTok += anyToInt(mp["cachedReadTokens"])
 			}
 		}
 

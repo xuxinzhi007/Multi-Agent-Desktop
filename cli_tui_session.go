@@ -28,15 +28,9 @@ func (m *cliModel) cmdNew(name string) string {
 	if err := applyCLIModel(m.mgr, a.ID, m.wantModel); err != nil {
 		return "会话建了，但模型没设上：" + err.Error()
 	}
-	m.busy = false
-	m.liveIdx = -1
-	m.thinkIdx = -1
-	m.lastAssistantIdx = -1
-	m.liveWorkAt = -1
-	m.tools = nil
-	m.approvals = m.approvals.Clear()
-	m.lastErr = ""
-	m.invalidateBannerCache()
+	// 视图必须真的切到新会话：清掉旧转录、同步状态、重排。
+	// 旧版只改了 m.agentID，界面还停在旧会话，用户以为新会话“丢了”。
+	m.switchToAgent(a)
 	return "新建会话 " + a.Snapshot().Name + "（" + shortPath(m.cwd) + "）  " + a.ID
 }
 

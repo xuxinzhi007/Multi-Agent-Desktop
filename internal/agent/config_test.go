@@ -607,6 +607,7 @@ func TestExtraDirsSurviveRoundTrip(t *testing.T) {
 	}
 	store := filepath.Join(dir, "agents.json")
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	t.Cleanup(m.drainTest)
 	if err := m.SetStore(store); err != nil {
 		t.Fatal(err)
 	}
@@ -690,6 +691,7 @@ func TestPermissionModeSurvivesRestart(t *testing.T) {
 	store := filepath.Join(dir, "agents.json")
 
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	t.Cleanup(m.drainTest)
 	mustSetStore(t, m, store)
 	a := m.Create("a1", "甲", "r")
 	m.SetApprovals(approval.New(func(string, any) {}))
@@ -701,6 +703,7 @@ func TestPermissionModeSurvivesRestart(t *testing.T) {
 
 	// 重新开一份 Manager，模拟重启。
 	m2 := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	t.Cleanup(m2.drainTest)
 	mustSetStore(t, m2, store)
 	m2.SetApprovals(approval.New(func(string, any) {}))
 	m2.RestorePermissions()
@@ -724,6 +727,7 @@ func TestDecideRememberPersistsBashSegments(t *testing.T) {
 	dir := t.TempDir()
 	store := filepath.Join(dir, "agents.json")
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	t.Cleanup(m.drainTest)
 	mustSetStore(t, m, store)
 	m.SetApprovals(approval.New(func(string, any) {}))
 	a := m.Create("a1", "甲", "r")
@@ -767,6 +771,7 @@ func TestDecideRememberPersistsBashSegments(t *testing.T) {
 	}
 
 	m2 := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	t.Cleanup(m2.drainTest)
 	mustSetStore(t, m2, store)
 	m2.SetApprovals(approval.New(func(string, any) {}))
 	m2.RestorePermissions()

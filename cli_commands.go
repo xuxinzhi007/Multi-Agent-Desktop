@@ -549,13 +549,15 @@ func (m *cliModel) onCompactDone(msg cliCompactDoneMsg) {
 		}
 		m.refreshContextStats()
 		var b strings.Builder
-		fmt.Fprintf(&b, "✓ 已压缩上下文：%d 条消息 → 摘要 1 份 + 最近 %d 条原文（模型用时 %s，当前窗口占用 %d%%）\n",
+		fmt.Fprintf(&b, "✓ 已压缩：%d 条 → 摘要 + 最近 %d 条原文（%s，窗口 %d%%）",
 			msg.res.Before, msg.res.After-1, humanDuration(msg.took), m.ctxStats.Percent)
 		if msg.res.Backup != "" {
-			fmt.Fprintf(&b, "压缩前的完整记录已另存：%s\n", msg.res.Backup)
+			fmt.Fprintf(&b, "\n完整记录已备份：%s", filepath.Base(msg.res.Backup))
 		}
-		b.WriteString("摘要全文（之后模型就靠它接着做，写漏了可以直接告诉它补上）：\n")
-		b.WriteString(msg.res.Summary)
+		// 摘要已注入上下文供模型接续，不在对话流里全文灌屏（原来整份摘要刷一屏噪音）。
+		if n := len([]rune(strings.TrimSpace(msg.res.Summary))); n > 0 {
+			fmt.Fprintf(&b, "\n摘要 %d 字已注入上下文；写漏了直接告诉模型补上。", n)
+		}
 		m.pushSystem(b.String())
 	}
 	m.refreshContextStats()

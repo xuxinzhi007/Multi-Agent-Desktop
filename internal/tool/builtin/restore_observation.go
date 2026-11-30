@@ -35,7 +35,7 @@ func (*RestoreObservation) Schema() json.RawMessage {
         "properties": {
             "call_id": {"type": "string", "description": "占位符里给出的 call_id"},
             "offset": {"type": "integer", "minimum": 0, "description": "从第几行开始（0 起）"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 400, "description": "最多返回多少行，默认 200"}
+            "limit": {"type": "integer", "minimum": 1, "maximum": 4000, "description": "最多返回多少行，默认 2000（一次拿回当初一次读取的量，避免多次往返）"}
         },
         "required": ["call_id"],
         "additionalProperties": false
@@ -74,10 +74,10 @@ func (r *RestoreObservation) Execute(ctx context.Context, raw json.RawMessage) t
 	}
 	limit := in.Limit
 	if limit <= 0 {
-		limit = 200 // 默认 200 行：够看清报错上下文，又不至于整段灌回来
+		limit = 2000 // 默认 2000：与 read_file 默认上限对齐，一次还原一次读取的量。
 	}
-	if limit > 400 {
-		limit = 400
+	if limit > 4000 {
+		limit = 4000
 	}
 	end := start + limit
 	if end > len(lines) {

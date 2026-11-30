@@ -255,10 +255,6 @@ func (j summaryJob) run(ctx context.Context, previous string, msgs []llm.Message
 	if len(chunks) == 0 {
 		return "", errors.New("没有可以摘要的内容")
 	}
-	if len(chunks) > 2 {
-		older := clipTokens(strings.Join(chunks[:len(chunks)-1], "\n\n"), j.chunkTokens)
-		chunks = []string{older, chunks[len(chunks)-1]}
-	}
 	summary := strings.TrimSpace(previous)
 	for i, chunk := range chunks {
 		noteCompactStep(ctx, i+1, len(chunks), 0)
@@ -428,6 +424,12 @@ func clipTokens(s string, max int) string {
 
 func isCompactSummary(msg llm.Message) bool {
 	return msg.Role == "user" && strings.HasPrefix(strings.TrimSpace(msg.Content), compactMark)
+}
+
+// IsCompactSummaryContent 报告一段内容是否是压缩摘要消息。
+// CLI 用它把摘要折叠成一行提示，而不是全文灌屏。
+func IsCompactSummaryContent(content string) bool {
+	return strings.HasPrefix(strings.TrimSpace(content), compactMark)
 }
 
 func compactSummaryText(msg llm.Message) string {

@@ -64,6 +64,10 @@ type API struct {
 	// 图片下载结果缓存一小会儿，避免界面反复轮询重复下载。
 	mediaMu sync.Mutex
 	media   map[string]mediaBlob
+	// 跨进程会话刷新去抖：桌面与 CLI 共用 sessions.db，别的进程新建的
+	// 会话要刷新才进得了本进程名单；每次 ListAgents 都读库太重，限频。
+	agentRefreshMu sync.Mutex
+	agentRefreshAt time.Time
 	// feishuPick 记每个飞书会话上次由哪个 agent 处理。
 	// 连发消息时复用同一个执行体，否则历史会散在不同 agent 上，用户看到的就是接不上。
 	feishuPick struct {

@@ -22,7 +22,7 @@ var authHost = "https://accounts.feishu.cn"
 var UserScopes = []string{
 	"offline_access",
 	"im:message",
-	"im:message:send_as_user",
+	"im:message.send_as_user",
 	"im:message:readonly",
 	"im:chat:read",
 	"im:chat.members:read",

@@ -187,3 +187,22 @@ func TestTSNativeStepsUsesLightPackageVerify(t *testing.T) {
 		t.Fatalf("已跑 scripts.verify 时不应再重复 npm test：%v", cmds)
 	}
 }
+
+// build 也要按改动收窄：改一个子包不该冷缓存重编整个模块（用户报一行改动 verify 1m+）。
+func TestGoVerifyStepsBuildScopedToChange(t *testing.T) {
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-q")
+	runGit(t, dir, "config", "user.email", "t@example.com")
+	runGit(t, dir, "config", "user.name", "t")
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module m\n\ngo 1.21\n"), 0o644)
+	os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
+	os.WriteFile(filepath.Join(dir, "sub", "a.go"), []byte("package sub\n"), 0o644)
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-qm", "init")
+	os.WriteFile(filepath.Join(dir, "sub", "a.go"), []byte("package sub\n\nvar X = 1\n"), 0o644)
+
+	steps := goVerifySteps(dir)
+	if len(steps) == 0 || steps[0].Command != "go build ./sub" {
+		t.Fatalf("build 应收窄到改动包 ./sub，got %+v", steps)
+	}
+}

@@ -40,6 +40,9 @@ func (*ApplyPatch) Description() string {
 	return "Apply a batch of file changes in one call: add new files, update existing files via a unique " +
 		"context anchor (oldText -> newText), or delete files. The whole batch is validated before anything " +
 		"is written; a missing or ambiguous anchor rejects the batch without modifying files. " +
+		"Several separate edits to the SAME file go in ONE entry via edits[] (applied in order, each anchor " +
+		"unique at its step) — do not split them across calls and do not wrap distant regions in one giant anchor. " +
+		"Entries for DIFFERENT files may be issued as parallel tool calls. " +
 		"An anchor that differs from the file only in line endings, trailing whitespace or one uniform " +
 		"indentation shift still applies when that match is unique; the result names the files where this happened."
 }
@@ -56,8 +59,9 @@ func (*ApplyPatch) Schema() json.RawMessage {
 						"path": {"type": "string"},
 						"op": {"type": "string", "enum": ["add", "update", "delete"]},
 						"content": {"type": "string", "description": "Full file content for op=add."},
-						"oldText": {"type": "string", "description": "Unique context anchor for op=update."},
-						"newText": {"type": "string", "description": "Replacement for op=update."},
+						"oldText": {"type": "string", "description": "Unique context anchor for op=update (single edit)."},
+						"newText": {"type": "string", "description": "Replacement for op=update (single edit)."},
+						"edits": {"type": "array", "description": "Multiple separate edits to this file, applied in order. Use instead of oldText/newText when the file needs several non-contiguous changes.", "items": {"type": "object", "properties": {"oldText": {"type": "string"}, "newText": {"type": "string"}}, "required": ["oldText", "newText"], "additionalProperties": false}},
 						"ifVersion": {"type": "string", "description": "read_file 返回的该文件 file version；给出时会被校验，防止覆盖别人在你读过之后的改动"}
 					},
 					"required": ["path", "op"],
@@ -71,12 +75,28 @@ func (*ApplyPatch) Schema() json.RawMessage {
 }
 
 type patchEntry struct {
-	Path      string `json:"path"`
-	Op        string `json:"op"`
-	Content   string `json:"content"`
-	OldText   string `json:"oldText"`
-	NewText   string `json:"newText"`
-	IfVersion string `json:"ifVersion"`
+	Path      string      `json:"path"`
+	Op        string      `json:"op"`
+	Content   string      `json:"content"`
+	OldText   string      `json:"oldText"`
+	NewText   string      `json:"newText"`
+	Edits     []patchEdit `json:"edits"`
+	IfVersion string      `json:"ifVersion"`
+}
+
+// patchEdit 是同一文件里的一处独立改动。多处不连续改动合进一个条目，
+// 按顺序应用：后一条锚点在前一条改完的内容里找。整批仍然先验后写。
+type patchEdit struct {
+	OldText string `json:"oldText"`
+	NewText string `json:"newText"`
+}
+
+// editList 统一单锚点（oldText/newText）与多锚点（edits）两种写法。
+func (e patchEntry) editList() []patchEdit {
+	if len(e.Edits) > 0 {
+		return e.Edits
+	}
+	return []patchEdit{{OldText: e.OldText, NewText: e.NewText}}
 }
 
 // patchItem 是一条已经校验通过、算好前后全文的计划条目。
@@ -144,11 +164,20 @@ func (a *ApplyPatch) plan(raw json.RawMessage) ([]patchItem, error) {
 			item.After = e.Content
 
 		case patchOpUpdate:
-			if strings.TrimSpace(e.OldText) == "" {
-				return nil, fmt.Errorf("%s: update requires a non-empty oldText anchor", rel)
+			if len(e.Edits) > 0 && (e.OldText != "" || e.NewText != "") {
+				return nil, fmt.Errorf("%s: use either edits or oldText/newText, not both", rel)
 			}
-			if e.OldText == e.NewText {
-				return nil, fmt.Errorf("%s: oldText and newText are identical; nothing to do", rel)
+			edits := e.editList()
+			for j, ed := range edits {
+				if strings.TrimSpace(ed.OldText) == "" {
+					if len(edits) == 1 {
+						return nil, fmt.Errorf("%s: update requires a non-empty oldText anchor", rel)
+					}
+					return nil, fmt.Errorf("%s: edits[%d] requires a non-empty oldText anchor", rel, j)
+				}
+				if ed.OldText == ed.NewText {
+					return nil, fmt.Errorf("%s: oldText and newText are identical; nothing to do (edits[%d])", rel, j)
+				}
 			}
 			if _, err := writeGuardScoped(a.Scope, abs, e.IfVersion); err != nil {
 				return nil, relGuardError(rel, abs, err)
@@ -161,23 +190,35 @@ func (a *ApplyPatch) plan(raw json.RawMessage) ([]patchItem, error) {
 				return nil, fmt.Errorf("%s: cannot read: %v", rel, err)
 			}
 			before := string(src)
-			hit, miss := locateAnchor(before, e.OldText, e.NewText)
-			switch {
-			case miss == nil:
-			case miss.Count == 0:
-				return nil, fmt.Errorf(
-					"%s: anchor (oldText) not found. Read the file again and copy the exact text, "+
-						"including whitespace and indentation.%s", rel, nearbyExcerpt(before, e.OldText, 5))
-			case miss.Tier == tierExact:
-				return nil, fmt.Errorf(
-					"%s: anchor appears %d times; it must be unique. Include more surrounding context to disambiguate.",
-					rel, miss.Count)
-			default:
-				return nil, fmt.Errorf("%s: %s", rel, miss.ambiguity("anchor (oldText)"))
+			cur := before
+			var worst anchorHit
+			for j, ed := range edits {
+				label := "anchor (oldText)"
+				if len(edits) > 1 {
+					label = fmt.Sprintf("edits[%d].oldText", j)
+				}
+				hit, miss := locateAnchor(cur, ed.OldText, ed.NewText)
+				switch {
+				case miss == nil:
+				case miss.Count == 0:
+					return nil, fmt.Errorf(
+						"%s: %s not found. Read the file again and copy the exact text, "+
+							"including whitespace and indentation.%s", rel, label, nearbyExcerpt(cur, ed.OldText, 5))
+				case miss.Tier == tierExact:
+					return nil, fmt.Errorf(
+						"%s: %s appears %d times; it must be unique. Include more surrounding context to disambiguate.",
+						rel, label, miss.Count)
+				default:
+					return nil, fmt.Errorf("%s: %s", rel, miss.ambiguity(label))
+				}
+				cur = hit.apply(cur)
+				if hit.Tier > worst.Tier {
+					worst = hit
+				}
 			}
 			item.Before = before
-			item.After = hit.apply(before)
-			item.Hit = hit
+			item.After = cur
+			item.Hit = worst
 
 		case patchOpDelete:
 			// 先确认文件在，再校验版本：否则"文件不存在"会被报成一个 stat 错误，

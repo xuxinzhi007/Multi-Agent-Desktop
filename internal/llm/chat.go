@@ -302,6 +302,12 @@ func (c *ChatModel) postChat(ctx context.Context, msgs []Message, tools []tool.S
 		req["stream"] = true
 	}
 	applyThinking(req, c.cfg)
+	// OpenAI/DeepSeek 兼容端点的服务端前缀缓存键：同一个会话稳定复用 runID，
+	// 上游按「前缀字节」命中缓存，避免每轮都从 0 重新预填充。只有 loop 路径
+	// 会填 cfg.SessionKey（见 prepareNativeLoop），普通聊天调用保持不加该字段。
+	if c.cfg.SessionKey != "" {
+		req["prompt_cache_key"] = c.cfg.SessionKey
+	}
 	if len(tools) > 0 {
 		wt := make([]wireTool, 0, len(tools))
 		for _, s := range tools {

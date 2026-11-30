@@ -115,10 +115,13 @@ func goTestStep(workDir string) (verifyStep, bool) {
 	if len(pkgs) == 0 {
 		return verifyStep{}, false
 	}
-	args := append([]string{"go", "test"}, pkgs...)
+	// -vet=off：vet 已由独立步骤全仓跑过，go test 默认再跑一遍 vet 子集是重复劳动，
+	// 还会把存量 vet 告警变成测试步骤的「[build failed]」，让归因无从下手。
+	args := append([]string{"go", "test", "-vet=off"}, pkgs...)
 	return verifyStep{
 		Kind:    "go",
-		Command: "go test " + strings.Join(pkgs, " "),
+		Check:   "test",
+		Command: "go test -vet=off " + strings.Join(pkgs, " "),
 		Direct:  args,
 	}, true
 }

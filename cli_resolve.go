@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/llm"
 )
 
@@ -443,4 +444,19 @@ func applyCLIModel(mgr *agent.Manager, id, want string) error {
 		return err
 	}
 	return mgr.SetAgentLLM(id, cfg)
+}
+
+// applyCLIPermission 把 CLI 传入的审批档（--permission）落到刚建好的会话上。
+// 空串不动作；非法值经 approval.ParseMode 回落 auto，与 ModeOf 的默认一致。
+func applyCLIPermission(mgr *agent.Manager, id, want string) error {
+	want = strings.TrimSpace(want)
+	if want == "" || mgr == nil || id == "" {
+		return nil
+	}
+	m := approval.ParseMode(want)
+	if m == approval.ModeAuto && !strings.EqualFold(want, "auto") {
+		return fmt.Errorf("未知权限档 %q（可选：ask / auto / full / readonly / plan）", want)
+	}
+	mgr.SetPermissionMode(id, string(m))
+	return nil
 }

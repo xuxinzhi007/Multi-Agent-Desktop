@@ -112,6 +112,18 @@ type State struct {
 	SummaryCovered int `json:"summaryCovered,omitempty"`
 	// SummaryAtIter 是产出当前摘要时的迭代号。0 表示从未摘要过。
 	SummaryAtIter int `json:"summaryAtIter,omitempty"`
+	// MaskCutoff / MaskTokens 是工具输出折叠的跨轮水位（绝对下标 + 该边界对应的
+	// 原文 token 量）。只有「应折叠区」token 增长超过 MaskWaterlineTokenStep 才把
+	// 边界往前推，否则沿用上次边界，让较早的工具输出历史逐字节稳定、服务端前缀
+	// 缓存持续命中。下标相对 Messages；SummaryCovered 推进后，落进摘要里的部分
+	// 自然不再参与折叠。
+	MaskCutoff int `json:"maskCutoff,omitempty"`
+	MaskTokens int `json:"maskTokens,omitempty"`
+	// 本运行累计的真实 token 用量（只搬上游响应里的数字，不估算）。
+	// CachedReadTokens 是命中服务端前缀缓存的输入 token：前缀缓存是否
+	// 真的生效，看这个数，而不是靠感觉。
+	PromptTokens     int `json:"promptTokens,omitempty"`
+	CachedReadTokens int `json:"cachedReadTokens,omitempty"`
 }
 
 // Model 是循环依赖的模型能力。
@@ -195,7 +207,13 @@ type Runner struct {
 	Emitter Emitter
 
 	// System 是系统提示。循环每轮都会把它作为第一条消息。
+	// 这里只放跨轮不变的静态前缀；本轮才会变的注入（笔记命中、技能清单、
+	// 项目规范、权限模式、渠道提示等）放进 SystemTail，保证 message 0 的前缀
+	// 跨轮逐字节稳定，服务端前缀缓存（prompt_cache_key）才能持续命中。
 	System string
+	// SystemTail 是排在历史之后的动态系统提示（每条作为一条 system 消息）。
+	// 它不进入 State.Messages、不落盘：只在每轮 context() 组装请求时临时追加。
+	SystemTail []llm.Message
 	// Sync 在每次检查点把当前完整消息拷出去。会话落盘用它，避免只在整轮结束时才写。
 	Sync func([]llm.Message)
 	// Steer 在每次问模型之前取出后到的用户消息，插进这一轮，而不是等整轮结束。
@@ -421,6 +439,11 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 				ToolCalls: toLLMCalls(turn.Calls),
 				Timestamp: time.Now().Unix(),
 			})
+		}
+		// 累计上游真实用量：前缀缓存命中数随状态落盘，供界面展示「缓存真的生效」。
+		if !turn.Usage.Unknown {
+			st.PromptTokens += turn.Usage.PromptTokens
+			st.CachedReadTokens += turn.Usage.CachedReadTokens
 		}
 
 		// ── 6. 没有工具调用 = 检查治理门禁后再决定是否结束
@@ -697,6 +720,55 @@ func (st *State) covered() int {
 	return st.SummaryCovered
 }
 
+// foldLive 折叠 live 里的较早工具输出，跨轮水位存在 State 上。
+//
+// 纯 maskObservations 每轮都按「最近 MaskWindowTurns 轮」取边界，新来一轮工具调用
+// 边界就往前滑一格，较早的 tool 原文变成占位符——历史内容每轮都在变，服务端前缀
+// 缓存（prompt_cache_key）持续 miss。这里改成：只有「应折叠区」token 增长超过
+// MaskWaterlineTokenStep 才推进一次边界，其余轮次沿用上次边界，历史字节稳定。
+//
+// covered 是 live 相对 State.Messages 的起点（=st.covered()）；boundary 用绝对下标，
+// 压缩推进分界点后落进摘要里的部分自然退出折叠区。
+func (r *Runner) foldLive(st *State, covered int, live []llm.Message) []llm.Message {
+	if r.ObservDir == "" || len(live) == 0 {
+		return live
+	}
+	_, turnIndex := toolTurnIndex(live)
+	if len(turnIndex) <= MaskWindowTurns {
+		return live
+	}
+	// 天然边界：保留最近 MaskWindowTurns 轮原文，更早的才可折（绝对下标）。
+	natural := covered + turnIndex[len(turnIndex)-MaskWindowTurns]
+	tokens := foldableTokens(live, covered, natural)
+
+	cutoff := st.MaskCutoff
+	switch {
+	case cutoff == 0:
+		// 首次折叠：立即按天然边界推进。
+		cutoff = natural
+		st.MaskCutoff = natural
+		st.MaskTokens = tokens
+	case tokens < st.MaskTokens+MaskWaterlineTokenStep:
+		// 增长没到阈值：沿用上次边界（边界只会前进，不会后退）。
+		if cutoff > natural {
+			cutoff = natural
+		}
+	default:
+		// 到阈值：推进边界。
+		cutoff = natural
+		st.MaskCutoff = natural
+		st.MaskTokens = tokens
+	}
+	if cutoff <= covered {
+		return live
+	}
+	refCutoff := 0
+	if len(turnIndex) > ReferenceWindowTurns {
+		refCutoff = turnIndex[len(turnIndex)-ReferenceWindowTurns]
+	}
+	return foldToolOutputs(live, cutoff-covered, refCutoff, r.ObservDir)
+}
+
 // context 组装这一轮送给模型的消息：系统提示 + 摘要（压过才有）+ 分界点之后的历史。
 //
 // 系统提示每次重新放，而不是只在第一条：模型在长对话里
@@ -711,7 +783,10 @@ func (r *Runner) context(st *State) []llm.Message {
 	if covered > 0 {
 		out = append(out, llm.Message{Role: "system", Content: summaryNote + st.Summary})
 	}
-	out = append(out, llm.WithoutRuntimeErrors(maskObservations(live, MaskWindowTurns, r.ObservDir))...)
+	out = append(out, llm.WithoutRuntimeErrors(r.foldLive(st, covered, live))...)
+	// 动态段放在历史之后，而不是拼进 message 0：这样历史前缀（system + 摘要 +
+	// 更早的对话）跨轮稳定，只有最后的用户消息和这段动态注入会变。
+	out = append(out, r.SystemTail...)
 	return out
 }
 
@@ -756,8 +831,13 @@ func (r *Runner) fit(st *State, budget int) []llm.Message {
 // tried 表示真的去问了模型；ok 表示推成了。没推成时状态不变。
 func (r *Runner) advanceSummary(st *State, budget, used int) (tried, ok bool) {
 	sys := 0
-	if r.System != "" {
-		sys = llm.EstMessages([]llm.Message{{Role: "system", Content: r.System}})
+	if r.System != "" || len(r.SystemTail) > 0 {
+		base := make([]llm.Message, 0, len(r.SystemTail)+1)
+		if r.System != "" {
+			base = append(base, llm.Message{Role: "system", Content: r.System})
+		}
+		base = append(base, r.SystemTail...)
+		sys = llm.EstMessages(base)
 	}
 	room := budget - sys
 	if room <= 0 {
@@ -775,7 +855,7 @@ func (r *Runner) advanceSummary(st *State, budget, used int) (tried, ok bool) {
 	live := st.Messages[covered:]
 	// 按「真正会发出去的样子」量尾巴：较早的工具输出发出去时是折叠过的，
 	// 拿原文量会把尾巴算得过大、收走太多。折叠不改条数，下标仍然对得上。
-	cut := llm.TailStart(maskObservations(live, MaskWindowTurns, r.ObservDir), tailKeepBudget(room))
+	cut := llm.TailStart(llm.WithoutRuntimeErrors(r.foldLive(st, covered, live)), tailKeepBudget(room))
 	if cut <= 0 {
 		return false, false
 	}

@@ -84,8 +84,8 @@ func messageCount(t *testing.T, mgr *agent.Manager, id string) int {
 
 const fakeSummary = "## 用户的要求\n把压缩改成真的问模型\n## 当前进度和下一步\n最后一行：接着跑完整测试"
 
-// /compact 是一次真实的模型调用：在后台跑，界面不卡，跑完显示摘要全文。
-func TestCLICompactAsksModelInBackgroundAndShowsWholeSummary(t *testing.T) {
+// /compact 是一次真实的模型调用：在后台跑，界面不卡，跑完给简洁通知（摘要注入上下文，不全文灌屏）。
+func TestCLICompactAsksModelInBackgroundAndShowsConciseNotice(t *testing.T) {
 	url, calls := summaryServer(t, http.StatusOK, fakeSummary, nil)
 	m, mgr, before := compactTestModel(t, url)
 
@@ -120,16 +120,20 @@ func TestCLICompactAsksModelInBackgroundAndShowsWholeSummary(t *testing.T) {
 		t.Fatal("压缩完了还显示忙碌")
 	}
 	out := m.plainTranscript()
-	for _, want := range []string{"已压缩上下文", "把压缩改成真的问模型", "最后一行：接着跑完整测试"} {
+	for _, want := range []string{"已压缩", "已注入上下文"} {
 		if !strings.Contains(out, want) {
-			t.Fatalf("结果里缺 %q（摘要要显示全文，不是只有第一行）：\n%s", want, out)
+			t.Fatalf("结果里缺 %q：\n%s", want, out)
 		}
+	}
+	// 摘要全文不该再灌屏（用户报“压缩完输出这么多”）。
+	if strings.Contains(out, "最后一行：接着跑完整测试") {
+		t.Fatalf("摘要全文不应再刷进对话流：\n%s", out)
 	}
 	after := messageCount(t, mgr, m.agentID)
 	if after >= before {
 		t.Fatalf("历史没有变短：%d → %d", before, after)
 	}
-	if !strings.Contains(out, fmt.Sprintf("%d 条消息", before)) {
+	if !strings.Contains(out, fmt.Sprintf("%d 条", before)) {
 		t.Fatalf("没有报压缩前的条数 %d：\n%s", before, out)
 	}
 }

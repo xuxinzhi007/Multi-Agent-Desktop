@@ -74,6 +74,7 @@ func TestLegacyArchiveExtraDirsLoads(t *testing.T) {
 	}
 
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	t.Cleanup(m.drainTest)
 	if err := m.SetStore(store); err != nil {
 		t.Fatal(err)
 	}

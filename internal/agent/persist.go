@@ -220,6 +220,25 @@ func (m *Manager) Load() error {
 	return nil
 }
 
+// RefreshFromStore 把别的进程（如另一个终端的 CLI）新建并已落盘的会话
+// 补进本进程的内存名单。Load 本身幂等：已在内存的 ID 不动，只补新的。
+// 桌面与 CLI 共用 sessions.db，但各自内存名单独立——不刷新就看不见对方新建的会话。
+func (m *Manager) RefreshFromStore() int {
+	m.mu.RLock()
+	store := m.store
+	m.mu.RUnlock()
+	if store == "" {
+		return 0
+	}
+	before := len(m.List())
+	_ = m.Load()
+	after := len(m.List())
+	if after > before {
+		return after - before
+	}
+	return 0
+}
+
 // readPersisted 在已持有 saveMu 时读取当前生效的存档。
 func (m *Manager) readPersisted(store string) ([]*Agent, error) {
 	m.mu.RLock()
