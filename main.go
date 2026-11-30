@@ -1630,6 +1630,14 @@ func (r planRunner) Run(ctx context.Context, task *scheduler.Task) error {
 
 func main() {
 	cli := parseCLI(os.Args[0], os.Args[1:])
+	// 带了 CLI 专属参数却没 -headless：旧行为是默默进 GUI、挂着不输出，
+	// 看起来就是假死。直接报参数错比让人等四十秒好。
+	if flag, ok := LooksLikeCLIInvocation(cli, os.Args[1:]); ok {
+		fmt.Fprintf(os.Stderr, "参数 %s 只在命令行模式有效，但没给 -headless。\n", flag)
+		fmt.Fprintf(os.Stderr, "你是想跑：multi-agent-desktop -headless %s\n", strings.Join(os.Args[1:], " "))
+		fmt.Fprintf(os.Stderr, "用 npm run cli 时已自带 -headless，见 npm run cli -- -h。\n")
+		os.Exit(2)
+	}
 	if cli.Help {
 		fmt.Print(cliUsage)
 		return

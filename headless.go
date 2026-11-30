@@ -61,6 +61,26 @@ func parseCLI(argv0 string, args []string) cliArgs {
 	return c
 }
 
+// cliOnlyFlags 是只在 CLI 模式里有意义的参数。
+// 带了这些却没 -headless 时，旧行为是默默进桌面 GUI、挂在 runloop 上、
+// 四十秒没有任何输出——表现为「假死」，分不清是卡了还是没反应。
+var cliOnlyFlags = []string{"-p", "--prompt", "-agent", "--agent", "-resume", "--resume", "-o", "--output-format"}
+
+// LooksLikeCLIInvocation 判断这组参数看起来是不是想跑 CLI，但漏了 -headless。
+func LooksLikeCLIInvocation(c cliArgs, args []string) (string, bool) {
+	if c.Headless {
+		return "", false
+	}
+	for _, a := range args {
+		for _, f := range cliOnlyFlags {
+			if a == f || strings.HasPrefix(a, f+"=") {
+				return f, true
+			}
+		}
+	}
+	return "", false
+}
+
 func isMadCommand(argv0 string) bool {
 	base := strings.ToLower(filepath.Base(argv0))
 	base = strings.TrimSuffix(base, ".exe")

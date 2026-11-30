@@ -210,8 +210,39 @@ func IsReadOnly(command string) bool {
 	if cmd == "" {
 		return false
 	}
-	// 换行也算串联多条命令。
-	flat := strings.Join(strings.Fields(strings.ReplaceAll(cmd, "\n", " ; ")), " ")
+	// && 和 ; 是「依次执行」：逐段判定，全段只读才算只读。
+	// 长任务里模型天然爱写 `ls && git status`，整条否定会白拒掉一半的无害命令。
+	//
+	// 管道与重定向不逐段拆：| 后面的命令可能吃前面输出做写入，
+	// `cat a | tee b` 拆开看每段都不像写，合起来却是写文件。
+	for _, seg := range splitAndOr(cmd) {
+		if !isSingleReadOnly(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// splitAndOr 只按 && 与 ; 拆段，不碰管道。
+func splitAndOr(cmd string) []string {
+	parts := strings.Split(strings.ReplaceAll(cmd, "\n", " ; "), ";")
+	var out []string
+	for _, p := range parts {
+		for _, q := range strings.Split(p, "&&") {
+			if t := strings.TrimSpace(q); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	return out
+}
+
+// isSingleReadOnly 判定一段不带串联符号的命令。
+func isSingleReadOnly(command string) bool {
+	flat := strings.Join(strings.Fields(command), " ")
+	if flat == "" {
+		return false
+	}
 	for _, tok := range shellRewriteTokens {
 		if strings.Contains(flat, tok) {
 			return false

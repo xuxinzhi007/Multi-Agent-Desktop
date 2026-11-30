@@ -193,7 +193,10 @@ func TestVerifyInferScope(t *testing.T) {
 		pkgJSON bool
 		want    string
 	}{
-		{"neither falls back to go", false, false, "go"},
+		// 两种标记都没有时不再回落 go：回落会让 go build ./... 报
+		// “does not contain main module” 而直接失败，表现为「改了代码却永远验证不了」。
+		// 现在返回 none，由 plan 报一句人话。
+		{"neither returns none", false, false, "none"},
 		{"go only", true, false, "go"},
 		{"ts only", false, true, "ts"},
 		{"both", true, true, "both"},

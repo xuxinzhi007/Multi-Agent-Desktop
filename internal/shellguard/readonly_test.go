@@ -86,3 +86,41 @@ func TestIsReadOnlyEmpty(t *testing.T) {
 		t.Error("纯空白不该判为只读")
 	}
 }
+
+// && 与 ; 串联时逐段判定：全段只读才放行。
+// 长任务里模型常写 `ls && git status`，整条否定会白拒掉无害命令。
+func TestIsReadOnlySplitsAndOrChains(t *testing.T) {
+	ok := []string{
+		"ls && git status",
+		"git status; git log --oneline -3",
+		"ls -la && grep -rn foo . && cat go.mod",
+		"find . -name '*.go' ; wc -l main.go",
+	}
+	for _, c := range ok {
+		if !IsReadOnly(c) {
+			t.Errorf("全段只读应当放行：%q", c)
+		}
+	}
+
+	bad := []string{
+		"ls && rm -rf x",
+		"git status; echo hi > out.txt",
+		"ls && cat a | tee b",
+		"cat go.mod && mv a b",
+	}
+	for _, c := range bad {
+		if IsReadOnly(c) {
+			t.Errorf("有一段会写就不该放行：%q", c)
+		}
+	}
+}
+
+// 管道不逐段拆：每段单看都不像写，合起来可能是写文件。
+func TestIsReadOnlyDoesNotSplitPipes(t *testing.T) {
+	if IsReadOnly("cat a | tee b") {
+		t.Error("管道后接 tee 是写，不该放行")
+	}
+	if IsReadOnly("grep x . | xargs rm") {
+		t.Error("管道后接 xargs rm 是写，不该放行")
+	}
+}
