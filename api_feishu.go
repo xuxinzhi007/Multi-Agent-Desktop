@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo"
 
 	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/channel"
 	"multi-agent-desktop/internal/config"
 	"multi-agent-desktop/internal/feishu"
@@ -28,6 +29,73 @@ func (s *API) feishuRoster() []feishu.Named {
 	for _, a := range list {
 		sn := a.Snapshot()
 		out = append(out, feishu.Named{ID: sn.ID, Name: sn.Name, Status: string(sn.Status)})
+	}
+	return out
+}
+
+// feishuMode 读会话当前的审批档。
+func (s *API) feishuMode(agentID string) string {
+	if s.mgr == nil || s.mgr.Approvals() == nil {
+		return ""
+	}
+	return string(s.mgr.Approvals().ModeOf(agentID))
+}
+
+// feishuSetMode 改审批档。飞书没有选择器，只收全名：
+// 序号一旦对应错，就是给了比用户预期更宽的权限。
+func (s *API) feishuSetMode(agentID, mode string) (bool, string) {
+	if s.mgr == nil || s.mgr.Approvals() == nil {
+		return false, ""
+	}
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	var next approval.Mode
+	switch mode {
+	case string(approval.ModeAsk):
+		next = approval.ModeAsk
+	case string(approval.ModeAuto):
+		next = approval.ModeAuto
+	case string(approval.ModeFull):
+		next = approval.ModeFull
+	case string(approval.ModeReadOnly):
+		next = approval.ModeReadOnly
+	case string(approval.ModePlan):
+		next = approval.ModePlan
+	default:
+		return false, ""
+	}
+	s.mgr.Approvals().SetMode(agentID, next)
+	return true, string(next)
+}
+
+// feishuContext 回一行上下文占用。
+func (s *API) feishuContext(agentID string) string {
+	if s.mgr == nil {
+		return "现在读不到上下文占用。"
+	}
+	a, ok := s.mgr.Get(agentID)
+	if !ok {
+		return "这个会话已经不在了。"
+	}
+	st := s.mgr.EstimateContextUsage(agentID, a.EffectiveWorkDir(s.mgr))
+	if st.WindowLimitTok <= 0 {
+		return fmt.Sprintf("消息 %d 条，约 %d tok", st.SentMessages, st.EstimatedTok)
+	}
+	return fmt.Sprintf("上下文 %d/%d tok（%d%%），本轮发给模型 %d 条（共 %d 条）",
+		st.EstimatedTok, st.WindowLimitTok, st.Percent, st.SentMessages, st.Messages)
+}
+
+// feishuChildren 列出这个会话派出的子会话。
+// 飞书里没有侧边栏，子任务是在跑还是卡住只能靠这个回答。
+func (s *API) feishuChildren(agentID string) []feishu.Named {
+	if s.mgr == nil {
+		return nil
+	}
+	var out []feishu.Named
+	for _, a := range s.mgr.List() {
+		sn := a.Snapshot()
+		if sn.ParentID == agentID {
+			out = append(out, feishu.Named{ID: sn.ID, Name: sn.Name, Status: string(sn.Status)})
+		}
 	}
 	return out
 }

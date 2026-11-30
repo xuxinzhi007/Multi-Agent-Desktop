@@ -41,8 +41,13 @@ type Theme struct {
 	DiffAdd   lipgloss.Style
 	DiffDel   lipgloss.Style
 	DiffHunk  lipgloss.Style
-	StatusBg  lipgloss.Style
-	Badge     lipgloss.Style
+	// DiffAddBg / DiffDelBg 是整行背景色。只给前景色时，一整屏 + 号看起来
+	// 就是一片跳动的高亮，分不清哪些是一行、哪些是代码本来的加号。
+	DiffAddBg  lipgloss.Style
+	DiffDelBg  lipgloss.Style
+	DiffLineNo lipgloss.Style
+	StatusBg   lipgloss.Style
+	Badge      lipgloss.Style
 }
 
 func DefaultTheme() Theme {
@@ -55,39 +60,45 @@ func DefaultTheme() Theme {
 	border := lipgloss.AdaptiveColor{Light: "#CBD5E1", Dark: "#475569"}
 	fg := lipgloss.AdaptiveColor{Light: "#0F172A", Dark: "#E2E8F0"}
 	codeBg := lipgloss.AdaptiveColor{Light: "#F1F5F9", Dark: "#1E293B"}
+	// 背景色要够淡：终端里背景块一重，文字反而看不清，而且和选中态撞色。
+	addBg := lipgloss.AdaptiveColor{Light: "#DCFCE7", Dark: "#0F2E1F"}
+	delBg := lipgloss.AdaptiveColor{Light: "#FFE4E6", Dark: "#3B1219"}
 
 	return Theme{
-		UserBar:   lipgloss.NewStyle().Foreground(cyan),
-		UserRole:  lipgloss.NewStyle().Foreground(cyan).Bold(true),
-		AgentBar:  lipgloss.NewStyle().Foreground(violet),
-		AgentRole: lipgloss.NewStyle().Foreground(violet).Bold(true),
-		ThinkBar:  lipgloss.NewStyle().Foreground(slate),
-		ThinkText: lipgloss.NewStyle().Foreground(slate).Italic(true),
-		ToolBar:   lipgloss.NewStyle().Foreground(amber),
-		ToolName:  lipgloss.NewStyle().Foreground(fg).Bold(true),
-		Ok:        lipgloss.NewStyle().Foreground(emerald).Bold(true),
-		Err:       lipgloss.NewStyle().Foreground(rose).Bold(true),
-		Warn:      lipgloss.NewStyle().Foreground(amber).Bold(true),
-		Accent:    lipgloss.NewStyle().Foreground(cyan),
-		Text:      lipgloss.NewStyle().Foreground(fg),
-		Muted:     lipgloss.NewStyle().Foreground(slate),
-		Border:    lipgloss.NewStyle().Foreground(border),
-		Prompt:    lipgloss.NewStyle().Foreground(cyan).Bold(true),
-		Cursor:    lipgloss.NewStyle().Reverse(true),
-		MenuSel:   lipgloss.NewStyle().Foreground(cyan).Bold(true),
-		Heading:   lipgloss.NewStyle().Foreground(violet).Bold(true),
-		CodeSpan:  lipgloss.NewStyle().Foreground(amber).Background(codeBg),
-		CodeFence: lipgloss.NewStyle().Foreground(slate),
-		CodeKw:    lipgloss.NewStyle().Foreground(violet).Bold(true),
-		CodeStr:   lipgloss.NewStyle().Foreground(emerald),
-		CodeCom:   lipgloss.NewStyle().Foreground(slate).Italic(true),
-		CodeNum:   lipgloss.NewStyle().Foreground(amber),
-		Quote:     lipgloss.NewStyle().Foreground(slate).Italic(true),
-		DiffAdd:   lipgloss.NewStyle().Foreground(emerald),
-		DiffDel:   lipgloss.NewStyle().Foreground(rose),
-		DiffHunk:  lipgloss.NewStyle().Foreground(cyan),
-		StatusBg:  lipgloss.NewStyle().Foreground(slate),
-		Badge:     lipgloss.NewStyle().Foreground(cyan).Bold(true),
+		UserBar:    lipgloss.NewStyle().Foreground(cyan),
+		UserRole:   lipgloss.NewStyle().Foreground(cyan).Bold(true),
+		AgentBar:   lipgloss.NewStyle().Foreground(violet),
+		AgentRole:  lipgloss.NewStyle().Foreground(violet).Bold(true),
+		ThinkBar:   lipgloss.NewStyle().Foreground(slate),
+		ThinkText:  lipgloss.NewStyle().Foreground(slate).Italic(true),
+		ToolBar:    lipgloss.NewStyle().Foreground(amber),
+		ToolName:   lipgloss.NewStyle().Foreground(fg).Bold(true),
+		Ok:         lipgloss.NewStyle().Foreground(emerald).Bold(true),
+		Err:        lipgloss.NewStyle().Foreground(rose).Bold(true),
+		Warn:       lipgloss.NewStyle().Foreground(amber).Bold(true),
+		Accent:     lipgloss.NewStyle().Foreground(cyan),
+		Text:       lipgloss.NewStyle().Foreground(fg),
+		Muted:      lipgloss.NewStyle().Foreground(slate),
+		Border:     lipgloss.NewStyle().Foreground(border),
+		Prompt:     lipgloss.NewStyle().Foreground(cyan).Bold(true),
+		Cursor:     lipgloss.NewStyle().Reverse(true),
+		MenuSel:    lipgloss.NewStyle().Foreground(cyan).Bold(true),
+		Heading:    lipgloss.NewStyle().Foreground(violet).Bold(true),
+		CodeSpan:   lipgloss.NewStyle().Foreground(amber).Background(codeBg),
+		CodeFence:  lipgloss.NewStyle().Foreground(slate),
+		CodeKw:     lipgloss.NewStyle().Foreground(violet).Bold(true),
+		CodeStr:    lipgloss.NewStyle().Foreground(emerald),
+		CodeCom:    lipgloss.NewStyle().Foreground(slate).Italic(true),
+		CodeNum:    lipgloss.NewStyle().Foreground(amber),
+		Quote:      lipgloss.NewStyle().Foreground(slate).Italic(true),
+		DiffAdd:    lipgloss.NewStyle().Foreground(emerald),
+		DiffDel:    lipgloss.NewStyle().Foreground(rose),
+		DiffHunk:   lipgloss.NewStyle().Foreground(cyan),
+		DiffAddBg:  lipgloss.NewStyle().Foreground(emerald).Background(addBg),
+		DiffDelBg:  lipgloss.NewStyle().Foreground(rose).Background(delBg),
+		DiffLineNo: lipgloss.NewStyle().Foreground(slate),
+		StatusBg:   lipgloss.NewStyle().Foreground(slate),
+		Badge:      lipgloss.NewStyle().Foreground(cyan).Bold(true),
 	}
 }
 
@@ -484,13 +495,13 @@ func RenderDiffRows(diff string, innerW, maxLines int, prefix, moreFmt string, s
 		cut := FitWidth(e.text, max(8, innerW))
 		switch e.kind {
 		case '+':
-			out = append(out, prefix+th.DiffAdd.Render(cut))
+			out = append(out, prefix+th.DiffAddBg.Render(padCell(cut, innerW)))
 		case '-':
-			out = append(out, prefix+th.DiffDel.Render(cut))
+			out = append(out, prefix+th.DiffDelBg.Render(padCell(cut, innerW)))
 		case '~':
 			out = append(out, prefix+th.DiffHunk.Render(cut))
 		default:
-			out = append(out, prefix+th.Muted.Render(cut))
+			out = append(out, prefix+th.Muted.Render(padCell(cut, innerW)))
 		}
 	}
 	return out
@@ -521,6 +532,16 @@ func parseHunkStart(ln string) (oldStart, newStart int, ok bool) {
 	o, ok1 := parseNum(parts[0])
 	n, ok2 := parseNum(parts[1])
 	return o, n, ok1 && ok2
+}
+
+// padCell 把一行补到固定宽度。背景色只在字符下面，不补齐的话
+// 每一行背景块长短不一，看起来像锯齿。
+func padCell(s string, cols int) string {
+	w := runewidth.StringWidth(s)
+	if cols <= 0 || w >= cols {
+		return s
+	}
+	return s + strings.Repeat(" ", cols-w)
 }
 
 func FitWidth(s string, maxCols int) string {
