@@ -230,14 +230,27 @@ func (t *feishuSend) Execute(ctx context.Context, in json.RawMessage) tool.Resul
 		}
 	}
 	text := args.Text
+	unresolved := 0
 	if idType == "chat_id" {
-		text = rewriteAt(ctx, c, args.ReceiveID, text)
+		text, unresolved = markAt(ctx, c, args.ReceiveID, text)
+	} else {
+		unresolved = countAt(text)
 	}
 	id, err := postMessage(ctx, c, args.ReceiveID, idType, text)
 	if err != nil {
 		return tool.Fail("%s", explainFeishu(err))
 	}
-	return tool.OK("已发送 " + id + "（" + identityLine(acc, c) + "）")
+	note := ""
+	if unresolved > 0 {
+		// 纯文本 @名字 在飞书里不会提醒任何人。不告知就是默默失败。
+		note = fmt.Sprintf("；但 %d 个 @ 没换成提醒标签（纯文本 @ 不会提醒人）。", unresolved)
+		if idType == "chat_id" {
+			note += "当前身份拿不到群成员列表，需要 im:chat.members:read；改用 /feishu login 的个人身份重发即可。"
+		} else {
+			note += "只有发到群里（oc_ 开头）才能按名字换成提醒，私聊请直接给 open_id。"
+		}
+	}
+	return tool.OK("已发送 " + id + "（" + identityLine(acc, c) + "）" + note)
 }
 
 type feishuReadDoc struct{ book AccountBook }
@@ -446,30 +459,78 @@ func explainFeishu(err error) string {
 	}
 }
 
+// rewriteAt 把正文里的 @名字 换成飞书认的 <at> 标签。
 func rewriteAt(ctx context.Context, c Cred, chatID, text string) string {
+	out, _ := markAt(ctx, c, chatID, text)
+	return out
+}
+
+// markAt 返回替换后的正文，以及还剩几个 @ 没能换成标签。
+//
+// 纯文本的 @名字 在飞书里不会提醒任何人，用户却以为已经 @ 了。
+// 所以调用方要拿到这个计数：拿不到群成员列表（应用身份通常没有
+// im:chat.members:read）时应当明确告知，而不是默默发出去。
+func markAt(ctx context.Context, c Cred, chatID, text string) (string, int) {
 	if !strings.Contains(text, "@") {
-		return text
+		return text, 0
 	}
 	token, err := c.token(ctx)
 	if err != nil {
-		return text
+		return text, countAt(text)
 	}
 	names := memberNameCache(ctx, token, chatID)
 	if len(names) == 0 {
-		return text
+		return text, countAt(text)
 	}
-	type pair struct{ name, id string }
-	var ps []pair
+	var ps []atPair
 	for id, name := range names {
 		if name != "" {
-			ps = append(ps, pair{name, id})
+			ps = append(ps, atPair{name: name, id: id})
 		}
 	}
+	// 长名字先试："@张三丰" 要归给张三丰，不能先被张三吃掉。
 	sort.Slice(ps, func(i, j int) bool { return len(ps[i].name) > len(ps[j].name) })
-	for _, p := range ps {
-		text = strings.ReplaceAll(text, "@"+p.name, `<at user_id="`+p.id+`">`+p.name+`</at>`)
+	out := markAtWith(text, ps)
+	return out, countAt(out)
+}
+
+type atPair struct{ name, id string }
+
+// markAtWith 扫一遍正文：每个 @ 后面取能匹配上的最长名字，换成 at 标签。
+//
+// 不做全等替换：消息里常见 "@彭聪的 Agent" 这种带后缀的写法，
+// 全等匹配永远命中不了，结果就是纯文本 @ 发出去、没有任何人收到提醒。
+func markAtWith(text string, ps []atPair) string {
+	var b strings.Builder
+	for i := 0; i < len(text); {
+		if text[i] != '@' {
+			b.WriteByte(text[i])
+			i++
+			continue
+		}
+		hit := -1
+		for k, p := range ps {
+			if strings.HasPrefix(text[i+1:], p.name) {
+				hit = k
+				break
+			}
+		}
+		if hit < 0 {
+			b.WriteByte(text[i])
+			i++
+			continue
+		}
+		p := ps[hit]
+		b.WriteString(`<at user_id="` + p.id + `">` + p.name + `</at>`)
+		i += 1 + len(p.name)
 	}
-	return text
+	return b.String()
+}
+
+// countAt 数一下还有多少个 @ 没能换成 <at> 标签。
+// 换成的标签形如 <at user_id="ou_x">名字</at>，里面不含 '@'，直接数就是剩下的。
+func countAt(text string) int {
+	return strings.Count(text, "@")
 }
 
 func postMessage(ctx context.Context, c Cred, receiveID, idType, text string) (string, error) {

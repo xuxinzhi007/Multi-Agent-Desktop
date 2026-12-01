@@ -231,52 +231,121 @@ func splitForCard(text string) (head string, rest []string) {
 		return text, nil
 	}
 	remaining := rs
+	// openFence 记录当前片是否从上一个代码块内部续过来。
+	// 续过来的片要先补一行 ``` 重开围栏，否则代码会被当成普通正文。
+	openFence := false
 	for len(remaining) > 0 {
-		if len(remaining) <= cardMaxRunes {
-			if head == "" {
-				head = string(remaining)
-				return head, nil
-			}
-			rest = append(rest, string(remaining))
-			return head, rest
+		piece := string(remaining)
+		if len(remaining) > cardMaxRunes {
+			cut := cutPoint(remaining, cardMaxRunes)
+			piece = string(remaining[:cut])
+			remaining = remaining[cut:]
+		} else {
+			remaining = nil
 		}
-		cut := cutPoint(remaining, cardMaxRunes)
-		piece := string(remaining[:cut])
+		if openFence {
+			piece = "```\n" + piece
+		}
+		openFence = !fenceBalanced(piece)
+		piece = balanceFence(piece)
 		if head == "" {
 			head = piece
 		} else {
 			rest = append(rest, piece)
 		}
-		remaining = remaining[cut:]
 	}
 	return head, rest
 }
 
 // cutPoint 在 limit 之内找一个自然的断点。
-// 找不到就硬切——宁可断在句子中间，也不能丢内容。
+//
+// 代码块必须整体落在同一侧：飞书的 markdown 解析进到未闭合的 ``` 之后，
+// 后面的标题、列表全被当成代码，卡片上就是字面量 ## 和空圆点。
+// 所以切点先夹到代码块外，再在允许的范围里找自然边界。
 func cutPoint(rs []rune, limit int) int {
 	if limit >= len(rs) {
 		return len(rs)
 	}
+	lo, hi := fenceSafeRange(rs, limit)
+	if lo <= 0 {
+		return limit
+	}
 	// 先找段落边界（连续两个换行），只在后半段里找，避免切出来太碎。
-	for i := limit; i > limit/2; i-- {
+	for i := hi; i > lo; i-- {
 		if i+1 < len(rs) && rs[i] == '\n' && rs[i+1] == '\n' {
 			return i + 2
 		}
 	}
-	for i := limit; i > limit/2; i-- {
+	for i := hi; i > lo; i-- {
 		if rs[i-1] == '\n' {
 			return i
 		}
 	}
 	// 中文句子边界。
-	for i := limit; i > limit/2; i-- {
+	for i := hi; i > lo; i-- {
 		switch rs[i-1] {
 		case '。', '！', '？', '.', '!', '?', '；', ';':
 			return i
 		}
 	}
-	return limit
+	if hi > 0 {
+		return hi
+	}
+	return lo
+}
+
+// fenceSafeRange 返回允许切分的下标区间 (lo, hi]。
+//
+// limit 落在代码块内部时，把 hi 退到该代码块起点之前——宁可这一段短一点，
+// 也不能把 ``` 切两半。退到起点之前已经落在 0 附近（整段被一个代码块包住）
+// 时退无可退，返回 (0, 0) 让调用方按硬切处理，由 balanceFence 补闭合。
+func fenceSafeRange(rs []rune, limit int) (lo, hi int) {
+	open := -1
+	scanTo := min(limit, len(rs))
+	for i := 0; i < scanTo; i++ {
+		if !isFenceAt(rs, i) {
+			continue
+		}
+		if open < 0 {
+			open = i
+		} else {
+			open = -1
+		}
+		i += 2
+	}
+	if open < 0 {
+		return limit / 2, limit
+	}
+	lo = open / 2
+	if open <= lo {
+		return 0, 0
+	}
+	return lo, open
+}
+
+// isFenceAt 判断 rs[i:] 是否是行首的 ``` 围栏。
+func isFenceAt(rs []rune, i int) bool {
+	if i+2 >= len(rs) || rs[i] != '`' || rs[i+1] != '`' || rs[i+2] != '`' {
+		return false
+	}
+	return i == 0 || rs[i-1] == '\n' || strings.TrimSpace(string(rs[:i])) == ""
+}
+
+// balanceFence 在硬切产生未闭合代码块时补一行 ```，
+// 让这一片自己能被飞书正确渲染。
+func balanceFence(piece string) string {
+	if fenceBalanced(piece) {
+		return piece
+	}
+	if !strings.HasSuffix(piece, "\n") {
+		piece += "\n"
+	}
+	return piece + "```"
+}
+
+// fenceBalanced 报告这段文本里的 ``` 围栏是否成对。
+func fenceBalanced(s string) bool {
+	return strings.Count(s, "```")%2 == 0
 }
 
 // Service 维持一条长连接。事件处理只入队，模型调用在 worker 里。
@@ -1548,17 +1617,51 @@ func (s *Service) NoteDelta(data any) {
 	run.say += text
 	var ready []string
 	for {
-		i := strings.IndexAny(run.say, "\n。")
-		if i < 0 {
+		// 按 rune 而不是字节切："。" 是 3 字节，用字节下标切会把末尾那个
+		// 汉字拆成半截非法 UTF-8，交给飞书就是一个空列表项。
+		cut := sayCutPoint(run.say)
+		if cut < 0 {
 			break
 		}
-		ready = append(ready, run.say[:i+1])
-		run.say = run.say[i+1:]
+		ready = append(ready, run.say[:cut])
+		run.say = run.say[cut:]
 	}
 	s.mu.Unlock()
 	for _, line := range ready {
 		s.addLine(id, line)
 	}
+}
+
+// sayCutPoint 在流式正文里找一个可以落地成块的切点，返回字节下标；
+// -1 表示现在还没有完整句子。
+//
+// 按 rune 定位再回算字节位移：“。”是 3 字节，拿字节下标切会把末尾那个
+// 汉字拆成半截非法 UTF-8，飞书那头就是一个渲染失败的空列表项。
+// 代码块内部不切：未闭合的 ``` 会让飞书把后面全部当代码。
+func sayCutPoint(s string) int {
+	rs := []rune(s)
+	infence := false
+	for i := 0; i < len(rs); i++ {
+		if isFenceAt(rs, i) {
+			infence = !infence
+			i += 2
+			continue
+		}
+		if infence {
+			continue
+		}
+		switch rs[i] {
+		case '\n':
+			return len(string(rs[:i+1]))
+		case '。':
+			// 句号后紧跟换行时一起落进同一块，不要把列表项拆开。
+			if i+1 < len(rs) && rs[i+1] == '\n' {
+				continue
+			}
+			return len(string(rs[:i+1]))
+		}
+	}
+	return -1
 }
 
 // NoteTool 接收会话的工具事件。开始时写正在做什么，结束时把这一步的结果写上。
@@ -1596,10 +1699,14 @@ func (s *Service) flushSay(agentID string) {
 }
 
 func (s *Service) addLine(agentID, line string) {
-	s.addBlock(agentID, clipLine(line))
+	s.addBlock(agentID, line)
 }
 
 // addBlock 把一段文本接到 run 的尾部并重绘卡片。段内可含多行（子任务进度块）。
+// addBlock 把一段文本接到 run 的尾部并重绘卡片。段内可含多行（子任务进度块）。
+//
+// 块内容原样保留（markdown 列表、代码块、段落），只做总长保护：
+// 卡片有 4000 字硬上限，8 块叠起来超了就从头丢旧块。
 func (s *Service) addBlock(agentID, block string) {
 	if s == nil || agentID == "" {
 		return
@@ -1618,6 +1725,10 @@ func (s *Service) addBlock(agentID, block string) {
 	if len(run.lines) > 8 {
 		run.lines = run.lines[len(run.lines)-8:]
 	}
+	// 总长仍超限时从最旧的块开始丢，保证最后一次下发不超卡上限。
+	for len(run.lines) > 1 && run.totalRunes() > cardMaxRunes {
+		run.lines = run.lines[1:]
+	}
 	text := run.renderCardText()
 	cfg := s.cfg
 	card := run.card
@@ -1634,13 +1745,51 @@ func (s *Service) addBlock(agentID, block string) {
 // 子任务是当前状态，不是历史事件。旧实现把它 append 进 lines，
 // 每来一个 step 就多一团快照，很快撞满 8 块窗口把正文挤掉——
 // 同一个子任务会在卡片里重复出现十几次。
+// renderCardText 拼卡片正文：子任务块固定置顶，不随 lines 滚动。
+//
+// 连续两个列表项之间不能有空行：飞书 markdown 把 "- a\n\n- b" 当成两个
+// 各自为空的列表，渲染出来就是两个空圆点。所以块之间固定只留一个换行，
+// 真实空行原样保留（那是段落分隔，不在列表内部）。
 func (r *liveRun) renderCardText() string {
 	var parts []string
-	if sub := r.subLines(); sub != "" {
+	if sub := strings.Trim(r.subLines(), "\n"); strings.TrimSpace(sub) != "" {
 		parts = append(parts, sub)
 	}
-	parts = append(parts, r.lines...)
-	return strings.Join(parts, "\n")
+	for _, line := range r.lines {
+		// 块尾的换行要削掉：拼接时统一用单个 \n，否则 "- a\n" + "\n" + "- b\n"
+		// 会在两个列表项之间插出空行，飞书就渲染成两个空列表。
+		parts = append(parts, strings.TrimRight(line, "\n"))
+	}
+	return tidyBlankLines(strings.Join(parts, "\n"))
+}
+
+// tidyBlankLines 把三行以上的连续空行压成一个空行，并把每行尾的多余空白去掉。
+func tidyBlankLines(s string) string {
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	blank := 0
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			blank++
+			if blank > 1 {
+				continue
+			}
+			out = append(out, "")
+			continue
+		}
+		blank = 0
+		out = append(out, l)
+	}
+	return strings.TrimRight(strings.Join(out, "\n"), "\n")
+}
+
+// totalRunes 是当前卡片正文的字符数，用于卡上限保护。
+func (r *liveRun) totalRunes() int {
+	n := 0
+	for _, line := range r.lines {
+		n += len([]rune(line)) + 1
+	}
+	return n
 }
 
 // NoteSubtask 接收派活批次事件，把子任务的开跑/进度/完成写进父会话那张卡片。
@@ -1914,6 +2063,10 @@ func (s *Service) release(run *liveRun) {
 	s.mu.Unlock()
 }
 
+// clipLine 把一段文字压成卡片里的一行。
+//
+// 只用于进度、工具结果这类单行状态：换行一律变空格，长度封顶。
+// 模型原文（NoteDelta / flushSay）不能走这里——压平会毁掉 markdown 列表和段落。
 func clipLine(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
 	r := []rune(s)

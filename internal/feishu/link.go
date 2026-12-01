@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1384,7 +1385,30 @@ func buttonStyle(act string) string {
 	}
 }
 
+// escapeCardAt 把正文里的字面 <at ...> 转成不会被飞书当标签解析的实体。
+//
+// 卡片 markdown 会真的把 <at user_id="ou_x">名字</at> 当 at 标签处理：
+// open_id 合法就变成一个真实提醒，不合法就解析失败并把后面的
+// 列表、标题一起渲染成空白。模型解释「@ 怎么用」时写的示例必定是
+// 后者，于是整段正文糊掉。
+//
+// 真正要 at 人的场合走 feishu_send（纯文本消息），不经过卡片，不受影响。
+func escapeCardAt(text string) string {
+	if !strings.Contains(text, "<at") {
+		return text
+	}
+	text = atTagRe.ReplaceAllString(text, "&lt;at ${1}&gt;${2}&lt;/at&gt;")
+	return loneAtRe.ReplaceAllString(text, "&lt;at ${1}&gt;")
+}
+
+// atTagRe 匹配一个完整的 at 标签，拆成「属性」和「可见文字」两段分别转义。
+var atTagRe = regexp.MustCompile(`<at\s+([^>]*)>([^<]*)</at>`)
+
+// loneAtRe 收尾没有闭合的 <at ...>，避免残缺标签把后面的内容吃掉。
+var loneAtRe = regexp.MustCompile(`<at\s+([^>]*)>`)
+
 func cardWith(text string, buttons []CardButton, style string) ([]byte, error) {
+	text = escapeCardAt(text)
 	rs := []rune(strings.TrimSpace(text))
 	if len(rs) > 4000 {
 		text = string(rs[:4000]) + "…"
