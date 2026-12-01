@@ -112,6 +112,13 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.layout()
 		return m, nil
 	}
+	if msg.String() == "ctrl+g" && !m.picker.Active() {
+		if !m.openAgentsPicker() {
+			m.pushSystem("当前主对话还没有子智能体。")
+		}
+		m.layout()
+		return m, nil
+	}
 	if msg.String() == "shift+tab" {
 		m.cyclePermissionMode()
 		m.layout()
@@ -185,6 +192,13 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.layout()
 			return m, nil
 		}
+	}
+	// 粘贴突发检测必须在 suggest 的 Enter 分支之前：否则粘贴内容里以 / 开头的行
+	// 会被当成斜杠命令直接执行。
+	m.notePasteBurstKey(msg)
+	if m.interceptPasteBurstEnter(msg) {
+		m.layout()
+		return m, nil
 	}
 	if m.suggest.Visible() {
 		switch msg.String() {

@@ -223,6 +223,7 @@ export interface Config {
   model: string;
   thinking?: string;
   contextWindow?: number;
+  maxOutputTokens?: number;
 }
 
 /** CreateAgentRequest 是新建 agent 的参数。 */

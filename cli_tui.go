@@ -183,6 +183,10 @@ type subAgentItem struct {
 	Activity string
 	Summary  string
 	Duration time.Duration
+	// 遥测（对齐 pi）：这个子任务跑了多少轮 / 输入 token / 缓存命中。
+	Turns        int
+	PromptTokens int
+	CachedTokens int
 }
 
 type transcriptCell struct {
@@ -263,6 +267,13 @@ type cliModel struct {
 	pendingMode      approval.Mode
 	quitArmed        bool
 	quitArmedAt      time.Time
+	// Windows 控制台粘贴无 bracketed paste，靠按键节奏识别粘贴突发（见 cli_paste_burst.go）
+	pasteBurstChars   int
+	pasteBurstLastKey time.Time
+	pasteBurstEnterAt time.Time
+	crossWriteNotice  string // 别的终端会话正在改的文件（跨进程写意图板）
+	promptTok         int    // 累计输入 token（上游真实用量）
+	cachedTok         int    // 累计命中前缀缓存的输入 token
 }
 
 func newCLIModel(ctx context.Context, mgr *agent.Manager, agentID, cwd string, resume bool, wantModel ...string) *cliModel {
@@ -381,6 +392,15 @@ func (m *cliModel) syncAgentState(a *agent.Agent, banner bool) {
 	for _, msg := range turns {
 		switch msg.Role {
 		case "user":
+			if agent.IsCompactSummaryContent(msg.Content) {
+				// 压缩摘要已注入模型上下文；对话流里折成一行，不全文灌屏。
+				m.cells = append(m.cells, transcriptCell{
+					kind: cellSystem,
+					raw:  fmt.Sprintf("📦 前序上下文已压缩为摘要（%d 字，已注入模型上下文）", len([]rune(msg.Content))),
+					done: true,
+				})
+				continue
+			}
 			m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: msg.Content, done: true})
 		case "assistant":
 			reasoning := msg.Reasoning
@@ -922,6 +942,13 @@ func (m *cliModel) renderSubAgentCell(c transcriptCell, w int) string {
 		if it.Duration > 0 {
 			durItem = " (" + humanDuration(it.Duration) + ")"
 		}
+		if it.PromptTokens > 0 {
+			cache := ""
+			if it.CachedTokens > 0 {
+				cache = fmt.Sprintf(" R%d%%", it.CachedTokens*100/it.PromptTokens)
+			}
+			durItem += fmt.Sprintf(" · %d轮 ↑%s%s", it.Turns, formatCompactTokens(it.PromptTokens), cache)
+		}
 		namePart := m.theme.AgentRole.Render(it.Name) + m.theme.Muted.Render(meta)
 		detailStyle := m.theme.Muted
 		if it.Status == "error" {
@@ -1360,6 +1387,10 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.copyNotice != "" && time.Now().After(m.copyNoticeUntil) {
 			m.copyNotice = ""
 		}
+		if cw := m.crossWriteStatus(); cw != m.crossWriteNotice {
+			m.crossWriteNotice = cw
+			dirty = true
+		}
 		if dirty {
 			m.refreshActiveCells()
 		}
@@ -1417,12 +1448,23 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case clitui.SubmitMsg:
 		line := strings.TrimSpace(m.input.Value())
 		m.input = m.input.PushHistory(line).Reset()
+		m.pasteBurstChars = 0
 		m.suggest = m.suggest.Close()
 		m.layout()
 		return m.submit(line)
 	case tea.MouseMsg:
 		if m.handleDraftAttachmentMouse(msg) {
 			return m, nil
+		}
+		// 点击顶部会话标签直接切换（不用输命令）。
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft && msg.Y < m.viewportOriginY() {
+			if tab, ok := m.tabAtX(msg.X); ok && m.mgr != nil && tab.ID != m.agentID {
+				if a, ok := m.mgr.Get(tab.ID); ok {
+					m.pushSystem(m.switchToAgent(a))
+					m.layout()
+				}
+				return m, nil
+			}
 		}
 		var cmd tea.Cmd
 		m.vp, cmd = m.vp.Update(m.mouseInViewport(msg))
@@ -1707,6 +1749,10 @@ func (m *cliModel) onEvent(msg cliMsg) {
 			case "act":
 				m.phase = "tool"
 				m.prepHint = ""
+			}
+			if kind, _ := mp["kind"].(string); kind == "done" {
+				m.promptTok += anyToInt(mp["promptTokens"])
+				m.cachedTok += anyToInt(mp["cachedReadTokens"])
 			}
 		}
 
@@ -2517,6 +2563,29 @@ func (m *cliModel) onSubtaskEvent(data any) {
 		title, _ := mp["title"].(string)
 		input, _ := mp["input"].(string)
 		m.updateSubAgentActivity(childID, toolName, path, title, input)
+
+	case "telemetry":
+		childID, _ := mp["childId"].(string)
+		turns := anyToInt(mp["turns"])
+		pt := anyToInt(mp["promptTokens"])
+		ct := anyToInt(mp["cachedReadTokens"])
+		for i := len(m.cells) - 1; i >= 0; i-- {
+			c := &m.cells[i]
+			if c.kind != cellSubAgent || (batchID != "" && c.callID != batchID) {
+				continue
+			}
+			for j := range c.subAgents {
+				if c.subAgents[j].ChildID == childID {
+					c.subAgents[j].Turns = turns
+					c.subAgents[j].PromptTokens = pt
+					c.subAgents[j].CachedTokens = ct
+					c.cacheWidth = 0
+					c.cachedView = ""
+					m.rebuildViewport(false)
+					return
+				}
+			}
+		}
 
 	case "child_done":
 		childID, _ := mp["childId"].(string)

@@ -335,6 +335,14 @@ func rootsPath(workDir string, extra []string, p string) (string, error) {
 //
 // 行号是刻意加的：模型拿到行号才能在 edit_file 里精确定位。
 // 不带行号的 read_file 会让后续编辑变成"猜位置"。
+//
+// 默认输出上限（2000 行 / 50KB）：读进来的内容会留在上下文里，
+// 之后每一轮都跟着重新付费；无上限整文件读是长任务膨胀的根因。
+const (
+	readDefaultMaxLines = 2000
+	readDefaultMaxBytes = 50 << 10
+)
+
 type ReadFile struct {
 	WorkDir string
 	// ExtraDirs 是主根之外声明的工作区根。
@@ -346,7 +354,9 @@ type ReadFile struct {
 func (*ReadFile) Name() string { return "read_file" }
 func (*ReadFile) Writes() bool { return false }
 func (*ReadFile) Description() string {
-	return "Read a text file (with line numbers) or an image file (png/jpeg/gif/webp, returned visually to multimodal models)."
+	return "Read a text file (with line numbers) or an image file (png/jpeg/gif/webp, returned visually to multimodal models). " +
+		"Returns up to 2000 lines / 50KB by default; use offset and limit to page through larger files. " +
+		"Read the region you need rather than whole large files — everything returned stays in context and is re-processed every later turn."
 }
 
 // ConcurrencySafe 显式声明：文件本身只读，版本表由互斥锁保护，可在同一轮并发执行。
@@ -410,8 +420,27 @@ func (r *ReadFile) Execute(ctx context.Context, raw json.RawMessage) tool.Result
 		start = len(lines)
 	}
 	end := len(lines)
-	if in.Limit > 0 && start+in.Limit < end {
-		end = start + in.Limit
+	if in.Limit > 0 {
+		if start+in.Limit < end {
+			end = start + in.Limit
+		}
+	} else {
+		// 默认上限：整文件灌进上下文会让之后每一轮都背着它付费，
+		// 是长任务被压缩/折叠拖慢的根因之一。需要更多用 offset/limit。
+		if start+readDefaultMaxLines < end {
+			end = start + readDefaultMaxLines
+		}
+		bytes := 0
+		for i := start; i < end; i++ {
+			bytes += len(lines[i]) + 1
+			if bytes > readDefaultMaxBytes {
+				end = i
+				break
+			}
+		}
+		if end <= start && start < len(lines) {
+			end = start + 1 // 首行就超预算时至少给一行
+		}
 	}
 
 	var sb strings.Builder
@@ -441,7 +470,10 @@ type WriteFile struct {
 func (*WriteFile) Name() string { return "write_file" }
 func (*WriteFile) Writes() bool { return true }
 func (*WriteFile) Description() string {
-	return "Write content to a file, replacing it entirely. Creates parent directories."
+	return "Write content to a file, replacing it entirely. Creates parent directories. " +
+		"Use ONLY for new files or small full rewrites. To change part of an existing file, prefer edit_file " +
+		"(small unique anchor) or apply_patch (multiple small hunks) — writing a whole large file in one call " +
+		"can exceed the output limit and get truncated."
 }
 
 func (*WriteFile) Schema() json.RawMessage {

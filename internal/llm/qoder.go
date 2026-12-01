@@ -278,7 +278,10 @@ func qoderTurnStream(ctx context.Context, client *http.Client, cfg Config, msgs 
 			args = "{}"
 		}
 		if !json.Valid([]byte(args)) {
-			return Turn{}, fmt.Errorf("llm: tool %s arguments are incomplete", tc.name)
+			// 输出被截断：不硬失败整轮，记下工具名交给循环引导拆小重试（对齐 pi）。
+			turn.Truncated = true
+			turn.TruncatedTools = append(turn.TruncatedTools, tc.name)
+			continue
 		}
 		turn.Calls = append(turn.Calls, tool.Call{ID: tc.id, Name: tc.name, Input: json.RawMessage(args)})
 	}
@@ -351,7 +354,7 @@ func qoderPost(ctx context.Context, client *http.Client, cfg Config, msgs []Mess
 	}
 	model := qoderModelByID(cfg.Model)
 	thinking := ThinkingEnabled(cfg)
-	body, err := qoderRequestBodyWithSession(model, thinking, wireEffort(cfg), cfg.SessionKey, msgs, tools)
+	body, err := qoderRequestBodyWithSession(model, thinking, wireEffort(cfg), cfg.SessionKey, cfg.MaxOutputTokens, msgs, tools)
 	if err != nil {
 		return nil, err
 	}
@@ -398,10 +401,10 @@ func qoderPost(ctx context.Context, client *http.Client, cfg Config, msgs []Mess
 }
 
 func qoderRequestBody(model qoderModel, thinking bool, effort string, msgs []Message, tools []tool.Spec) ([]byte, error) {
-	return qoderRequestBodyWithSession(model, thinking, effort, "", msgs, tools)
+	return qoderRequestBodyWithSession(model, thinking, effort, "", 0, msgs, tools)
 }
 
-func qoderRequestBodyWithSession(model qoderModel, thinking bool, effort, sessionKey string, msgs []Message, tools []tool.Spec) ([]byte, error) {
+func qoderRequestBodyWithSession(model qoderModel, thinking bool, effort, sessionKey string, maxOut int, msgs []Message, tools []tool.Spec) ([]byte, error) {
 	msgs = dropStaleReasoning(msgs)
 	wire := make([]map[string]any, 0, len(msgs))
 	lastUser := ""
@@ -460,7 +463,10 @@ func qoderRequestBodyWithSession(model qoderModel, thinking bool, effort, sessio
 	if wireTools == nil {
 		wireTools = []wireTool{}
 	}
-	params := map[string]any{"max_tokens": 8192, "enable_thinking": thinking}
+	if maxOut <= 0 {
+		maxOut = 16384 // 代码编辑的工具参数可能很大；8192 太低会被截断（对齐 pi 调高）。
+	}
+	params := map[string]any{"max_tokens": maxOut, "enable_thinking": thinking}
 	if thinking {
 		if effort == "" {
 			effort = "medium"

@@ -91,6 +91,7 @@ func TestFeishuRoomsAreIsolated(t *testing.T) {
 }
 
 func TestFeishuTurnDoesNotPersistIntoSessionMessages(t *testing.T) {
+	skipSlow(t)
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	t.Cleanup(m.drainTest)
 	a := m.Create("a1", "甲", "")

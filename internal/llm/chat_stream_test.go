@@ -113,16 +113,23 @@ func TestTurnStreamIncompleteArguments(t *testing.T) {
 
 	cm := NewChatModel(Config{Provider: "openai", BaseURL: srv.URL, APIKey: "k", Model: "m"})
 	var sawText bool
-	_, err := cm.TurnStream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, func(d Delta) {
+	turn, err := cm.TurnStream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, func(d Delta) {
 		if d.Text == "x" {
 			sawText = true
 		}
 	})
-	if err == nil {
-		t.Fatal("incomplete tool arguments returned a turn")
+	// 对齐 pi：截断不硬失败，返回带 Truncated 标记的 turn，交给循环引导拆小重试。
+	if err != nil {
+		t.Fatalf("截断不该硬报错：%v", err)
+	}
+	if !turn.Truncated || len(turn.TruncatedTools) != 1 || turn.TruncatedTools[0] != "read_file" {
+		t.Fatalf("应标记截断及工具名：%+v", turn)
+	}
+	if len(turn.Calls) != 0 {
+		t.Fatalf("不完整的调用不该进 Calls：%+v", turn.Calls)
 	}
 	if !sawText {
-		t.Fatal("text delta was not delivered before the incomplete call failed")
+		t.Fatal("text delta was not delivered before the incomplete call")
 	}
 }
 

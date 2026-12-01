@@ -50,6 +50,8 @@ type cliArgs struct {
 	Model string
 	// OutputFormat 是一次性提问（-p / 无 TTY）的输出格式：text（默认）或 json。
 	OutputFormat string
+	// Permission 是一次性提问的审批档（--permission）：空 = 跟随会话默认。
+	Permission string
 }
 
 // parseCLI 结合可执行文件名解析参数：叫 mad / mad.exe 时默认就是 CLI 模式。
@@ -64,7 +66,7 @@ func parseCLI(argv0 string, args []string) cliArgs {
 // cliOnlyFlags 是只在 CLI 模式里有意义的参数。
 // 带了这些却没 -headless 时，旧行为是默默进桌面 GUI、挂在 runloop 上、
 // 四十秒没有任何输出——表现为「假死」，分不清是卡了还是没反应。
-var cliOnlyFlags = []string{"-p", "--prompt", "-agent", "--agent", "-resume", "--resume", "-o", "--output-format"}
+var cliOnlyFlags = []string{"-p", "--prompt", "-agent", "--agent", "-resume", "--resume", "-o", "--output-format", "-permission", "--permission"}
 
 // LooksLikeCLIInvocation 判断这组参数看起来是不是想跑 CLI，但漏了 -headless。
 func LooksLikeCLIInvocation(c cliArgs, args []string) (string, bool) {
@@ -121,6 +123,11 @@ func parseCLIArgs(args []string) cliArgs {
 				i++
 				c.OutputFormat = args[i]
 			}
+		case "-permission", "--permission":
+			if i+1 < len(args) {
+				i++
+				c.Permission = args[i]
+			}
 		case "--json":
 			c.OutputFormat = "json"
 		case "-h", "--help":
@@ -128,6 +135,8 @@ func parseCLIArgs(args []string) cliArgs {
 		default:
 			if strings.HasPrefix(args[i], "--output-format=") {
 				c.OutputFormat = strings.TrimPrefix(args[i], "--output-format=")
+			} else if strings.HasPrefix(args[i], "--permission=") {
+				c.Permission = strings.TrimPrefix(args[i], "--permission=")
 			} else if !strings.HasPrefix(args[i], "-") {
 				positional = append(positional, args[i])
 			}
@@ -594,6 +603,9 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 			return finishCLIResult(h, args, "", "", err)
 		}
 		if err := applyCLIModel(mgr, id, args.Model); err != nil {
+			return finishCLIResult(h, args, id, "", err)
+		}
+		if err := applyCLIPermission(mgr, id, args.Permission); err != nil {
 			return finishCLIResult(h, args, id, "", err)
 		}
 		waitCLIMCP(ctx, mgr)

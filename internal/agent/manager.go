@@ -190,6 +190,12 @@ type Manager struct {
 	externalSkills bool
 	externalMCP    bool
 
+	// cacheMu 保护下面两个「每轮系统提示」的只读缓存：避免每轮 loop 都去读盘。
+	// 键都带 workDir，/new、/compact 切目录后自然换键；内容变化靠 mtime 指纹。
+	cacheMu       sync.Mutex
+	guideCache    map[string]guideCacheEntry
+	skillCatCache map[string]skillCatalogCacheEntry
+
 	// saveMu 串行化本进程的落盘：Create/SetAgent*/Delete 都会 goSave。
 	// SQLite 路径靠事务保护；JSON 回退路径仍靠这把锁避免交错截断。
 	saveMu      sync.Mutex
@@ -211,11 +217,13 @@ type Manager struct {
 
 func NewManager(cfg llm.Config, emit Emitter) *Manager {
 	return &Manager{
-		agents:       make(map[string]*Agent),
-		llmCfg:       cfg,
-		emit:         emit,
-		worktreeMode: "children",
-		loadedCanon:  make(map[string]string),
+		agents:        make(map[string]*Agent),
+		llmCfg:        cfg,
+		emit:          emit,
+		worktreeMode:  "children",
+		loadedCanon:   make(map[string]string),
+		guideCache:    make(map[string]guideCacheEntry),
+		skillCatCache: make(map[string]skillCatalogCacheEntry),
 	}
 }
 
@@ -319,19 +327,6 @@ func (m *Manager) Emit(event string, data any) {
 	if m.emit != nil {
 		m.emit(event, data)
 	}
-}
-
-// buildSystemPrompt 生成会话首条 system。知识库不在这里注入。
-func (m *Manager) buildSystemPrompt(role string) string {
-	return systemPromptFor(role)
-}
-
-// systemPromptFor 是旧的会话首条 system 文本。新会话不再把它写入历史；
-// 每轮系统提示由 loopSystemForTurn 现拼。已有会话的历史原样保留。
-func systemPromptFor(role string) string {
-	_ = role
-	return "你在 multi-agent-desktop 里工作。工具规则、工作目录和安全约束由应用持有。回答要具体、可执行。" +
-		" 声称任务完成前必须调用 verify，只有 verify 通过才算完成；不要用 bash 跑一次命令代替 verify。"
 }
 
 // SetObservDir 指定工具输出原文放在哪。空则不做上下文折叠（宁可多花 token，

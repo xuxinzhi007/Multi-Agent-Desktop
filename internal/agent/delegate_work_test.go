@@ -250,18 +250,22 @@ func TestSystemPromptTellsWhenToDelegate(t *testing.T) {
 }
 
 // 并行有两层，容易被写成一件事：同一轮并发发工具调用，和派子任务并行。
-// 前者是默认，后者要门槛。把「并行是默认」写给派活，实测会让模型把
-// 「多文件调研」也派出去，花 3 分钟和两个子任务的 token，结论质量不如自己并发查。
+// 两层都是默认能力，但路由不同：多文件检索是读取，并发做；能独立完成的工作块才派活。
+// 历史教训（把多文件调研也派出去，花 3 分钟和两个子任务的 token，结论不如自己并发查）
+// 保留为路由规则，而不是把派活雪藏成「只留给两种情况」。
 func TestSystemPromptSeparatesConcurrencyFromDelegation(t *testing.T) {
 	static := loopSystemPromptStatic(identity{Name: "后端", ID: "a1"})
-	for _, want := range []string{"禁止", "同一轮并发", "查得多不等于要派活", "不回结构化 diff"} {
+	for _, want := range []string{"禁止", "同一轮并发", "不派活", "不回结构化 diff", "判断标准"} {
 		if !strings.Contains(static, want) {
 			t.Fatalf("系统提示缺 %q：\n%s", want, static)
 		}
 	}
-	// 派活不能被写成「默认」。
-	if strings.Contains(static, "并行是默认") {
-		t.Fatalf("派活不该写成默认行动：\n%s", static)
+	// 并行与派活必须是可发现的默认能力，不能被写成例外。
+	if !strings.Contains(static, "并行是默认能力") {
+		t.Fatalf("并行应写成默认能力：\n%s", static)
+	}
+	if strings.Contains(static, "只留给两种情况") {
+		t.Fatalf("派活不该被雪藏成例外：\n%s", static)
 	}
 	// 对工具自身行为的判断不得靠推断：那是把内部截断误读成回传过载的根源。
 	if !strings.Contains(static, "不得靠自己推断") {

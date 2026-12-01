@@ -50,10 +50,16 @@ func TestDelegateRunsTasksInParallel(t *testing.T) {
 	if res.Status != tool.StatusOK {
 		t.Fatalf("delegate 失败：%s", res.Content)
 	}
-	for _, want := range []string{"派了 2 个子任务", "查前端", "查后端"} {
-		if !strings.Contains(res.Content, want) {
-			t.Fatalf("汇总里缺 %q：%s", want, res.Content)
-		}
+	if !strings.Contains(res.Content, "后台派出 2 个子任务") {
+		t.Fatalf("并行默认后台，汇总应说明后台派出：%s", res.Content)
+	}
+	// 后台立即返回，任务名在子会话上（汇总要等跑完才发回）。
+	names := map[string]bool{}
+	for _, a := range m.List() {
+		names[a.Snapshot().Name] = true
+	}
+	if !names["查前端"] || !names["查后端"] {
+		t.Fatalf("子会话应带任务名：%v", names)
 	}
 	if got := len(m.List()); got != 3 {
 		t.Fatalf("应当有父会话 + 2 个子会话，实际 %d", got)
@@ -544,5 +550,32 @@ func TestDelegateIsolatedDoesNotDoubleCreateWhenModeAll(t *testing.T) {
 	// 主仓 + 父会话（mode=all）+ 子会话 = 3。
 	if n := gitWorktreeCount(t, repo); n != 3 {
 		t.Fatalf("应当是主仓 + 父会话工作树 + 子会话工作树，实际 %d", n)
+	}
+}
+
+// 并行默认后台（对齐 pi）：主会话不被整批绑架；显式 foreground 才前台等。
+func TestDelegateParallelDefaultsBackgroundUnlessForeground(t *testing.T) {
+	m := newTestManager(t)
+	parent := m.Create("", "主会话", "工程师")
+	_ = m.SetAgentWorkDir(parent.ID, t.TempDir())
+	withChildBackend(t, "mock")
+
+	twoTasks := []map[string]string{
+		{"name": "甲", "task": "查一"},
+		{"name": "乙", "task": "查二"},
+	}
+
+	// 默认：并行 → 后台，立即返回。
+	bg := callDelegate(t, m, parent.ID, "", delegateInput("isolated", twoTasks...))
+	if !strings.Contains(bg.Content, "后台派出") {
+		t.Fatalf("并行默认应后台：%s", bg.Content)
+	}
+
+	// 显式 foreground：并行也前台等全部跑完。
+	fgIn := delegateInput("isolated", twoTasks...)
+	fgIn["foreground"] = true
+	fg := callDelegate(t, m, parent.ID, "", fgIn)
+	if !strings.Contains(fg.Content, "子任务已经跑完") {
+		t.Fatalf("显式 foreground 应前台等完：%s", fg.Content)
 	}
 }

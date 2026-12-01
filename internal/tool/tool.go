@@ -130,6 +130,10 @@ type Tool interface {
 type Registry struct {
 	mu      sync.RWMutex
 	tools   map[string]Tool
+	// specsCache 是 Specs() 的稳定快照：Register 后清空，Specs() 按需重算。
+	// loop 每轮都会要工具声明去组 prompt，重新生成 + 排序是纯 CPU 浪费，
+	// 而且让 postChat 每轮重新 marshal 出完全相同的 tools 数组。
+	specsCache []Spec
 	seen    map[string]*seenEntry // 幂等键 -> 首个调用的结果与完成信号
 	repeats map[string]int        // 幂等键 -> 连续重复次数
 
@@ -192,6 +196,8 @@ func (r *Registry) Register(t Tool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.tools[t.Name()] = t
+	// 工具表变了，Specs 快照作废，下一轮 Specs() 重新生成。
+	r.specsCache = nil
 }
 
 func (r *Registry) Has(name string) bool {
@@ -230,9 +236,24 @@ func (r *Registry) ConcurrencySafe(name string) bool {
 }
 
 // Specs 返回所有工具的定义，供组装模型上下文时描述可用能力。
+//
+// 结果按名字排序并缓存：工具表在两次 Register 之间不变时，Specs 与排序结果也
+// 逐字节不变，没必要每轮重新调 Name()/Description()/Schema() 再排一遍。返回副本，
+// 调用方怎么改都不影响缓存与后续调用。
 func (r *Registry) Specs() []Spec {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
+	if r.specsCache != nil {
+		out := append([]Spec(nil), r.specsCache...)
+		r.mu.RUnlock()
+		return out
+	}
+	r.mu.RUnlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.specsCache != nil {
+		return append([]Spec(nil), r.specsCache...)
+	}
 	out := make([]Spec, 0, len(r.tools))
 	for _, t := range r.tools {
 		out = append(out, Spec{
@@ -242,7 +263,8 @@ func (r *Registry) Specs() []Spec {
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
+	r.specsCache = out
+	return append([]Spec(nil), out...)
 }
 
 // Spec 是给模型看的工具声明。

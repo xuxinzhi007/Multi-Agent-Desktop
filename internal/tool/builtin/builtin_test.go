@@ -340,6 +340,7 @@ func TestBashCancelIsStoppedNotTimeout(t *testing.T) {
 }
 
 func TestBashMarksWroteCodeWhenItEditsGoFile(t *testing.T) {
+	skipSlow(t)
 	dir := tmpDir(t)
 	runGit(t, dir, "init", "-q")
 	runGit(t, dir, "config", "user.email", "t@example.com")

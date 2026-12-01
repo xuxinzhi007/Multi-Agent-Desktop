@@ -100,12 +100,12 @@ func (m *Manager) SetAgentLLM(id string, cfg llm.Config) error {
 			cfg.APIKey = a.LLMCfg.APIKey
 		}
 		cfg = fillSavedCreds(m, cfg)
-		// 会话「没选模型」是合法状态：不要把空 Model 固化成厂商默认名
-		//（ApplyDefaults 会把 qoder 的空 Model 填成 DefaultQoderModel）。
-		// 默认值应在真正的请求路径再补，而不是在保存会话配置时提前固化。
-		modelEmpty := cfg.Model == ""
+		hadModel := cfg.Model != ""
 		cfg = llm.ApplyDefaults(cfg)
-		if modelEmpty {
+		// 只有豆包 CLI 需要在存储时定死默认模型：executeDoubao 走 EffectiveLLM，不再补默认值。
+		// 其余 provider 的默认模型留到真正建 client（llm.New / session_ops）时再回落，
+		// 否则「选了 qoder 但没选具体模型」会被错误记成 DeepSeek-V4-Pro，丢掉「还没选模型」的语义。
+		if !hadModel && cfg.Provider != llm.DoubaoCLIProvider {
 			cfg.Model = ""
 		}
 		a.LLMCfg = &cfg

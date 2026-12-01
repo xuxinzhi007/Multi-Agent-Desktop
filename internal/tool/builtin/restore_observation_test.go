@@ -29,15 +29,12 @@ func TestRestoreObservationReturnsOriginal(t *testing.T) {
 	if !strings.Contains(res.Content, "(原文共 300 行") {
 		t.Fatalf("没报总行数：%s", res.Content)
 	}
-	// 默认 200 行：不能一次把 300 行全灌回上下文。
-	if !strings.Contains(res.Content, "line 200") {
-		t.Fatal("默认 200 行时第 200 行应该在")
+	// 默认 2000 行（与 read_file 对齐）：300 行的一次拿全，不再 200 行挤牙膏。
+	if !strings.Contains(res.Content, "line 300") {
+		t.Fatal("默认 2000 行时 300 行应一次返回")
 	}
-	if strings.Contains(res.Content, "line 201") && !strings.Contains(res.Content, "未显示") {
-		t.Fatal("默认 limit 没生效")
-	}
-	if !strings.Contains(res.Content, "100 行未显示") {
-		t.Fatalf("剩余行数提示缺失：%s", res.Content)
+	if strings.Contains(res.Content, "未显示") {
+		t.Fatal("300 行 < 默认 2000，不该有截断提示")
 	}
 }
 

@@ -9,6 +9,7 @@
     "dev:signed": "mygo dev -sign 'multi-agent-desktop dev'",
     "build": "mygo build",
     "build:app": "mygo build -skip-installer",
+    "build:windows": "mygo build -skip-installer -platform windows/amd64 && go build ./...",
     "generate": "mygo generate",
     "dev:web": "vite",
     "build:web": "npm run typecheck && vite build",

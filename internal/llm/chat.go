@@ -27,6 +27,11 @@ type Turn struct {
 	Calls []tool.Call
 	// Usage 是上游真实返回的 token 用量；上游没给时 Usage.Unknown 为 true。
 	Usage Usage
+	// Truncated 表示本轮输出被截断（达输出上限/断流），有工具参数不完整。
+	// 不硬失败：交给循环引导模型拆小重试（对齐 pi 的 length 恢复）。
+	Truncated bool
+	// TruncatedTools 是被截断的工具名，供循环点名提示。
+	TruncatedTools []string
 }
 
 // Delta 是流式 Turn 里已经切好的一段增量。
@@ -302,6 +307,12 @@ func (c *ChatModel) postChat(ctx context.Context, msgs []Message, tools []tool.S
 		req["stream"] = true
 	}
 	applyThinking(req, c.cfg)
+	// OpenAI/DeepSeek 兼容端点的服务端前缀缓存键：同一个会话稳定复用 runID，
+	// 上游按「前缀字节」命中缓存，避免每轮都从 0 重新预填充。只有 loop 路径
+	// 会填 cfg.SessionKey（见 prepareNativeLoop），普通聊天调用保持不加该字段。
+	if c.cfg.SessionKey != "" {
+		req["prompt_cache_key"] = c.cfg.SessionKey
+	}
 	if len(tools) > 0 {
 		wt := make([]wireTool, 0, len(tools))
 		for _, s := range tools {
@@ -377,21 +388,24 @@ func foldToolDelta(acc []toolAcc, index int, id, name, args string) ([]toolAcc, 
 	return acc, freshName, nil
 }
 
-func callsFromAcc(acc []toolAcc) ([]tool.Call, error) {
+func callsFromAcc(acc []toolAcc) ([]tool.Call, []string, error) {
 	var out []tool.Call
+	var truncated []string
 	for _, tc := range acc {
 		if tc.id == "" && tc.name == "" && strings.TrimSpace(tc.args) == "" {
 			continue
 		}
 		if tc.name == "" {
-			return nil, fmt.Errorf("llm: tool call missing name")
+			return nil, nil, fmt.Errorf("llm: tool call missing name")
 		}
 		args := strings.TrimSpace(tc.args)
 		if args == "" {
 			args = "{}"
 		}
 		if !json.Valid([]byte(args)) {
-			return nil, fmt.Errorf("llm: tool %s arguments are incomplete", tc.name)
+			// 输出被截断（达上限/断流）：不硬失败整轮，记下来交给循环引导拆小重试。
+			truncated = append(truncated, tc.name)
+			continue
 		}
 		out = append(out, tool.Call{
 			ID:    tc.id,
@@ -399,7 +413,7 @@ func callsFromAcc(acc []toolAcc) ([]tool.Call, error) {
 			Input: json.RawMessage(args),
 		})
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 func readToolStream(ctx context.Context, r io.Reader, onDelta func(Delta)) (Turn, error) {
@@ -482,7 +496,7 @@ func readToolStream(ctx context.Context, r io.Reader, onDelta func(Delta)) (Turn
 	if ctx.Err() != nil {
 		return Turn{}, ctx.Err()
 	}
-	calls, err := callsFromAcc(acc)
+	calls, truncated, err := callsFromAcc(acc)
 	if err != nil {
 		return Turn{}, err
 	}
@@ -490,6 +504,8 @@ func readToolStream(ctx context.Context, r io.Reader, onDelta func(Delta)) (Turn
 		return Turn{}, fmt.Errorf("llm: empty stream")
 	}
 	turn.Calls = calls
+	turn.TruncatedTools = truncated
+	turn.Truncated = len(truncated) > 0
 	turn.Usage = parseUsage(lastUsage)
 	return turn, nil
 }

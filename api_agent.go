@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/llm"
@@ -15,12 +16,28 @@ import (
 )
 
 func (s *API) ListAgents() []AgentView {
+	s.refreshAgentsFromStore()
 	list := s.mgr.List()
 	out := make([]AgentView, len(list))
 	for i, a := range list {
 		out[i] = catalogView(toAgentView(a))
 	}
 	return out
+}
+
+// refreshAgentsFromStore 限频把别的进程（CLI）新建并已落盘的会话补进名单。
+// 不刷新时桌面看不见 CLI 用 /new 建的会话（用户报“新建的会话桌面上没有”）。
+func (s *API) refreshAgentsFromStore() {
+	if s.mgr == nil {
+		return
+	}
+	s.agentRefreshMu.Lock()
+	defer s.agentRefreshMu.Unlock()
+	if time.Since(s.agentRefreshAt) < 2*time.Second {
+		return
+	}
+	s.agentRefreshAt = time.Now()
+	s.mgr.RefreshFromStore()
 }
 
 // AgentMessages 返回这个会话最近的一页。磁盘上的历史不在这里截断。

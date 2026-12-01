@@ -124,6 +124,31 @@ func (m *cliModel) ensureActiveSession() error {
 	return nil
 }
 
+// crossWriteStatus 读跨进程写意图板，提示别的终端会话正在改的文件。
+func (m *cliModel) crossWriteStatus() string {
+	if m.mgr == nil {
+		return ""
+	}
+	intents := m.mgr.OtherWriteIntents(m.agentID)
+	if len(intents) == 0 {
+		return ""
+	}
+	it := intents[0]
+	shown := it.Paths
+	if len(shown) > 2 {
+		shown = shown[:2]
+	}
+	label := strings.Join(shown, ", ")
+	if len(it.Paths) > 2 {
+		label += fmt.Sprintf(" 等%d文件", len(it.Paths))
+	}
+	name := it.AgentName
+	if name == "" {
+		name = it.AgentID
+	}
+	return fmt.Sprintf("⚠ 「%s」正在改 %s", name, label)
+}
+
 func (m *cliModel) statusLine() string {
 	view := m.sessionView()
 	modelLabel := view.ModelLabel
@@ -142,11 +167,17 @@ func (m *cliModel) statusLine() string {
 	if totalTok := m.tokensIn + m.tokensOut; totalTok > 0 {
 		parts = append(parts, fmt.Sprintf("耗 %s tok", formatCompactTokens(totalTok)))
 	}
+	if m.promptTok > 0 && m.cachedTok > 0 {
+		parts = append(parts, fmt.Sprintf("缓存命中 %d%%", m.cachedTok*100/m.promptTok))
+	}
 	if m.vp.HasSelection() {
 		selTxt := m.vp.SelectedText()
 		parts = append([]string{fmt.Sprintf("已选中 %d 字（Ctrl+C / y 复制 · Esc 取消）", utf8.RuneCountInString(selTxt))}, parts...)
 	} else if m.copyNotice != "" && time.Now().Before(m.copyNoticeUntil) && m.prominentNotice() == "" {
 		parts = append([]string{m.copyNotice}, parts...)
+	}
+	if m.crossWriteNotice != "" {
+		parts = append([]string{m.crossWriteNotice}, parts...)
 	}
 	left := strings.Join(parts, "  ·  ")
 

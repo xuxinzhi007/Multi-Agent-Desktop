@@ -473,7 +473,7 @@ func TestCloseStaleCard(t *testing.T) {
 		},
 	})
 	s.log.SetPath(filepath.Join(t.TempDir(), "feishu-rooms.json"))
-	s.log.Remember("om_old")
+	s.log.Remember("om_old", "")
 	s.stops = func(context.Context, string, string, string) ([]string, error) { return nil, nil }
 	s.closeStale("cli", "sec")
 	if id != "om_old" || text != droppedLine || stop != "" {

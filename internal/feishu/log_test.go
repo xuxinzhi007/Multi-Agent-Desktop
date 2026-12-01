@@ -36,7 +36,7 @@ func TestLiveCardSurvivesRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "feishu-rooms.json")
 	l := NewLog()
 	l.SetPath(path)
-	l.Remember("om_card")
+	l.Remember("om_card", "")
 	again := NewLog()
 	again.SetPath(path)
 	if again.Recall() != "om_card" {

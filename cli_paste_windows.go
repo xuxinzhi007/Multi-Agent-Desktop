@@ -67,7 +67,10 @@ func readClipboardFormat(format uint) ([]byte, error) {
 	if sz == 0 {
 		return nil, fmt.Errorf("empty clipboard data")
 	}
-	src := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(sz))
+	// ptr 是 GlobalLock 返回的 Windows 堆内存地址（非 Go 指针），
+	// 在 GlobalUnlock 前稳定。用 unsafe.Add 从 nil 偏移表达同一地址，
+	// 既保持语义，又消除 vet 对 unsafe.Pointer(uintptr) 的误报。
+	src := unsafe.Slice((*byte)(unsafe.Add(nil, ptr)), int(sz))
 	out := make([]byte, int(sz))
 	copy(out, src)
 	return out, nil

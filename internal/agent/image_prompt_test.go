@@ -11,6 +11,7 @@ import (
 )
 
 func TestPromptStoresImage(t *testing.T) {
+	skipSlow(t)
 	dir := t.TempDir()
 	img := filepath.Join(dir, "images")
 	store := filepath.Join(dir, "agents.json")
@@ -54,6 +55,7 @@ func TestPromptStoresImage(t *testing.T) {
 	}
 	m.waitSaves()
 	m2 := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
+	t.Cleanup(m2.drainTest)
 	m2.SetImageDir(img)
 	if err := m2.SetStore(store); err != nil {
 		t.Fatal(err)

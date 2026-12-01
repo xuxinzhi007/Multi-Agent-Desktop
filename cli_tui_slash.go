@@ -123,6 +123,10 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 	case "/mode":
 		m.pushSystem(m.cmdMode(arg))
 	case "/agents":
+		if strings.TrimSpace(arg) == "" && m.openAgentsPicker() {
+			m.layout()
+			return m, nil
+		}
 		m.pushSystem(m.cmdAgents(arg))
 	case "/logs":
 		out, prompt := m.cmdLogs(arg)

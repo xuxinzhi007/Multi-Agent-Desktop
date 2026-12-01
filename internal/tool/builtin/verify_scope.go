@@ -115,10 +115,13 @@ func goTestStep(workDir string) (verifyStep, bool) {
 	if len(pkgs) == 0 {
 		return verifyStep{}, false
 	}
-	args := append([]string{"go", "test"}, pkgs...)
+	// -vet=off：vet 已由独立步骤全仓跑过，go test 默认再跑一遍 vet 子集是重复劳动，
+	// 还会把存量 vet 告警变成测试步骤的「[build failed]」，让归因无从下手。
+	args := append([]string{"go", "test", "-vet=off"}, pkgs...)
 	return verifyStep{
 		Kind:    "go",
-		Command: "go test " + strings.Join(pkgs, " "),
+		Check:   "test",
+		Command: "go test -vet=off " + strings.Join(pkgs, " "),
 		Direct:  args,
 	}, true
 }
@@ -204,15 +207,6 @@ func tsNativeSteps(workDir string) []verifyStep {
 		}
 	}
 	return steps
-}
-
-// tsLintStep 只在仓库里真的配了 lint 脚本时才跑。
-// 没配就别假装验过 —— 跑一条不存在的脚本只会给模型一条误导性的红。
-func tsLintStep(workDir string) (verifyStep, bool) {
-	if strings.TrimSpace(packageScripts(workDir)["lint"]) == "" {
-		return verifyStep{}, false
-	}
-	return verifyStep{Kind: "ts", Command: "npm run lint", Direct: []string{"npm", "run", "lint"}}, true
 }
 
 // changedTestFiles 是本次改动里的测试文件。

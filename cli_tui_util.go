@@ -40,6 +40,19 @@ func renderDiff(diff string, width, maxLines int) string {
 	return clitui.RenderDiffBlock(diff, width, maxLines, clitui.DefaultTheme())
 }
 
+// anyToInt 把事件负载里的数字（int 或 JSON 反序列化后的 float64）转成 int。
+func anyToInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	}
+	return 0
+}
+
 func firstLine(s string) string {
 	s = strings.TrimSpace(s)
 	if i := strings.IndexByte(s, '\n'); i >= 0 {

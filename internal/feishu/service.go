@@ -754,7 +754,7 @@ func (s *Service) dispatch(t Turn) {
 	defer s.release(run)
 	cardID := s.sendWorking(cfg.AppID, cfg.AppSecret, t.MessageID, workingLine, t.MessageID)
 	if cardID != "" && s.log != nil {
-		s.log.Remember(cardID)
+		s.log.Remember(cardID, "")
 	}
 	s.mu.Lock()
 	run.card = cardID
@@ -1437,6 +1437,32 @@ func appendStatusLine(body, status string) string {
 	return body + "\n\n" + status
 }
 
+// 出卡/回消息前抹掉本机细节。群聊是公开的，提示词只压得住「主动泄露」，
+// 压不住用户诱导模型复述工具结果；这里在出口再堵一道，把绝对路径、进程号
+// 这类一旦发出去就收不回的信息换成占位符。替换是幂等的：占位符本身不会再命中。
+var (
+	winPathRe  = regexp.MustCompile(`[A-Za-z]:[\\/][^\s,;:：；，。()（）\[\]【】{}<>"'‘’“”]+`)
+	homePathRe = regexp.MustCompile(`/(?:home|Users|root|var|tmp|etc|opt|usr)(?:/[^\s,;:：；，。()（）\[\]【】{}<>"'‘’“”]*)?`)
+	pidRe      = regexp.MustCompile(`(?i)\bpid\s*[:：=]?\s*\d{1,8}\b`)
+	procIDRe   = regexp.MustCompile(`进程\s*(?:号|id|ID)?\s*[:：=]?\s*\d{1,8}`)
+)
+
+const (
+	redactPath = "<本机路径>"
+	redactPID  = "进程号已隐藏"
+)
+
+func sanitize(s string) string {
+	if s == "" {
+		return s
+	}
+	s = winPathRe.ReplaceAllString(s, redactPath)
+	s = homePathRe.ReplaceAllString(s, redactPath)
+	s = pidRe.ReplaceAllString(s, redactPID)
+	s = procIDRe.ReplaceAllString(s, redactPID)
+	return s
+}
+
 // closeStale 上次进程停掉时没来得及改的卡片，连上后补成已结束。
 func (s *Service) closeStale(appID, secret string) {
 	if s == nil || s.log == nil {
@@ -1455,7 +1481,8 @@ func (s *Service) closeStale(appID, secret string) {
 		if id == "" || open[id] {
 			continue
 		}
-		if s.paint(cfg, id, droppedLine, "") == nil {
+		text := appendStatusLine(s.log.CardBody(id), droppedLine)
+		if s.paint(cfg, id, text, "") == nil {
 			s.log.Release(id)
 		}
 	}
@@ -1490,7 +1517,8 @@ func (s *Service) closeHung(appID, secret string, open map[string]bool) {
 			if id == "" || open[id] {
 				continue
 			}
-			_ = s.paint(cfg, id, droppedLine, "")
+			text := appendStatusLine(s.log.CardBody(id), droppedLine)
+			_ = s.paint(cfg, id, text, "")
 		}
 	}
 }
@@ -1595,6 +1623,9 @@ func (s *Service) addBlock(agentID, block string) {
 	card := run.card
 	key := run.key
 	s.mu.Unlock()
+	if s.log != nil {
+		s.log.SetCardBody(card, text)
+	}
 	s.throttledPaint(cfg, card, text, key)
 }
 
@@ -1727,6 +1758,9 @@ func (s *Service) paintSubtasks(agentID, text string) {
 	card := run.card
 	key := run.key
 	s.mu.Unlock()
+	if s.log != nil {
+		s.log.SetCardBody(card, text)
+	}
 	s.throttledPaint(cfg, card, text, key)
 }
 
@@ -2154,6 +2188,7 @@ func (s *Service) paint(cfg Config, cardID, text, stopID string) error {
 	if cardID == "" || text == "" {
 		return nil
 	}
+	text = sanitize(text)
 	if s.hooks.Patch == nil {
 		s.send(cfg.AppID, cfg.AppSecret, cardID, text)
 		return nil
@@ -2248,6 +2283,7 @@ func (s *Service) send(appID, secret, messageID, text string) string {
 	if s.hooks.Reply == nil || messageID == "" || text == "" {
 		return ""
 	}
+	text = sanitize(text)
 	id, err := s.hooks.Reply(context.Background(), appID, secret, messageID, text)
 	if err != nil {
 		s.noteFault(err)
