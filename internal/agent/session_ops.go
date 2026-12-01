@@ -5,12 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/skill"
@@ -45,76 +43,15 @@ type guideCacheEntry struct {
 	size     int64
 }
 
-// workspaceGuideFor 是 LoadWorkspaceGuide 的每轮热路径缓存版。
-//
-// 每次 loop 提问都要把 AGENTS.md / CLAUDE.md 塞进系统提示；文件没变时反复
-// os.Open + io.ReadAll 是纯浪费，也让 system 前缀的装配路径每轮都在做磁盘 IO。
-// 命中条件用 mtime + size：文件一改（保存 / 覆盖）mtime 就变，缓存自然失效。
-// 未找到时不做负缓存（仍每轮 stat 一次，但 stat 比读文件便宜得多）。
+// workspaceGuideFor 把仓库规范和始终生效的规则装进这一轮。
+// 正文放在系统提示的动态段，不进冻结的静态前缀。
 func (m *Manager) workspaceGuideFor(workDir string) (fileName, content string) {
-	w := strings.TrimSpace(workDir)
-	if w == "" {
-		return "", ""
-	}
-	for _, name := range []string{"AGENTS.md", "CLAUDE.md", ".cursorrules"} {
-		fp := filepath.Join(w, name)
-		fi, err := os.Stat(fp)
-		if err != nil {
-			continue
-		}
-		key := fp
-		m.cacheMu.Lock()
-		e, ok := m.guideCache[key]
-		m.cacheMu.Unlock()
-		if ok && e.modTime.Equal(fi.ModTime()) && e.size == fi.Size() {
-			return e.fileName, e.content
-		}
-		fn, txt := readGuideFile(name, fp)
-		if txt == "" {
-			continue
-		}
-		m.cacheMu.Lock()
-		m.guideCache[key] = guideCacheEntry{fileName: fn, content: txt, modTime: fi.ModTime(), size: fi.Size()}
-		m.cacheMu.Unlock()
-		return fn, txt
-	}
-	return "", ""
+	return loadInstructions(workDir, defaultGlobalInstructionsPath())
 }
 
-// LoadWorkspaceGuide 按主流约定查找工作区根目录下的项目规范文档（AGENTS.md / CLAUDE.md / .cursorrules），
-// 并在不破坏上下文预算的前提下安全裁剪（上限 4000 字符）。
+// LoadWorkspaceGuide 与回合注入用同一份加载结果。
 func LoadWorkspaceGuide(workDir string) (fileName, content string) {
-	w := strings.TrimSpace(workDir)
-	if w == "" {
-		return "", ""
-	}
-	for _, name := range []string{"AGENTS.md", "CLAUDE.md", ".cursorrules"} {
-		if fn, txt := readGuideFile(name, filepath.Join(w, name)); txt != "" {
-			return fn, txt
-		}
-	}
-	return "", ""
-}
-
-// readGuideFile 读一个候选规范文件并做 4000 字符裁剪；读不到或为空返回空串。
-func readGuideFile(name, fp string) (fileName, content string) {
-	f, err := os.Open(fp)
-	if err != nil {
-		return "", ""
-	}
-	defer f.Close()
-	buf, rerr := io.ReadAll(io.LimitReader(f, 16384))
-	if rerr != nil || len(buf) == 0 {
-		return "", ""
-	}
-	txt := strings.TrimSpace(string(buf))
-	if txt == "" {
-		return "", ""
-	}
-	if utf8.RuneCountInString(txt) > 4000 {
-		txt = clipRunes(txt, 4000) + "\n...[项目规范过长已截断，完整内容可用 read_file 查看]"
-	}
-	return name, txt
+	return loadInstructions(workDir, defaultGlobalInstructionsPath())
 }
 
 // EstimateContextUsage 估算下一轮会发给模型多少 token，供 CLI 状态栏与 /context 展示。

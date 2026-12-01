@@ -542,7 +542,7 @@ func (w *WriteFile) Execute(ctx context.Context, raw json.RawMessage) tool.Resul
 	}
 	rememberWriteScoped(w.Scope, abs)
 	content := fmt.Sprintf("wrote %d bytes to %s", len(in.Content), in.Path)
-	if note := goSyntaxNote(displayPath(in.Path), in.Content); note != "" {
+	if note := goDiagnoseNote(ctx, displayPath(in.Path), in.Content, abs); note != "" {
 		content += "\n" + note
 	}
 	res := tool.OK(content)
@@ -674,7 +674,7 @@ func (e *EditFile) Execute(ctx context.Context, raw json.RawMessage) tool.Result
 	if note := p.Hit.note(); note != "" {
 		content += "\n" + note
 	}
-	if note := goSyntaxNote(displayPath(p.Path), p.After); note != "" {
+	if note := goDiagnoseNote(ctx, displayPath(p.Path), p.After, p.Abs); note != "" {
 		content += "\n" + note
 	}
 	res := tool.OK(content)

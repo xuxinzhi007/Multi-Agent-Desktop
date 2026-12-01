@@ -9,6 +9,31 @@ import (
 	"multi-agent-desktop/internal/tool"
 )
 
+func TestMain(m *testing.M) {
+	testBlindWrite = true
+	os.Exit(m.Run())
+}
+
+func TestExistingFileRejectsWriteWithoutVersion(t *testing.T) {
+	testBlindWrite = false
+	t.Cleanup(func() { testBlindWrite = true })
+
+	dir := tmpDir(t)
+	path := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(path, []byte("package a\n\nvar X = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w := &WriteFile{WorkDir: dir}
+	res := invoke(t, w, `{"path":"a.go","content":"package a\n\nvar X = 2\n"}`)
+	if res.Status != tool.StatusError || !strings.Contains(res.Content, "STALE_WRITE") {
+		t.Fatalf("已存在的文件不带 ifVersion 必须拒绝：%q %s", res.Status, res.Content)
+	}
+	data, _ := os.ReadFile(path)
+	if string(data) != "package a\n\nvar X = 1\n" {
+		t.Fatalf("拒绝后文件被改了：%q", data)
+	}
+}
+
 // 写安全的核心场景：读 → 别人改 → 再写，必须失败而不是静默覆盖。
 // 这条测试对应真实事故：两个会话同时改一个文件，后写者把先写者盖掉。
 func TestWriteRejectsWhenFileChangedAfterRead(t *testing.T) {

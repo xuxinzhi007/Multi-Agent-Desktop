@@ -11,8 +11,8 @@ import (
 
 // delegate 工具：把能独立完成的活交给子任务并行做，最后把结论收回来。
 //
-// 默认是临时子任务（read / write）：独立上下文、在父会话目录里干、跑完只交回结论，
-// 不建会话也不开工作树。要隔离时显式用 isolated，那条才建子会话和工作树。
+// 默认是临时子任务：read / research 在父目录只读，write 在 git 仓库里开工作树。
+// 都不建常驻会话。isolated 才建常驻子会话和工作树，改动留在分支上等合并。
 //
 // 和 Supervisor 的区别：子任务列表由模型在工具调用里直接给出，
 // 不再额外调一次模型去拆（那就成了双重推理）。执行内核都是 delegate.go 的 runSpawn。
@@ -36,7 +36,7 @@ func (*delegateTool) Description() string {
 		"mode 分四种：\n" +
 		"- read：只读本地仓库。查找 / 分析 / 总结，只有 read_file、grep、glob、repo_map。不联网。\n" +
 		"- research：只读 + 联网。read 的全部能力再加 web_search / web_fetch，用来查这个仓库之外的最新资料、官方文档、和主流实现对比。\n" +
-		"- write：在你的工作目录里直接改代码、跑命令，改动立刻生效；回传里会列出它改了哪些文件。\n" +
+		"- write：在独立 git 工作树里改代码、跑命令，不建常驻会话；不是 git 仓库时才退回你的工作目录。回传里会列出它改了哪些文件。\n" +
 		"- isolated：另开一个常驻子会话和独立 git 工作树，改动留在单独分支上，之后要你合并。只在需要隔离试验时用。\n" +
 		"省略 mode 时按任务文本推断：有写词→write，有调研词（对比/调研/主流/最新）→research，其余→read。拿不准时写 read，不要靠推断拿写权限。\n\n" +
 		"子任务看不到你之前的对话，只会收到你写在 task 里的内容：把目标、相关文件路径、你已经知道的结论写全。" +
@@ -56,7 +56,7 @@ func (*delegateTool) Schema() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
 		"properties": {
-			"mode": {"type": "string", "enum": ["read", "research", "write", "isolated"], "description": "这批子任务的统一形态。read=只读本地仓库；research=只读+联网调研；write=在你的工作目录里直接改；isolated=常驻子会话+独立工作树。省略则按每个任务的文本推断，拿不准按 read。"},
+			"mode": {"type": "string", "enum": ["read", "research", "write", "isolated"], "description": "这批子任务的统一形态。read=只读本地仓库；research=只读+联网调研；write=在独立 git 工作树里改，不是仓库时退回主目录；isolated=常驻子会话+独立工作树。省略则按每个任务的文本推断，拿不准按 read。"},
 			"tasks": {
 				"type": "array",
 				"minItems": 1,

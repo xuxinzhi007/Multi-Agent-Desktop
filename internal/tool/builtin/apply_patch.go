@@ -337,7 +337,7 @@ func (a *ApplyPatch) Execute(ctx context.Context, raw json.RawMessage) tool.Resu
 			fmt.Fprintf(&summary, "  %s\n", note)
 		}
 		if it.Entry.Op != patchOpDelete {
-			if note := goSyntaxNote(it.Rel, it.After); note != "" {
+			if note := goDiagnoseNote(ctx, it.Rel, it.After, it.Abs); note != "" {
 				summary.WriteString(note + "\n")
 			}
 		}

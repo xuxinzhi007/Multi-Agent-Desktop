@@ -148,10 +148,15 @@ func (e *staleWriteError) Error() string {
 
 // writeGuard 是写之前的唯一校验入口，返回当前版本（写成功后用它更新状态）。
 //
-// 规则（两条都要，缺一条就会漏掉一半场景）：
-//  1. 给了 ifVersion：必须等于磁盘当前版本。等于说明"我要改的就是我手里这份"。
-//  2. 没给：只在"本进程读过这个文件、且版本已经变了"时拒绝。
-//     没读过的新文件不拦——否则模型写新文件要先读一个不存在的文件。
+// 规则：
+//  1. 文件已存在就必须带 ifVersion，且等于磁盘当前版本。
+//     没读过就写，会把别的会话刚改的内容盖掉。
+//  2. 新文件没有旧版本，调用方在 Stat 不到时不要进来。
+//
+// testBlindWrite 只给本包那些测锚点、不测写安全的旧用例放开。
+// 生产路径保持 false。写安全用例会在自己的测试里把它关掉。
+var testBlindWrite bool
+
 func writeGuard(abs, ifVersion string) (fileVersion, error) {
 	return writeGuardScoped("", abs, ifVersion)
 }
@@ -161,26 +166,34 @@ func writeGuardScoped(scope, abs, ifVersion string) (fileVersion, error) {
 	if err != nil {
 		return fileVersion{}, err
 	}
-	if ifVersion != "" {
-		if ifVersion != cur.String() && ifVersion != cur.short() {
-			return cur, &staleWriteError{
-				path:   abs,
-				reason: "的版本与 ifVersion 不一致，说明已被改过",
-				want:   ifVersion,
-				have:   cur.short(),
+	if ifVersion == "" {
+		if testBlindWrite {
+			if st, ok := remembered(scope, abs); ok && st.version != cur.String() {
+				old := st.version
+				if len(old) >= 12 {
+					old = old[:12]
+				}
+				return cur, &staleWriteError{
+					path:   abs,
+					reason: "在你读取之后被改过（可能来自另一个会话）",
+					want:   old,
+					have:   cur.short(),
+				}
 			}
-		}
-		return cur, nil
-	}
-	if st, ok := remembered(scope, abs); ok && st.version != cur.String() {
-		old := st.version
-		if len(old) >= 12 {
-			old = old[:12]
+			return cur, nil
 		}
 		return cur, &staleWriteError{
 			path:   abs,
-			reason: "在你读取之后被改过（可能来自另一个会话）",
-			want:   old,
+			reason: "已存在。先 read_file，再把返回的 ifVersion 带上",
+			want:   "(missing)",
+			have:   cur.short(),
+		}
+	}
+	if ifVersion != cur.String() && ifVersion != cur.short() {
+		return cur, &staleWriteError{
+			path:   abs,
+			reason: "的版本与 ifVersion 不一致，说明已被改过",
+			want:   ifVersion,
 			have:   cur.short(),
 		}
 	}

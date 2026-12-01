@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,8 +16,25 @@ import (
 
 // editThenReport 是临时写任务的最小剧本：改一个文件，然后交一句结论。
 // 改的是代码文件时循环会拦一次要求 verify，所以后面多垫一句收尾。
-func editThenReport(path, oldText, newText string) *e2eScriptModel {
-	in, _ := json.Marshal(map[string]string{"path": path, "oldText": oldText, "newText": newText})
+func contentVersion(body string) string {
+	sum := sha1.Sum([]byte(body))
+	return hex.EncodeToString(sum[:])[:12]
+}
+
+func gitCommitAll(t *testing.T, dir string) {
+	t.Helper()
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "-m", "wip"}} {
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+}
+
+func editThenReport(path, oldText, newText, fileBody string) *e2eScriptModel {
+	in, _ := json.Marshal(map[string]string{
+		"path": path, "oldText": oldText, "newText": newText, "ifVersion": contentVersion(fileBody),
+	})
 	return &e2eScriptModel{turns: []llm.Turn{
 		{Calls: []tool.Call{{ID: "c1", Name: "edit_file", Input: in}}},
 		{Text: "已经把 " + path + " 改好了"},
@@ -22,15 +42,17 @@ func editThenReport(path, oldText, newText string) *e2eScriptModel {
 	}}
 }
 
-// write 子任务是主流形态：临时的、在父会话目录里直接改、不留会话也不开工作树。
-func TestDelegateWriteModeEditsInParentDirWithoutSession(t *testing.T) {
+// write 子任务在 git 仓库里开工作树改，不留常驻会话，也不改主目录。
+func TestDelegateWriteModeEditsInWorktreeWithoutSession(t *testing.T) {
 	repo := gitRepo(t)
+	body := "# 说明\n\n旧的一行\n"
 	target := filepath.Join(repo, "notes.md")
-	if err := os.WriteFile(target, []byte("# 说明\n\n旧的一行\n"), 0o644); err != nil {
+	if err := os.WriteFile(target, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	gitCommitAll(t, repo)
 	m := newTestManager(t)
-	m.testModel = editThenReport("notes.md", "旧的一行", "新的一行")
+	m.testModel = editThenReport("notes.md", "旧的一行", "新的一行", body)
 	parent := m.Create("", "主会话", "工程师")
 	if err := m.SetAgentWorkDir(parent.ID, repo); err != nil {
 		t.Fatal(err)
@@ -47,14 +69,26 @@ func TestDelegateWriteModeEditsInParentDirWithoutSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(got), "新的一行") {
-		t.Fatalf("改动应当直接落在父会话的目录里：%q", got)
+	if strings.Contains(string(got), "新的一行") {
+		t.Fatalf("主目录不该被写任务改掉：%q", got)
+	}
+	wt := filepath.Join(filepath.Dir(repo), ".mad-worktrees", filepath.Base(repo))
+	found := false
+	_ = filepath.Walk(wt, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || filepath.Base(path) != "notes.md" {
+			return nil
+		}
+		b, rerr := os.ReadFile(path)
+		if rerr == nil && strings.Contains(string(b), "新的一行") {
+			found = true
+		}
+		return nil
+	})
+	if !found {
+		t.Fatalf("改动应当落在 %s 下的工作树里", wt)
 	}
 	if n := len(m.List()); n != 1 {
 		t.Fatalf("临时子任务不该进会话名单，实际 %d 个", n)
-	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(repo), ".mad-worktrees")); !os.IsNotExist(err) {
-		t.Fatalf("临时子任务不该开工作树：%v", err)
 	}
 	for _, want := range []string{"改说明", "已经把 notes.md 改好了", "改动文件", "notes.md (+1 -1)"} {
 		if !strings.Contains(res.Content, want) {
@@ -69,11 +103,13 @@ func TestDelegateWriteModeEditsInParentDirWithoutSession(t *testing.T) {
 // 子任务改了代码文件：结果要带标记，父会话的循环靠它在收尾前要求 verify。
 func TestDelegateWriteModeFlagsCodeChanges(t *testing.T) {
 	repo := gitRepo(t)
-	if err := os.WriteFile(filepath.Join(repo, "a.go"), []byte("package a\n\nfunc Old() {}\n"), 0o644); err != nil {
+	body := "package a\n\nfunc Old() {}\n"
+	if err := os.WriteFile(filepath.Join(repo, "a.go"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	gitCommitAll(t, repo)
 	m := newTestManager(t)
-	m.testModel = editThenReport("a.go", "func Old() {}", "func New() {}")
+	m.testModel = editThenReport("a.go", "func Old() {}", "func New() {}", body)
 	parent := m.Create("", "主会话", "工程师")
 	if err := m.SetAgentWorkDir(parent.ID, repo); err != nil {
 		t.Fatal(err)
@@ -97,12 +133,14 @@ func TestDelegateWriteModeFlagsCodeChanges(t *testing.T) {
 // 界面靠它把子任务的改动显示在父对话里。
 func TestDelegateWriteModeForwardsDiffToParent(t *testing.T) {
 	repo := gitRepo(t)
-	if err := os.WriteFile(filepath.Join(repo, "notes.md"), []byte("旧的一行\n"), 0o644); err != nil {
+	body := "旧的一行\n"
+	if err := os.WriteFile(filepath.Join(repo, "notes.md"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	gitCommitAll(t, repo)
 	m, collector := newCollectingManager()
 	t.Cleanup(m.drainTest)
-	m.testModel = editThenReport("notes.md", "旧的一行", "新的一行")
+	m.testModel = editThenReport("notes.md", "旧的一行", "新的一行", body)
 	parent := m.Create("", "主会话", "工程师")
 	if err := m.SetAgentWorkDir(parent.ID, repo); err != nil {
 		t.Fatal(err)
@@ -255,14 +293,13 @@ func TestSystemPromptTellsWhenToDelegate(t *testing.T) {
 // 保留为路由规则，而不是把派活雪藏成「只留给两种情况」。
 func TestSystemPromptSeparatesConcurrencyFromDelegation(t *testing.T) {
 	static := loopSystemPromptStatic(identity{Name: "后端", ID: "a1"})
-	for _, want := range []string{"禁止", "同一轮并发", "不派活", "不回结构化 diff", "判断标准"} {
+	for _, want := range []string{"严禁", "同一轮并发", "不派活", "不回结构化 diff", "独立工作树"} {
 		if !strings.Contains(static, want) {
 			t.Fatalf("系统提示缺 %q：\n%s", want, static)
 		}
 	}
-	// 并行与派活必须是可发现的默认能力，不能被写成例外。
-	if !strings.Contains(static, "并行是默认能力") {
-		t.Fatalf("并行应写成默认能力：\n%s", static)
+	if strings.Contains(static, "并行是默认能力") {
+		t.Fatalf("派活不该再写成默认能力：\n%s", static)
 	}
 	if strings.Contains(static, "只留给两种情况") {
 		t.Fatalf("派活不该被雪藏成例外：\n%s", static)

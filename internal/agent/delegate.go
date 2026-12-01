@@ -14,6 +14,7 @@ import (
 	"multi-agent-desktop/internal/tool"
 	"multi-agent-desktop/internal/tool/builtin"
 	"multi-agent-desktop/internal/workdir"
+	"multi-agent-desktop/internal/worktree"
 )
 
 // 派活：把一个任务切成几块，各建一个子会话并行做，再把结果收成一条汇总。
@@ -48,8 +49,8 @@ const (
 //   - research：临时子任务，只读 + 联网。read 的全部能力再加 web_search / web_fetch。
 //     单独分一档是因为读文件跟查资料是两件事：给 read 配联网会让「读一下这个函数」
 //     也去开网页，而能力描述里只说「只有读文件和搜索工具」，模型无从判断边界。
-//   - write：临时子任务，能改。不建会话、不开工作树，直接在父会话的目录里改，
-//     改动立刻生效；回传里附上改了哪些文件。
+//   - write：临时子任务，能改。不建常驻会话。目录是 git 仓库时开独立工作树，
+//     改动留在那棵树上；不是仓库时退回父会话目录。回传里附上改了哪些文件。
 //   - isolated：重路径——建常驻子会话、开独立 git 工作树、落 agents.json，改动留在
 //     单独分支上。只在显式要求隔离时用；Supervisor 会话固定走这条。
 //
@@ -101,6 +102,8 @@ type spawnResult struct {
 	timedOut bool
 	// transient 为真表示这是临时子任务（read / write）：没有常驻子会话，agent 只是个带名字的桩。
 	transient bool
+	// workDir 非空时，临时写任务在这棵工作树里改，不在父会话目录里改。
+	workDir string
 	// log 在临时写任务运行期间累计它改过的文件；changes 是汇总时从 log 取出的快照。
 	// 两者都由工具结果统计，不取自模型的自述。
 	log     *changeLog
@@ -331,12 +334,22 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 		}
 
 		if t.Mode != spawnModeIsolated {
-			// 轻路径：不建常驻会话、不开工作树。agent 只是个带名字的桩，
+			// 轻路径：不建常驻会话。agent 只是个带名字的桩，
 			// 真正的执行体是 runTransient 里的临时 loop，跑完即丢。
+			// write 在 git 仓库里另开工作树，避免和主目录互相覆盖。
 			prefix, iso := "subread", "只读临时运行：不开工作树、不落会话，只回摘要"
+			var wtPath, branch string
 			switch t.Mode {
 			case spawnModeWrite:
-				prefix, iso = "subwork", "临时子任务：在主会话目录里直接改，不开工作树、不落会话"
+				prefix = "subwork"
+				info, werr := worktree.Add(ctx, opts.baseDir, name)
+				if werr != nil {
+					iso = "未隔离，改在主目录：" + errText(werr)
+				} else {
+					wtPath = info.Path
+					branch = info.Branch
+					iso = "独立工作树 " + info.Branch + "：不建常驻会话，改动留在这棵工作树"
+				}
 			case spawnModeResearch:
 				prefix, iso = "subresearch", "只读 + 联网临时运行：不开工作树、不落会话，只回摘要"
 			}
@@ -349,7 +362,9 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 				agent:     stub,
 				task:      t,
 				transient: true,
+				branch:    branch,
 				iso:       iso,
+				workDir:   wtPath,
 				log:       &changeLog{observDir: m.ObservDir(), childID: stub.ID, budget: changeLogDiffBudget},
 			})
 			continue
@@ -426,7 +441,7 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 			if k.transient {
 				childCtx, cancel := context.WithTimeout(spawnCtx, delegateChildWallMS*time.Millisecond)
 				defer cancel()
-				out, err := m.runTransient(childCtx, parent, k.task, k.agent.Name, batchID, k.agent.ID, k.log)
+				out, err := m.runTransient(childCtx, parent, k.task, k.agent.Name, batchID, k.agent.ID, k.workDir, k.log)
 				ch <- outcome{idx: i, out: out, err: err, durMS: time.Since(started).Milliseconds()}
 				return
 			}
@@ -774,7 +789,7 @@ func (m *Manager) runTransientRead(ctx context.Context, parent *Agent, t spawnTa
 	if len(batchInfo) >= 2 {
 		batchID, childID = batchInfo[0], batchInfo[1]
 	}
-	return m.runTransient(ctx, parent, t, name, batchID, childID, nil)
+	return m.runTransient(ctx, parent, t, name, batchID, childID, "", nil)
 }
 
 // runTransient 在同进程里跑一个临时子任务（read 或 write，看 t.Mode）。
@@ -786,11 +801,14 @@ func (m *Manager) runTransientRead(ctx context.Context, parent *Agent, t spawnTa
 //   - 只把最终文本回给父级；write 任务改过的文件记进 log。
 //
 // 生命周期：挂在传入的父 ctx 上，父停止即取消；另叠一层墙钟看门狗防挂死。
-func (m *Manager) runTransient(ctx context.Context, parent *Agent, t spawnTask, name, batchID, childID string, log *changeLog) (string, error) {
+func (m *Manager) runTransient(ctx context.Context, parent *Agent, t spawnTask, name, batchID, childID, workDirOverride string, log *changeLog) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	workDir := parent.EffectiveWorkDir(m)
+	if workDirOverride != "" {
+		workDir = workDirOverride
+	}
 	if workDir == "" {
 		return "", spawnError{"这个会话还没有文件夹"}
 	}
@@ -810,7 +828,11 @@ func (m *Manager) runTransient(ctx context.Context, parent *Agent, t spawnTask, 
 	iso := "只读临时运行：不开工作树，只做调研 / 分析 / 查找，不要修改、新建或删除任何文件，不要跑测试或命令。"
 	switch t.Mode {
 	case spawnModeWrite:
-		iso = "你在主会话的工作目录里直接干活，改动立刻生效，没有独立工作树。只改这块任务需要的文件。"
+		if workDirOverride != "" {
+			iso = "你在独立工作树里改这块任务的文件，不要改主目录。写入已有文件必须带 read_file 返回的 ifVersion。"
+		} else {
+			iso = "这个目录开不了工作树，你在主会话目录里直接改。写入已有文件必须带 read_file 返回的 ifVersion。"
+		}
 		// 子任务跑完，它的读写版本记录就没人再用了：这个 id 不会再出现。
 		defer builtin.ForgetScope(a.ID)
 	case spawnModeResearch:
@@ -1192,7 +1214,7 @@ func subagentSystemPrompt(who identity, mode, workDir string, extra []string) st
 		lines = append(lines,
 			"1. 先读再改。改文件前先 read_file 看清现状；定位代码时在同一轮并发调用多个只读工具（repo_map / glob / grep / read_file），不要逐个串行试探。",
 			"2. edit_file 的 oldText 要和文件一致（含缩进），且只能命中一处。",
-			"3. 只改这块任务需要的文件。别的子任务可能同时在改别的文件：写入被拒并提示 STALE_WRITE 时，先重新 read_file 再改，不要覆盖别人的改动。",
+			"3. 只改这块任务需要的文件。已有文件先 read_file，写入时带上 ifVersion。被拒并提示 STALE_WRITE 时，先重新读再改。",
 			"4. 工具失败时先读错误再决定改参数还是换路，不要原样重试。",
 			"5. 改了代码，交回之前调用 verify；没过就继续修，修不动就在结论里如实写卡在哪。",
 			"6. 不要反问。最后一条消息就是交回去的全部内容：做了什么、改了哪些文件、还剩什么没做。不要贴大段代码。",
