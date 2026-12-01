@@ -218,21 +218,25 @@ const maxInitialTranscriptMsgs = 120
 var spinFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 type cliModel struct {
-	mgr              *agent.Manager
-	uiPump           *uiPump
-	plugins          *plugin.Manager
-	agentID          string
-	ctx              context.Context
-	theme            clitui.Theme
-	vp               clitui.VScroll
-	input            clitui.Editor
-	suggest          clitui.Suggest
-	picker           clitui.Picker
-	approvals        clitui.ApprovalBar
-	toolModal        clitui.ToolModal
-	feishu           clitui.FeishuPanel
-	feishuSrc        feishuSource
-	feishuOffWhy     string // 没接上 Hub 的原因（已有进程占着锁等）
+	mgr          *agent.Manager
+	uiPump       *uiPump
+	plugins      *plugin.Manager
+	agentID      string
+	ctx          context.Context
+	theme        clitui.Theme
+	vp           clitui.VScroll
+	input        clitui.Editor
+	suggest      clitui.Suggest
+	picker       clitui.Picker
+	approvals    clitui.ApprovalBar
+	toolModal    clitui.ToolModal
+	feishu       clitui.FeishuPanel
+	feishuSrc    feishuSource
+	feishuOffWhy string // 没接上 Hub 的原因（已有进程占着锁等）
+	// feishuRev / feishuCache 是飞书房间的增量同步状态：
+	// 只把变过的房间重新转换，其余复用，避免每来一条消息就全量重建。
+	feishuRev        uint64
+	feishuCache      []clitui.FeishuRoom
 	cmds             []slashCmd
 	cells            []transcriptCell
 	tools            []clitui.ToolRecord
@@ -1280,10 +1284,49 @@ func (m *cliModel) renderCellCached(idx int) string {
 	return out
 }
 
+// maxLiveCells 是内存里保留的 cell 上限。长任务跑几个小时会累积上千个
+// cell，每个都带着原文和渲染缓存；不设上限进程只会一路涨。
+//
+// 超出的部分不是丢掉，而是折叠成一条摘要——用户仍然知道「前面还有内容」，
+// 只是不再逐条渲染。要回看完整历史走 /export 或 /resume。
+const maxLiveCells = 600
+
+// trimCells 把过老的 cell 折成一条提示，控制内存和每帧遍历量。
+//
+// 只折叠已经结束的：正在流式的 cell 被折掉就等于回答消失了。
+func (m *cliModel) trimCells() {
+	if len(m.cells) <= maxLiveCells {
+		return
+	}
+	keep := maxLiveCells * 3 / 4
+	cut := len(m.cells) - keep
+	// 从后往前找切点意义不大；直接确认 cut 之前的都已经结束。
+	for cut > 0 && !m.cells[cut].done {
+		cut--
+	}
+	if cut <= 0 {
+		return
+	}
+	dropped := cut
+	folded := transcriptCell{
+		kind: cellSystem,
+		raw:  fmt.Sprintf("（更早的 %d 条记录已折叠以控制内存。要看完整历史用 /export 导出，或在会话里 /resume 重开）", dropped),
+		done: true,
+	}
+	rest := append([]transcriptCell{folded}, m.cells[cut:]...)
+	m.cells = rest
+	// 所有这些索引都跟着细胞一起挪了，全部重算。
+	m.liveIdx = -1
+	m.thinkIdx = -1
+	m.lastAssistantIdx = -1
+	m.liveWorkAt = -1
+}
+
 // rebuildViewport 重绘输出区。scrollBottom 为 true 时强制跳到最新（用户发送、
 // 切换会话、斜杠结果等明确的“看最新”动作）。流式/工具/子任务更新必须传 false：
 // VScroll 只在用户本来就贴底跟随时报底，上翻后不会被拽回去。
 func (m *cliModel) rebuildViewport(scrollBottom bool) {
+	m.trimCells()
 	rendered := make([]string, 0, len(m.cells))
 	for i := range m.cells {
 		rendered = append(rendered, m.renderCellCached(i))

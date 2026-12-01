@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const roomCap = 200
@@ -58,9 +59,23 @@ type Log struct {
 	path  string
 	order []string
 	rooms map[string]*room
+
+	// rev 每次有实质变更就 +1。终端拿它做增量同步：
+	// 版本没变就不必把全部房间和消息再拷一遍。
+	rev uint64
+
+	// 落盘防抖。以前每加一条消息就整份序列化 + 写文件，
+	// 20 个群攒到 4000 条之后单条开销到 4ms 量级；活跃群里
+	// 连续来消息就是持续的磁盘 IO 和锁竞争。
+	// 现在合并成定时一次，退出前 Flush 兜底。
+	dirty     bool
+	flushing  bool
+	saveAfter time.Duration
 }
 
 type room struct {
+	// rev 是这个房间最后一次变更对应的 Log.rev，增量同步按它筛。
+	rev       uint64
 	Name      string
 	Kind      string
 	AgentID   string
@@ -332,7 +347,9 @@ func (l *Log) Name(id, name string) {
 		return
 	}
 	l.mu.Lock()
-	l.room(id).Name = strings.TrimSpace(name)
+	r := l.room(id)
+	r.Name = strings.TrimSpace(name)
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -362,6 +379,7 @@ func (l *Log) Kind(id, kind string) {
 		return
 	}
 	r.Kind = kind
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -372,7 +390,9 @@ func (l *Log) Bind(id, agentID string) {
 		return
 	}
 	l.mu.Lock()
-	l.room(id).AgentID = strings.TrimSpace(agentID)
+	r := l.room(id)
+	r.AgentID = strings.TrimSpace(agentID)
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -390,6 +410,7 @@ func (l *Log) SetBot(id, botID string) {
 		return
 	}
 	r.BotID = botID
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -435,6 +456,7 @@ func (l *Log) SetReadOnly(id string, v bool) {
 		return
 	}
 	r.ReadOnly = v
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -470,6 +492,7 @@ func (l *Log) SetMode(id, mode string) {
 		return
 	}
 	r.Mode = mode
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -500,6 +523,7 @@ func (l *Log) SetMuteUntil(id string, until int64) {
 		return
 	}
 	r.MuteUntil = until
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -525,6 +549,7 @@ func (l *Log) addLocked(line Line) bool {
 	}
 	r.Seen[line.ID] = struct{}{}
 	r.Lines = append(r.Lines, line)
+	l.bump(r)
 	if len(r.Lines) > roomCap {
 		drop := r.Lines[:len(r.Lines)-roomCap]
 		r.Lines = r.Lines[len(r.Lines)-roomCap:]
@@ -576,6 +601,52 @@ func (l *Log) Chats() []Room {
 }
 
 // Rooms 返回给界面的完整记录。
+// Rev 返回当前版本号。只增不减，进程内唯一。
+func (l *Log) Rev() uint64 {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.rev
+}
+
+// RoomsSince 只返回版本 rev 之后有变化的部分。
+//
+// 终端每收到一条消息就要刷新面板，全量深拷贝在群多、消息密的时候是纯浪费。
+// since 传 0 就是全量；返回的 next 交给下次调用。
+//
+// 注意：这里只保证「有变化的房间整体返回」，不做单条增量——
+// 房间内消息是按时间追加的，整体返回比维护偏移量更不容易出错。
+func (l *Log) RoomsSince(since uint64) ([]Room, uint64) {
+	if l == nil {
+		return nil, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if since != 0 && since == l.rev {
+		return nil, l.rev
+	}
+	out := make([]Room, 0, len(l.order))
+	for _, id := range l.order {
+		r := l.rooms[id]
+		if since != 0 && r.rev <= since {
+			continue
+		}
+		lines := append([]Line(nil), r.Lines...)
+		out = append(out, Room{ID: id, Name: roomTitle(r), Kind: r.Kind, AgentID: r.AgentID, BotID: r.BotID, ReadOnly: r.ReadOnly, Messages: lines})
+	}
+	return out, l.rev
+}
+
+// bump 记一次变更。调用方必须已持锁。
+func (l *Log) bump(r *room) {
+	l.rev++
+	if r != nil {
+		r.rev = l.rev
+	}
+}
+
 func (l *Log) Rooms() []Room {
 	if l == nil {
 		return nil
@@ -700,7 +771,48 @@ func roomTitle(r *room) string {
 	return "飞书会话"
 }
 
+// logSaveDelay 是落盘合并窗口。飞书消息是突发来的，一秒好几条很常见；
+// 每条都整份重写会让磁盘和锁都忙起来，攒一小会儿再写毫无感知差异。
+const logSaveDelay = 500 * time.Millisecond
+
+// save 标脏并安排一次落盘。多次调用在窗口内只写一次。
 func (l *Log) save() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.dirty = true
+	if l.flushing {
+		l.mu.Unlock()
+		return
+	}
+	l.flushing = true
+	delay := l.saveAfter
+	if delay <= 0 {
+		delay = logSaveDelay
+	}
+	l.mu.Unlock()
+	time.AfterFunc(delay, l.Flush)
+}
+
+// Flush 立刻把攒着的改动写盘。进程退出、测试收尾都该调一次。
+func (l *Log) Flush() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if !l.dirty {
+		l.flushing = false
+		l.mu.Unlock()
+		return
+	}
+	l.dirty = false
+	l.flushing = false
+	l.mu.Unlock()
+	l.writeNow()
+}
+
+func (l *Log) writeNow() {
 	l.mu.Lock()
 	path := l.path
 	rooms := make([]Room, 0, len(l.order))

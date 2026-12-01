@@ -42,18 +42,19 @@ func TestDropRunKeepsGeneratedContent(t *testing.T) {
 	if !strings.Contains(last, "已经跑出来的结论") {
 		t.Fatalf("已生成的内容被抹掉了：\n%s", last)
 	}
-	if !strings.Contains(last, "服务已经停了") {
+	// 引用常量而不是抄文案：状态行措辞会调整，测试该守的是「补上了状态」。
+	if !strings.Contains(last, droppedLine) {
 		t.Fatalf("应当补上断线状态：\n%s", last)
 	}
 }
 
 // appendStatusLine 是「追加」不是「覆盖」。
 func TestAppendStatusLineKeepsBody(t *testing.T) {
-	got := appendStatusLine("结论一\n结论二\n", "服务已经停了")
+	got := appendStatusLine("结论一\n结论二\n", droppedLine)
 	if !strings.Contains(got, "结论一") || !strings.Contains(got, "结论二") {
 		t.Fatalf("正文丢了：\n%s", got)
 	}
-	if !strings.HasSuffix(got, "服务已经停了") {
+	if !strings.HasSuffix(got, droppedLine) {
 		t.Fatalf("状态应当在末尾：\n%s", got)
 	}
 	if strings.Contains(got, "\n\n\n") {
@@ -62,7 +63,7 @@ func TestAppendStatusLineKeepsBody(t *testing.T) {
 }
 
 func TestAppendStatusLineEmptyBody(t *testing.T) {
-	if got := appendStatusLine("", "服务已经停了"); got != "服务已经停了" {
+	if got := appendStatusLine("", droppedLine); got != droppedLine {
 		t.Fatalf("空正文时应当只给状态，实际 %q", got)
 	}
 }
@@ -129,7 +130,7 @@ func TestFinalizedRunSurvivesDisconnect(t *testing.T) {
 	s.dropRun()
 
 	for _, p := range painted[before:] {
-		if strings.Contains(p, "服务已经停了") {
+		if strings.Contains(p, droppedLine) {
 			t.Fatalf("已定稿的轮次不该被改写成失败：\n%s", p)
 		}
 	}

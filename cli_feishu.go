@@ -66,15 +66,26 @@ func startCLIFeishu(settings *config.Store, h *headlessIO) func() {
 	log.Printf("feishu(cli): 已接上 %d 个机器人（只读）", len(cliFeishuBots(settings)))
 	return func() {
 		bot.Sync(nil)
+		// 防抖窗口里可能还压着没落盘的消息，退出前写掉。
+		bot.Flush()
 		holder.Close()
 	}
 }
 
-// cliFeishuHooks 只留「怎么连」。写钩子一律不给，
-// 于是任何一条飞书消息都不会被终端这个进程回复。
+// cliFeishuHooks 决定终端这个进程能对飞书做什么。
+//
+// 不给 Run / Working / Actions / Decide：终端不回消息、不建卡片、不批审批。
+// 给 Patch / Reply：只为了收尾。上一次进程被强杀时，飞书上会留一张
+// 「还在处理」的卡片；没有写能力就永远收不掉，用户下次发消息看到的
+// 还是那张卡在转圈的老卡片。
+//
+// 收尾能力因此被限制在「清理已经没人管的卡片」这一个用途上，
+// 不构成「终端会替你回消息」。
 func cliFeishuHooks() feishu.Hooks {
 	return feishu.Hooks{
-		Dial: feishu.Dial,
+		Dial:  feishu.Dial,
+		Patch: feishu.PatchCard,
+		Reply: feishu.ReplyText,
 	}
 }
 

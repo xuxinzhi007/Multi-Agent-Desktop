@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -1483,7 +1484,12 @@ func approvalText(v Ask) string {
 	return b.String()
 }
 
-const droppedLine = "服务已经停了，这一轮没有做完"
+// droppedLine 是卡片收尾时追加的状态行。
+//
+// 以前写「服务已经停了」——用户看到这句会以为飞书集成坏了、要重启。
+// 实际情况只是这一轮被中断（进程退出、断线、或点了停止），
+// 说清楚「发生了什么 + 怎么办」比说「服务停了」有用。
+const droppedLine = "这一轮已中断（程序退出或连接断开），上面的内容保留。重新发一条可以继续。"
 
 // dropRun 连接不在时，把还挂着停止按钮的卡片收掉，并停掉这一轮。
 //
@@ -1551,6 +1557,9 @@ var (
 	pidRe      = regexp.MustCompile(`(?i)\bpid\s*[:：=]?\s*\d{1,8}\b`)
 	procIDRe   = regexp.MustCompile(`进程\s*(?:号|id|ID)?\s*[:：=]?\s*\d{1,8}`)
 )
+
+// errNoWritePath 表示这个连接根本没有写卡片的能力（终端只读模式）。
+var errNoWritePath = errors.New("当前连接不能写飞书卡片")
 
 const (
 	redactPath = "<本机路径>"
@@ -2379,7 +2388,15 @@ func (s *Service) paint(cfg Config, cardID, text, stopID string) error {
 	}
 	text = sanitize(text)
 	if s.hooks.Patch == nil {
-		s.send(cfg.AppID, cfg.AppSecret, cardID, text)
+		// 没有 Patch 也没法发文本时就真的改不了这张卡。
+		// 以前这里无条件 return nil，上层以为写成功了，把卡片状态
+		// 从 live 文件里删掉；飞书上那张「还在处理」的卡片就永远挂着。
+		if s.hooks.Reply == nil {
+			return errNoWritePath
+		}
+		if s.send(cfg.AppID, cfg.AppSecret, cardID, text) == "" && text != "" {
+			return errNoWritePath
+		}
 		return nil
 	}
 	if err := s.hooks.Patch(context.Background(), cfg.AppID, cfg.AppSecret, cardID, text, stopID); err != nil {

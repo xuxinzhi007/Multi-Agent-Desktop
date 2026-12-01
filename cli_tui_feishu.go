@@ -13,35 +13,58 @@ import (
 // 这时飞书面板显示「未接上」，其余功能照常。测试也能塞一个假实现。
 type feishuSource interface {
 	Rooms() []feishu.Room
+	RoomsSince(since uint64) ([]feishu.Room, uint64)
 }
 
 // feishuRooms 把 Hub 的房间记录转成面板要的形状。
+//
+// 走增量：只把变过的房间重新转一遍，其余复用上次的结果。
+// 群多、消息密的时候这能把每次刷新的开销压到常数级。
 func (m *cliModel) feishuRooms() []clitui.FeishuRoom {
 	if m.feishuSrc == nil {
 		return nil
 	}
-	rooms := m.feishuSrc.Rooms()
-	out := make([]clitui.FeishuRoom, 0, len(rooms))
-	for _, r := range rooms {
-		lines := make([]clitui.FeishuLine, 0, len(r.Messages))
-		for _, ln := range r.Messages {
-			lines = append(lines, clitui.FeishuLine{
-				ChatID:   r.ID,
-				ChatName: r.Name,
-				ChatKind: r.Kind,
-				From:     ln.From,
-				Text:     ln.Text,
-				At:       ln.At,
-			})
+	changed, rev := m.feishuSrc.RoomsSince(m.feishuRev)
+	if len(changed) == 0 && m.feishuCache != nil {
+		return m.feishuCache
+	}
+	m.feishuRev = rev
+
+	// 按 ID 合并：变过的整块替换，没变的保持原对象。
+	byID := make(map[string]clitui.FeishuRoom, len(m.feishuCache)+len(changed))
+	order := make([]string, 0, len(m.feishuCache)+len(changed))
+	for _, r := range m.feishuCache {
+		byID[r.ID] = r
+		order = append(order, r.ID)
+	}
+	for _, r := range changed {
+		if _, ok := byID[r.ID]; !ok {
+			order = append(order, r.ID)
 		}
-		out = append(out, clitui.FeishuRoom{
-			ID:    r.ID,
-			Name:  r.Name,
-			Kind:  r.Kind,
-			Lines: lines,
+		byID[r.ID] = toPanelRoom(r)
+	}
+	out := make([]clitui.FeishuRoom, 0, len(order))
+	for _, id := range order {
+		out = append(out, byID[id])
+	}
+	m.feishuCache = out
+	return out
+}
+
+// toPanelRoom 把 feishu.Room 转成面板用的形状。
+func toPanelRoom(r feishu.Room) clitui.FeishuRoom {
+	lines := make([]clitui.FeishuLine, 0, len(r.Messages))
+	for _, ln := range r.Messages {
+		lines = append(lines, clitui.FeishuLine{
+			ChatID:   r.ID,
+			ChatName: r.Name,
+			ChatKind: r.Kind,
+			From:     ln.From,
+			Text:     ln.Text,
+			At:       ln.At,
 		})
 	}
-	return out
+	return clitui.FeishuRoom{ID: r.ID, Name: r.Name, Kind: r.Kind, Lines: lines}
 }
 
 // openFeishu 打开飞书面板。没接上 Hub 时说明原因，不静默。

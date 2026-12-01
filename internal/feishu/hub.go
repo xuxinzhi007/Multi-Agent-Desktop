@@ -37,6 +37,22 @@ func (h *Hub) SetLog(path string) {
 	h.log.SetPath(path)
 }
 
+// RoomsSince 只返回版本 since 之后有变化的房间，配合增量刷新用。
+func (h *Hub) RoomsSince(since uint64) ([]Room, uint64) {
+	if h == nil {
+		return nil, 0
+	}
+	return h.log.RoomsSince(since)
+}
+
+// Flush 把攒着的会话记录写盘。退出前调一次，别让防抖窗口里的消息丢掉。
+func (h *Hub) Flush() {
+	if h == nil {
+		return
+	}
+	h.log.Flush()
+}
+
 // SetHistorySink 挂上频道表桥接，并同步给已经建好的机器人连接。
 func (h *Hub) SetHistorySink(s HistorySink) {
 	if h == nil {
