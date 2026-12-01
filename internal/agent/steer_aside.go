@@ -37,6 +37,20 @@ func (a *Agent) isPrivateRunning() bool {
 	return a.Status == StatusRunning && !a.turnEphemeral
 }
 
+// acceptsSteer 表示终端此刻输入要并进正在跑的这一轮，而不是另开一轮。
+// 普通回合和飞书回合都算。群频道回合不算，输入留到这一轮结束。
+func (a *Agent) acceptsSteer() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.Status != StatusRunning {
+		return false
+	}
+	if !a.turnEphemeral {
+		return true
+	}
+	return a.turnFromFeishu
+}
+
 func (a *Agent) takeAside() []llm.Message {
 	a.mu.Lock()
 	defer a.mu.Unlock()

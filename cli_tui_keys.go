@@ -48,8 +48,8 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.layout()
 			return m, nil
 		}
-		if m.busy && m.mgr != nil && m.agentID != "" {
-			if m.mgr.Stop(m.agentID) {
+		if m.busy && m.agentID != "" && (m.mgr != nil || m.remote != nil) {
+			if m.stopCurrent() {
 				m.busy = false
 				m.finishLiveCells()
 				m.pushSystem("已停止")
@@ -184,8 +184,8 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.layout()
 			return m, nil
 		}
-		if m.busy && m.mgr != nil && m.agentID != "" {
-			if m.mgr.Stop(m.agentID) {
+		if m.busy && m.agentID != "" && (m.mgr != nil || m.remote != nil) {
+			if m.stopCurrent() {
 				m.finishLiveCells()
 				if m.sessionStillWorking() {
 					m.busy = true

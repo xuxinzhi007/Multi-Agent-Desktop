@@ -550,6 +550,79 @@ func (m *Manager) createWith(id, name, role, parentID string, inheritLLM bool) *
 	return a
 }
 
+// RemoteSession 是另一边执行端上的会话快照。这边只拿来显示和把输入送回去。
+type RemoteSession struct {
+	ID       string
+	Name     string
+	Role     string
+	Status   Status
+	WorkDir  string
+	ParentID string
+	Messages []llm.Message
+	LLM      *llm.Config
+}
+
+// AdoptRemote 把执行端已有的会话放进本进程名单。
+// 不写盘、不起 worker。真正的那一轮仍在执行端里跑。
+func (m *Manager) AdoptRemote(s RemoteSession) {
+	if m == nil || s.ID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.agents[s.ID]; ok {
+		return
+	}
+	a := &Agent{
+		ID:        s.ID,
+		Name:      s.Name,
+		Role:      s.Role,
+		Color:     palette[len(m.order)%len(palette)],
+		Status:    s.Status,
+		CreatedAt: time.Now().Unix(),
+		Messages:  append([]llm.Message(nil), s.Messages...),
+		Backend:   "loop",
+		WorkDir:   s.WorkDir,
+		ParentID:  s.ParentID,
+		LLMCfg:    s.LLM,
+		queue:     make(chan PromptRequest, 1),
+		done:      make(chan struct{}),
+	}
+	if a.Status == "" {
+		a.Status = StatusIdle
+	}
+	m.agents[s.ID] = a
+	m.order = append(m.order, s.ID)
+}
+
+// NoteRemoteStatus 记下执行端推过来的状态。不在这边另开一轮。
+func (m *Manager) NoteRemoteStatus(id, status string) {
+	if m == nil || id == "" || status == "" {
+		return
+	}
+	a, ok := m.Get(id)
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	a.Status = Status(status)
+	a.mu.Unlock()
+}
+
+// AppendRemoteMessage 把执行端已经写入会话的一句补到本地快照，切过去才看得到。
+func (m *Manager) AppendRemoteMessage(id string, msg llm.Message) {
+	if m == nil || id == "" {
+		return
+	}
+	a, ok := m.Get(id)
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	a.Messages = append(a.Messages, msg)
+	a.mu.Unlock()
+}
+
 // newTransientAgent 造一个不进会话名单的临时 Agent（read 类子任务专用）。
 //
 // 与 createWith 的区别，逐条对应「不落常驻会话」的要求：
@@ -858,7 +931,7 @@ func (m *Manager) Prompt(ctx context.Context, req PromptRequest) error {
 		req.Blocks = append(req.Blocks, blocks...)
 		req.Images = nil
 	}
-	if req.ChannelID == "" && !req.FromFeishu && a.isPrivateRunning() {
+	if req.ChannelID == "" && !req.FromFeishu && a.acceptsSteer() {
 		switch ClassifySteer(req.Text) {
 		case SteerStop:
 			return m.handleSteerStop(a, req)
@@ -1213,7 +1286,7 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 	if channelTurn {
 		a.BusyPlace = req.ChannelName
 	}
-	if !in.ephemeral() {
+	if in.recordsInSession() {
 		a.Messages = append(a.Messages, llm.Message{Role: "user", Content: req.Text, Blocks: req.Blocks, Timestamp: time.Now().Unix()})
 	}
 	a.Status = StatusRunning
@@ -1243,7 +1316,7 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 	a.mu.Unlock()
 
 	m.emit("agent.status", a.statusPayload(StatusRunning))
-	if !in.ephemeral() {
+	if in.recordsInSession() {
 		m.emit("agent.message", map[string]any{"id": a.ID, "message": llm.Message{Role: "user", Content: req.Text, Blocks: req.Blocks, Timestamp: time.Now().Unix()}})
 		m.goSave()
 	}
@@ -1333,6 +1406,7 @@ func (a *Agent) executeMock(m *Manager, runCtx context.Context, in turnInput) {
 		return
 	}
 	if in.FromFeishu {
+		a.recordSessionReply(m, full)
 		a.setIdleOrQueued(m)
 		return
 	}
@@ -1373,6 +1447,21 @@ func (a *Agent) noteTurnReply(text string) {
 	a.mu.Lock()
 	a.turnReply = text
 	a.mu.Unlock()
+}
+
+// recordSessionReply 把飞书这一轮的回复补进会话记录。
+// 模型上下文仍只看本房间，不把整段循环历史换进 Messages。
+func (a *Agent) recordSessionReply(m *Manager, text string) {
+	text = strings.TrimSpace(text)
+	if a == nil || m == nil || text == "" {
+		return
+	}
+	msg := llm.Message{Role: "assistant", Content: text, Timestamp: time.Now().Unix()}
+	a.mu.Lock()
+	a.Messages = append(a.Messages, msg)
+	a.mu.Unlock()
+	m.emit("agent.message", map[string]any{"id": a.ID, "message": msg})
+	m.goSave()
 }
 
 // setIdleOrQueued 设置状态为 idle 或 queued（还有排队消息）。

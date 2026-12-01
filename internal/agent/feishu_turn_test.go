@@ -90,7 +90,7 @@ func TestFeishuRoomsAreIsolated(t *testing.T) {
 	}
 }
 
-func TestFeishuTurnDoesNotPersistIntoSessionMessages(t *testing.T) {
+func TestFeishuTurnLandsInSessionWithoutRoomDump(t *testing.T) {
 	skipSlow(t)
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	t.Cleanup(m.drainTest)
@@ -117,12 +117,18 @@ func TestFeishuTurnDoesNotPersistIntoSessionMessages(t *testing.T) {
 	}
 
 	after := a.Snapshot().Messages
-	if len(after) != len(before) {
-		t.Fatalf("feishu turn wrote into Messages: before=%d after=%+v", len(before), after)
+	if len(after) != len(before)+2 {
+		t.Fatalf("飞书原话和回复应该进入会话：before=%d after=%+v", len(before), after)
+	}
+	if after[len(after)-2].Role != "user" || after[len(after)-2].Content != "飞书里请改配置" {
+		t.Fatalf("会话里应该是用户原话：%+v", after[len(after)-2])
+	}
+	if after[len(after)-1].Role != "assistant" || strings.TrimSpace(after[len(after)-1].Content) == "" {
+		t.Fatalf("会话里应该有回复：%+v", after[len(after)-1])
 	}
 	for _, msg := range after {
-		if strings.Contains(msg.Content, "飞书里请改配置") || strings.Contains(msg.Content, "值班群") || strings.Contains(msg.Content, "untrusted_context") {
-			t.Fatalf("feishu inbound leaked into coding transcript: %+v", msg)
+		if strings.Contains(msg.Content, "值班群") || strings.Contains(msg.Content, "untrusted_context") {
+			t.Fatalf("房间记录不该整段倒进会话：%+v", msg)
 		}
 	}
 }

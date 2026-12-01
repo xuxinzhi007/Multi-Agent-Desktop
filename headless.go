@@ -594,6 +594,9 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 	// -p：一次性提问，打印结果就退出，不进 TUI（对齐 claude -p / codex exec）。
 	// 没有 -p、也没有终端时，位置参数的任务同样按一次性处理。
 	oneShot := args.oneShot() || (args.taskText() != "" && !headlessTerminal(h))
+	if oneShot && cliRemote != nil {
+		return finishCLIResult(h, args, "", "", fmt.Errorf("执行端已在 %s，一次性提问不会在这边另跑。直接进终端界面", gatewayAddr()))
+	}
 	if oneShot {
 		if format, ferr := args.outputFormat(); ferr != nil {
 			return finishCLIResult(h, args, "", "", ferr)
@@ -632,9 +635,16 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 	}
 
 	if headlessTerminal(h) {
-		// 只在 TUI 里接飞书：一次性 -p 跑完就退，接了也没人看。
-		stopFeishu := startCLIFeishu(runtimeAPI, h)
-		defer stopFeishu()
+		// 只在自己就是执行端时接飞书。接到别人的执行端时，飞书在那边。
+		if cliRemote == nil {
+			stopFeishu := startCLIFeishu(runtimeAPI, h)
+			defer stopFeishu()
+		} else {
+			if err := adoptRemoteSessions(ctx, mgr, cliRemote); err != nil && h != nil && h.errOut != nil {
+				fmt.Fprintf(h.errOut, "没能读到执行端的会话：%s\n", err.Error())
+			}
+			h.feishuOff = "飞书由正在运行的执行端接管"
+		}
 		return runTermUI(ctx, h, mgr, args.AgentID, cwd, args.Resume, args.taskText(), args.Model)
 	}
 	if err := ctx.Err(); err != nil {
@@ -723,6 +733,7 @@ func noteShutdown(step string) {
 
 func shutdownRuntime(api *API, mgr *agent.Manager, gw *gwhost.Host) {
 	if api != nil && api.bot != nil {
+		api.bot.CloseLive()
 		api.bot.Sync(nil)
 	}
 	if api != nil && api.feishuHold != nil {

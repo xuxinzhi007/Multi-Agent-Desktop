@@ -3,11 +3,14 @@ package main
 // cli_tui_submit.go 处理任务提交和运行中插入说明。
 
 import (
-	tea "github.com/charmbracelet/bubbletea"
-	"multi-agent-desktop/internal/agent"
-	"multi-agent-desktop/internal/clitui"
+	"fmt"
 	"strings"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/clitui"
 )
 
 func (m *cliModel) submit(line string) (tea.Model, tea.Cmd) {
@@ -88,6 +91,19 @@ func (m *cliModel) submitPrompt(display, line string) (tea.Model, tea.Cmd) {
 	id := m.agentID
 	mgr := m.mgr
 	ctx := m.ctx
+	if m.remote != nil {
+		if len(blocks) > 0 {
+			return m, func() tea.Msg {
+				return cliTurnDone{err: fmt.Errorf("执行端在另一边，图片请在那一边发")}
+			}
+		}
+		return m, func() tea.Msg {
+			if err := m.remote.Prompt(ctx, id, promptText); err != nil {
+				return cliTurnDone{err: err}
+			}
+			return nil
+		}
+	}
 	return m, func() tea.Msg {
 		var err error
 		if len(blocks) > 0 {
@@ -118,7 +134,17 @@ func (m *cliModel) steerTurn(line string) (tea.Model, tea.Cmd) {
 	stopNow := intent == agent.SteerStop || intent == agent.SteerStopAll
 	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, done: true, queued: !stopNow})
 	m.rebuildViewport(true)
-	if err := m.mgr.Prompt(m.ctx, agent.PromptRequest{AgentID: m.agentID, Text: promptText, Blocks: blocks, Ctx: m.ctx}); err != nil {
+	var err error
+	if m.remote != nil {
+		if len(blocks) > 0 {
+			err = fmt.Errorf("执行端在另一边，图片请在那一边发")
+		} else {
+			err = m.remote.Prompt(m.ctx, m.agentID, promptText)
+		}
+	} else {
+		err = m.mgr.Prompt(m.ctx, agent.PromptRequest{AgentID: m.agentID, Text: promptText, Blocks: blocks, Ctx: m.ctx})
+	}
+	if err != nil {
 		m.pushError("没能插入这一轮：" + err.Error())
 	} else if stopNow {
 		m.finishLiveCells()

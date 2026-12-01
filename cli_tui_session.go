@@ -159,7 +159,7 @@ func (m *cliModel) cmdModel(arg string) string {
 }
 
 func (m *cliModel) cmdStop() string {
-	if m.mgr == nil || m.agentID == "" {
+	if m.agentID == "" || (m.mgr == nil && m.remote == nil) {
 		return "还没有当前会话"
 	}
 	if m.compactCancel != nil {
@@ -168,7 +168,7 @@ func (m *cliModel) cmdStop() string {
 		m.compactCancel()
 		return "正在取消压缩，历史不会变。"
 	}
-	if !m.mgr.Stop(m.agentID) {
+	if !m.stopCurrent() {
 		return "没有正在跑的这一轮"
 	}
 	m.busy = false
@@ -355,29 +355,61 @@ func (m *cliModel) openResumePicker() bool {
 	if m.mgr == nil {
 		return false
 	}
-	list := cliSessionsInDir(m.mgr, m.cwd)
+	seen := map[string]bool{}
 	var items []clitui.PickerItem
-	for _, a := range list {
+	for _, a := range m.mgr.List() {
 		sn := a.Snapshot()
-		badge := ""
-		if sn.ID == m.agentID {
-			badge = "● 当前"
+		if !sessionBusy(sn.Status) {
+			continue
 		}
-		dir := shortPath(a.EffectiveWorkDir(m.mgr))
-		items = append(items, clitui.PickerItem{
-			ID:      sn.ID,
-			Label:   sn.Name,
-			Badge:   badge,
-			Current: sn.ID == m.agentID,
-			Hint:    fmt.Sprintf("%s · %d 条消息", dir, len(sn.Messages)),
-		})
+		seen[sn.ID] = true
+		items = append(items, m.sessionPickerItem(a, "正在跑"))
+	}
+	for _, a := range cliSessionsInDir(m.mgr, m.cwd) {
+		sn := a.Snapshot()
+		if seen[sn.ID] {
+			continue
+		}
+		items = append(items, m.sessionPickerItem(a, ""))
 	}
 	if len(items) == 0 {
 		return false
 	}
 	m.suggest = m.suggest.Close()
-	m.picker = m.picker.Open("resume", "切换历史主对话", items)
+	m.picker = m.picker.Open("resume", "切换会话", items)
 	return true
+}
+
+func sessionBusy(st agent.Status) bool {
+	switch st {
+	case agent.StatusRunning, agent.StatusQueued, agent.StatusBlocked:
+		return true
+	}
+	return false
+}
+
+func (m *cliModel) sessionPickerItem(a *agent.Agent, state string) clitui.PickerItem {
+	sn := a.Snapshot()
+	badge := state
+	if sn.ID == m.agentID {
+		if badge != "" {
+			badge = "● " + badge
+		} else {
+			badge = "● 当前"
+		}
+	}
+	dir := shortPath(a.EffectiveWorkDir(m.mgr))
+	hint := fmt.Sprintf("%s · %d 条消息", dir, len(sn.Messages))
+	if state != "" {
+		hint = state + " · " + dir
+	}
+	return clitui.PickerItem{
+		ID:      sn.ID,
+		Label:   sn.Name,
+		Badge:   badge,
+		Current: sn.ID == m.agentID,
+		Hint:    hint,
+	}
 }
 
 func (m *cliModel) onPickerChosen(kind string, item clitui.PickerItem) {
@@ -411,6 +443,12 @@ func (m *cliModel) onPickerChosen(kind string, item clitui.PickerItem) {
 		m.pushSystem(m.cmdMode(item.ID))
 
 	case "resume":
+		if m.mgr != nil {
+			if a, ok := m.mgr.Get(item.ID); ok {
+				m.pushSystem(m.switchToAgent(a))
+				break
+			}
+		}
 		m.pushSystem(m.cmdResume(item.ID))
 	case "agents":
 		if m.mgr != nil {
@@ -441,7 +479,16 @@ func (m *cliModel) switchToAgent(target *agent.Agent) string {
 	sn := target.Snapshot()
 	note := ""
 	orig := target.EffectiveWorkDir(m.mgr)
-	if orig != "" && !validDir(orig) {
+	busy := sessionBusy(sn.Status)
+	if busy {
+		if orig != "" && validDir(orig) {
+			m.cwd = orig
+			if m.mgr != nil {
+				m.mgr.SetWorkDir(orig)
+			}
+		}
+		note = "。这一轮还在跑，直接输入会并进当前这一轮"
+	} else if orig != "" && !validDir(orig) {
 		note = fmt.Sprintf("（原目录 %s 已不存在，回退到 %s）", orig, shortPath(m.cwd))
 		if m.cwd != "" {
 			_ = m.mgr.SetAgentWorkDir(sn.ID, m.cwd)
@@ -505,13 +552,26 @@ func (m *cliModel) sessionTabs() []sessionTab {
 	root := m.conversationRootID()
 	var out []sessionTab
 	seen := map[string]bool{}
+	for _, a := range m.mgr.List() {
+		sn := a.Snapshot()
+		if !sessionBusy(sn.Status) {
+			continue
+		}
+		out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status), Child: sn.ParentID != ""})
+		seen[sn.ID] = true
+	}
 	for _, a := range mains {
 		sn := a.Snapshot()
-		out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status)})
-		seen[sn.ID] = true
+		if !seen[sn.ID] {
+			out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status)})
+			seen[sn.ID] = true
+		}
 		if sn.ID == root {
 			for _, c := range childrenOf(m.mgr, sn.ID) {
 				cs := c.Snapshot()
+				if seen[cs.ID] {
+					continue
+				}
 				out = append(out, sessionTab{ID: cs.ID, Name: cs.Name, Status: string(cs.Status), Child: true})
 				seen[cs.ID] = true
 			}

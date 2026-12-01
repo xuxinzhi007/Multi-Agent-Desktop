@@ -1,0 +1,79 @@
+package main
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"multi-agent-desktop/internal/llm"
+)
+
+func TestGatewayAliveReadsStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/status" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"gateway":true}`)
+	}))
+	defer srv.Close()
+	if !gatewayAlive(srv.URL) {
+		t.Fatal("status 里 gateway=true 时应视为执行端已在")
+	}
+}
+
+func TestRemotePromptUsesSameRPC(t *testing.T) {
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf, _ := io.ReadAll(r.Body)
+		body = string(buf)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"result":null}`)
+	}))
+	defer srv.Close()
+	remote := newRemoteRuntime(srv.URL)
+	if err := remote.Prompt(context.Background(), "agent-1", "接着说"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, "API.PromptAgent") || !strings.Contains(body, "agent-1") || !strings.Contains(body, "接着说") {
+		t.Fatalf("应走现成的 PromptAgent：%s", body)
+	}
+}
+
+func TestRemoteStreamDeliversEvents(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: agent.delta\ndata: {\"id\":\"a1\",\"delta\":\"你好\"}\n\n")
+	}))
+	defer srv.Close()
+	remote := newRemoteRuntime(srv.URL)
+	var got string
+	remote.stream(context.Background(), func(event string, data any) {
+		if event != "agent.delta" {
+			return
+		}
+		mp, _ := data.(map[string]any)
+		got, _ = mp["delta"].(string)
+	})
+	if got != "你好" {
+		t.Fatalf("事件没送到界面：%q", got)
+	}
+}
+
+func TestAgentMessageFromJSONMap(t *testing.T) {
+	ev, ok := toAgentMessage(map[string]any{
+		"id": "a1",
+		"message": map[string]any{
+			"role":    "user",
+			"content": "飞书里的这句",
+		},
+	})
+	if !ok || ev.Message.Role != "user" || ev.Message.Content != "飞书里的这句" {
+		t.Fatalf("网关转发的消息应能进终端：%+v ok=%v", ev, ok)
+	}
+	_ = llm.Message{}
+}

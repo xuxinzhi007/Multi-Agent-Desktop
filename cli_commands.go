@@ -162,13 +162,19 @@ func (m *cliModel) formatContextStatusBadge() string {
 	if st.WindowLimitTok <= 0 {
 		return "ctx 0%"
 	}
+	pct := 0
+	if st.WindowLimitTok > 0 {
+		pct = (st.EstimatedTok * 100) / st.WindowLimitTok
+	}
 	prefix := "ctx"
-	if st.Percent >= 85 {
+	if st.EstimatedTok > st.WindowLimitTok {
+		prefix = "⚠ ctx 超出"
+	} else if pct >= 85 {
 		prefix = "⚠ ctx"
 	}
 	return fmt.Sprintf("%s %d%% (%s/%s)",
 		prefix,
-		st.Percent,
+		pct,
 		formatCompactTokens(st.EstimatedTok),
 		formatCompactTokens(st.WindowLimitTok),
 	)

@@ -1391,8 +1391,19 @@ func toAgentMessage(data any) (MessageEvent, bool) {
 		return MessageEvent{}, false
 	}
 	id, _ := m["id"].(string)
-	msg, ok := m["message"].(llm.Message)
-	if id == "" || !ok {
+	var msg llm.Message
+	switch raw := m["message"].(type) {
+	case llm.Message:
+		msg = raw
+	case map[string]any:
+		buf, err := json.Marshal(raw)
+		if err != nil || json.Unmarshal(buf, &msg) != nil {
+			return MessageEvent{}, false
+		}
+	default:
+		return MessageEvent{}, false
+	}
+	if id == "" {
 		return MessageEvent{}, false
 	}
 	evt := MessageEvent{ID: id, Message: msg}
@@ -1650,6 +1661,18 @@ func main() {
 		fmt.Print(cliUsage)
 		return
 	}
+	if !cli.Headless && gatewayAlive(gatewayBase()) {
+		log.Printf("执行端已在 %s，这个窗口只作界面，不再另起一套", gatewayAddr())
+		var attached *mygo.Window
+		mygo.App.WhenReady(func() {
+			attached = continueDesktop(false, nil)
+			_ = attached
+		})
+		if err := mygo.App.Run(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	cfg := llm.Config{}
 	var mgr *agent.Manager
@@ -1663,10 +1686,13 @@ func main() {
 	// emitter 把 agent 事件转成 MyGo Event 发给前端
 	var chMgr *channel.Manager
 	emit := func(event string, data any) {
-		if api != nil && api.bot != nil && (event == "agent.tool" || event == "agent.delta") {
-			if event == "agent.tool" {
+		if api != nil && api.bot != nil && (event == "agent.tool" || event == "agent.delta" || event == "agent.reasoning") {
+			switch event {
+			case "agent.tool":
 				api.bot.NoteTool(data)
-			} else {
+			case "agent.reasoning":
+				api.bot.NoteReasoning(data)
+			default:
 				api.bot.NoteDelta(data)
 			}
 		}
@@ -1823,43 +1849,49 @@ func main() {
 	channels := channel.NewManager()
 	chMgr = channels
 
+	if cli.Headless && gatewayAlive(gatewayBase()) {
+		cliRemote = newRemoteRuntime(gatewayBase())
+		log.Printf("执行端已在 %s，终端只作界面，不再另起一套", gatewayAddr())
+	}
 	var img string
-	if err := os.MkdirAll(dataDir, 0755); err == nil {
-		img = filepath.Join(dataDir, "images")
-		_ = os.MkdirAll(img, 0o755)
-		mgr.SetImageDir(img)
-		// 工具输出原文：折叠后靠它还原，所以必须和会话数据在一起。
-		mgr.SetObservDir(filepath.Join(dataDir, "observ"))
-		if err := mgr.SetStore(filepath.Join(dataDir, "agents.json")); err != nil {
-			log.Printf("load agents: %v", err)
-		}
-		// 会话读回来之后，把落盘的权限档装回审批中心。
-		// 不做这一步，用户上次选的「自动」就白选了。
-		migrateRemovedLocalSessions(mgr)
-		mgr.RestorePermissions()
+	if cliRemote == nil {
+		if err := os.MkdirAll(dataDir, 0755); err == nil {
+			img = filepath.Join(dataDir, "images")
+			_ = os.MkdirAll(img, 0o755)
+			mgr.SetImageDir(img)
+			// 工具输出原文：折叠后靠它还原，所以必须和会话数据在一起。
+			mgr.SetObservDir(filepath.Join(dataDir, "observ"))
+			if err := mgr.SetStore(filepath.Join(dataDir, "agents.json")); err != nil {
+				log.Printf("load agents: %v", err)
+			}
+			// 会话读回来之后，把落盘的权限档装回审批中心。
+			// 不做这一步，用户上次选的「自动」就白选了。
+			migrateRemovedLocalSessions(mgr)
+			mgr.RestorePermissions()
 
-		// 外部 MCP Server：后台拉起。首次 uv 可能要装依赖（几十秒），
-		// 所以不能阻塞启动；失败只记进状态，不影响应用起不来。
-		mcpMgr := mcp.NewManager()
-		mgr.SetMCP(mcpMgr)
-		initWD, _ := os.Getwd()
-		mcpServers := discoverEcosystemMCPServers(initWD, toMCPServers(effective.MCP.Servers), effective.ImportExternalMCP)
-		if feishuConfigured(settings) {
-			mcpServers = withoutFeishuMCP(mcpServers)
-		}
-		if len(mcpServers) > 0 {
-			markDone := mcpMgr.BeginStart()
-			go func() {
-				defer markDone()
-				hydrateFeishuCredsBeforeMCP(context.Background(), settings)
-				mcpMgr.StartAll(context.Background(), mcpServers)
-				log.Printf("mcp 就绪：%s", mcpMgr.Describe())
-			}()
-		} else {
-			go hydrateFeishuCredsBeforeMCP(context.Background(), settings)
-		}
-		if err := channels.SetStore(filepath.Join(dataDir, "channels.json")); err != nil {
-			log.Printf("load channels: %v", err)
+			// 外部 MCP Server：后台拉起。首次 uv 可能要装依赖（几十秒），
+			// 所以不能阻塞启动；失败只记进状态，不影响应用起不来。
+			mcpMgr := mcp.NewManager()
+			mgr.SetMCP(mcpMgr)
+			initWD, _ := os.Getwd()
+			mcpServers := discoverEcosystemMCPServers(initWD, toMCPServers(effective.MCP.Servers), effective.ImportExternalMCP)
+			if feishuConfigured(settings) {
+				mcpServers = withoutFeishuMCP(mcpServers)
+			}
+			if len(mcpServers) > 0 {
+				markDone := mcpMgr.BeginStart()
+				go func() {
+					defer markDone()
+					hydrateFeishuCredsBeforeMCP(context.Background(), settings)
+					mcpMgr.StartAll(context.Background(), mcpServers)
+					log.Printf("mcp 就绪：%s", mcpMgr.Describe())
+				}()
+			} else {
+				go hydrateFeishuCredsBeforeMCP(context.Background(), settings)
+			}
+			if err := channels.SetStore(filepath.Join(dataDir, "channels.json")); err != nil {
+				log.Printf("load channels: %v", err)
+			}
 		}
 	}
 
@@ -1897,37 +1929,18 @@ func main() {
 	mgr.SetChannels(roster)
 	cliSettings = settings
 
-	// 桌面在这里拨飞书。终端在 runHeadless 里拨，两边抢同一把锁，先拿到的回答。
-	// 网关和计划心跳只属于桌面。
+	// 谁先占住网关谁就是执行端。终端自己当执行端时也听 8780，
+	// 后开的桌面窗口只接这边，不再起第二套。
+	if cli.Headless && cliRemote == nil {
+		listenGateway(api, mgr, dataDir, &gwHost)
+	}
 	if !cli.Headless {
 		attachFeishuHub(api, dataDir)
 		api.syncFeishu()
 
 		// 内嵌网关：桌面进程直接挂 HTTP/SSE。初始化或监听失败只记日志，
 		// 绝不能阻断桌面启动；失败时网关指针为 nil，前端显示「未启用」。
-		gwAddr := strings.TrimSpace(os.Getenv("MAD_GATEWAY_ADDR"))
-		if gwAddr == "" {
-			gwAddr = "127.0.0.1:8780"
-		}
-		host, gwErr := gwhost.New(gwhost.Deps{
-			Manager:   mgr,
-			Approvals: mgr.Approvals(),
-			DataDir:   dataDir,
-			// 网页端走 /api/rpc 时复用同一份方法表：反射到 *API，
-			// 不另写一套端点，桌面与浏览器因此不会出现「一边有、一边没有」。
-			Invoke: gateway.RPCInvoker(api),
-		})
-		if gwErr != nil {
-			log.Printf("gateway: init failed: %v", gwErr)
-		} else {
-			if err := host.Start(gwAddr, os.Getenv("MAD_GATEWAY_TOKEN")); err != nil {
-				log.Printf("gateway: listen %s failed, desktop continues: %v", gwAddr, err)
-			} else {
-				log.Printf("gateway: listening on %s", gwAddr)
-			}
-			gwHost.Store(host)
-		}
-		api.gw = gwHost.Load()
+		listenGateway(api, mgr, dataDir, &gwHost)
 
 		// 心跳在窗口创建前启动；任务只入队 Prompt，仍走现有审批与队列。
 		if planSvc != nil {
@@ -1936,7 +1949,7 @@ func main() {
 	}
 
 	if cli.Headless {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		err := runCLI(ctx, settings, mgr, cli)
 		stop()
 		shutdownRuntime(api, mgr, gwHost.Load())
@@ -1968,7 +1981,31 @@ func main() {
 	}
 }
 
-// attachFeishuHub 只在桌面路径调用。CLI 启动不得构造 Hub。
+// listenGateway 让本进程成为执行端。地址已被占用就保持界面，不再绑第二次。
+func listenGateway(api *API, mgr *agent.Manager, dataDir string, gwHost *atomic.Pointer[gwhost.Host]) {
+	if api == nil || mgr == nil || gwHost == nil {
+		return
+	}
+	host, gwErr := gwhost.New(gwhost.Deps{
+		Manager:   mgr,
+		Approvals: mgr.Approvals(),
+		DataDir:   dataDir,
+		Invoke:    gateway.RPCInvoker(api),
+	})
+	if gwErr != nil {
+		log.Printf("gateway: init failed: %v", gwErr)
+		return
+	}
+	if err := host.Start(gatewayAddr(), os.Getenv("MAD_GATEWAY_TOKEN")); err != nil {
+		log.Printf("gateway: listen %s failed: %v", gatewayAddr(), err)
+	} else {
+		log.Printf("gateway: listening on %s", gatewayAddr())
+	}
+	gwHost.Store(host)
+	api.gw = gwHost.Load()
+}
+
+// attachFeishuHub 只在执行端调用。已经有执行端时，这边不拨飞书。
 func attachFeishuHub(api *API, dataDir string) {
 	holdFeishuHub(api, dataDir, feishu.DefaultLockPath())
 }

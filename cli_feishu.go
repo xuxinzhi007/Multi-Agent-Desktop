@@ -44,6 +44,9 @@ func startCLIFeishu(api *API, h *headlessIO) func() {
 		}
 	}
 	bot := feishu.NewHub(feishuRuntimeHooks(api))
+	// 进度事件（工具、思考、正文）从 main 的 emit 进 api.bot。
+	// 终端这条长连接如果不挂上去，卡片只有自己的秒表，整轮做完才换上答案。
+	api.bot = bot
 	bot.SetLog(cliFeishuRoomLog())
 	bot.SetInbound(func(in feishu.Inbound) {
 		h.write("feishu.inbound", clitui.FeishuLine{

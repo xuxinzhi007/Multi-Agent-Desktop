@@ -105,6 +105,9 @@ func (a *Agent) executeNativeRuntime(m *Manager, runCtx context.Context, in turn
 		if in.ephemeral() {
 			a.noteTurnReply(out.FinalText)
 		}
+		if in.FromFeishu {
+			a.recordSessionReply(m, out.FinalText)
+		}
 		if in.ChannelID != "" && out.FinalText != "" {
 			m.emit("agent.channel.reply", map[string]any{
 				"channelId": in.ChannelID,

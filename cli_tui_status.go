@@ -71,6 +71,9 @@ func (m *cliModel) activityLine() string {
 			}
 		case "streaming":
 			desc = "正在输出回复…"
+			if m.ctxStats.WindowLimitTok > 0 && m.ctxStats.EstimatedTok > m.ctxStats.WindowLimitTok {
+				desc = "正文已经出来了，上下文超出窗口，正在等这一轮收尾…"
+			}
 		default:
 			if m.round > 1 {
 				desc = fmt.Sprintf("正在规划下一步（第 %d 轮）…", m.round)
@@ -156,11 +159,14 @@ func (m *cliModel) statusLine() string {
 	if mode == "" && m.pendingMode != "" {
 		mode = string(m.pendingMode)
 	}
-	parts := []string{shortPath(m.cwd), modelLabel}
+	parts := []string{m.currentAgentName(), displayPath(m.cwd), modelLabel}
 	if mode != "" {
 		parts = append(parts, mode)
 	}
 	parts = append(parts, m.formatContextStatusBadge())
+	if m.quotaText != "" {
+		parts = append(parts, m.quotaText)
+	}
 	if subCnt := m.activeSubAgentCount(); subCnt > 0 {
 		parts = append(parts, fmt.Sprintf("%d sub-agents", subCnt))
 	}

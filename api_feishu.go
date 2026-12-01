@@ -35,6 +35,7 @@ func feishuRuntimeHooks(s *API) feishu.Hooks {
 		return h
 	}
 	h.Run = s.runFeishu
+	h.Place = s.feishuPlace
 	h.Show = s.showFeishu
 	h.Sees = s.agentSees
 	h.Claim = s.claimFeishu
@@ -42,6 +43,18 @@ func feishuRuntimeHooks(s *API) feishu.Hooks {
 	h.Decide = s.decideFeishu
 	h.Root = func(id string) string { return s.mgr.RootID(id) }
 	return h
+}
+
+// feishuPlace 告诉飞书卡片这一轮落在哪个会话、哪个目录。
+func (s *API) feishuPlace(agentID string) (string, string) {
+	if s == nil || s.mgr == nil || agentID == "" {
+		return "", ""
+	}
+	a, ok := s.mgr.Get(agentID)
+	if !ok {
+		return "", ""
+	}
+	return a.Snapshot().Name, a.EffectiveWorkDir(s.mgr)
 }
 
 func (s *API) feishuRoster() []feishu.Named {

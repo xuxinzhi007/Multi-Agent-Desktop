@@ -89,6 +89,23 @@ func (h *Hub) SetInbound(fn func(Inbound)) {
 	}
 }
 
+// CloseLive 在进程退出前把还挂着停止按钮的卡片收成已中断。
+// 必须同步做完再退出。飞书上的卡片不会因为本进程没了自己变掉。
+func (h *Hub) CloseLive() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	bots := make([]*Service, 0, len(h.bots))
+	for _, svc := range h.bots {
+		bots = append(bots, svc)
+	}
+	h.mu.Unlock()
+	for _, svc := range bots {
+		svc.dropRun()
+	}
+}
+
 // Sync 让正在跑的连接和这份名单一致。配置没变的机器人不重新连接。
 func (h *Hub) Sync(list []Bot) {
 	if h == nil {
@@ -243,6 +260,13 @@ func (h *Hub) BindRoom(chatID, agentID string) {
 func (h *Hub) StopRun(agentID string) {
 	for _, svc := range h.snapshot() {
 		svc.StopRun(agentID)
+	}
+}
+
+// NoteReasoning 把模型正在想的内容收成一句，写进对应机器人的卡片。
+func (h *Hub) NoteReasoning(data any) {
+	for _, svc := range h.snapshot() {
+		svc.NoteReasoning(data)
 	}
 }
 

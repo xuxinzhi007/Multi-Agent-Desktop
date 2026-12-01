@@ -23,13 +23,18 @@ func shortModel(s string) string {
 }
 
 func shortPath(p string) string {
+	return fitWidth(displayPath(p), 40)
+}
+
+// displayPath 把家目录收成 ~，不截断。状态栏要能看清当前目录。
+func displayPath(p string) string {
 	if p == "" {
 		return "."
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(p, home) {
 		p = "~" + strings.TrimPrefix(p, home)
 	}
-	return fitWidth(p, 40)
+	return p
 }
 
 func fitWidth(s string, maxCols int) string {

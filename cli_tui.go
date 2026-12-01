@@ -266,6 +266,10 @@ type cliModel struct {
 	copyNotice       string
 	copyNoticeUntil  time.Time
 	ctxStats         agent.ContextStats
+	remote           *remoteRuntime
+	quotaText        string
+	quotaAt          time.Time
+	quotaBusy        bool
 	pathCacheAt      time.Time
 	pathCacheDir     string
 	pathCache        []clitui.SuggestItem
@@ -588,6 +592,30 @@ func cliTick() tea.Cmd {
 	return tea.Tick(120*time.Millisecond, func(t time.Time) tea.Msg {
 		return cliTickMsg(t)
 	})
+}
+
+type cliQuotaMsg struct{ text string }
+
+// quotaCmd 隔几分钟问一次 Qoder 剩余额度。文案和桌面设置页同一条接口。
+func (m *cliModel) quotaCmd() tea.Cmd {
+	if m.quotaBusy || (!m.quotaAt.IsZero() && time.Since(m.quotaAt) < 5*time.Minute) {
+		return nil
+	}
+	view := m.sessionView()
+	if view.Model.Provider != "qoder" || view.Model.APIKey == "" {
+		return nil
+	}
+	m.quotaBusy = true
+	key := view.Model.APIKey
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		text, err := llm.QoderAccountStatus(ctx, key)
+		if err != nil {
+			text = ""
+		}
+		return cliQuotaMsg{text: strings.TrimSpace(text)}
+	}
 }
 
 func (m *cliModel) pushSystem(text string) {
@@ -1422,6 +1450,11 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		m.layout()
 		return m, nil
+	case cliQuotaMsg:
+		m.quotaBusy = false
+		m.quotaAt = time.Now()
+		m.quotaText = msg.text
+		return m, nil
 	case cliTickMsg:
 		dirty := false
 		if m.bannerFrame < clitui.BannerMaxFrame {
@@ -1445,6 +1478,9 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if dirty {
 			m.refreshActiveCells()
+		}
+		if cmd := m.quotaCmd(); cmd != nil {
+			return m, tea.Batch(cliTick(), cmd)
 		}
 		return m, cliTick()
 	case clitui.SelectionCopiedMsg:
@@ -1765,6 +1801,11 @@ func copyToClipboardWithOSC52(text string) error {
 
 func (m *cliModel) onEvent(msg cliMsg) {
 	switch msg.event {
+	case "runtime.down":
+		m.busy = false
+		m.phase = ""
+		m.finishLiveCells()
+		m.pushSystem("执行端没了，这边不会再起一套。")
 	case "feishu.inbound":
 		// 飞书来了消息：只更新面板和未读标记，不动主会话。
 		line, ok := msg.data.(clitui.FeishuLine)
@@ -1795,6 +1836,28 @@ func (m *cliModel) onEvent(msg cliMsg) {
 			m.refreshContextStats()
 		}
 
+	case "agent.status":
+		mp, ok := msg.data.(map[string]any)
+		if !ok {
+			return
+		}
+		id, _ := mp["id"].(string)
+		if id != m.agentID {
+			return
+		}
+		st := ""
+		switch v := mp["status"].(type) {
+		case string:
+			st = v
+		case agent.Status:
+			st = string(v)
+		}
+		if st == string(agent.StatusIdle) || st == string(agent.StatusDone) || st == string(agent.StatusError) {
+			m.busy = false
+			m.phase = ""
+			m.prepHint = ""
+			m.finishLiveCells()
+		}
 	case "agent.loop":
 		if mp, ok := msg.data.(map[string]any); ok {
 			id, _ := mp["id"].(string)
@@ -2880,6 +2943,10 @@ func runTermUI(ctx context.Context, h *headlessIO, mgr *agent.Manager, agentID, 
 	redirectCLILog()
 	m := newCLIModel(ctx, mgr, agentID, cwd, resume, wantModel...)
 	m.starter = starter
+	m.remote = cliRemote
+	if m.remote != nil {
+		m.pushSystem("已接到正在运行的执行端。输入进它的这一轮，这边不再另起一套。")
+	}
 	m.feishuSrc = h.feishu
 	m.feishuOffWhy = h.feishuOff
 	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(ctx))
@@ -2888,6 +2955,12 @@ func runTermUI(ctx context.Context, h *headlessIO, mgr *agent.Manager, agentID, 
 		p.Send(ev)
 	})
 	h.send = send
+	if m.remote != nil {
+		go m.remote.stream(ctx, func(event string, data any) {
+			m.absorbRemote(event, data)
+			h.write(event, data)
+		})
+	}
 	defer func() {
 		h.send = nil
 		stopForwarder()
