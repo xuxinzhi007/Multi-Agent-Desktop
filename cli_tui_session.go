@@ -38,43 +38,37 @@ func (m *cliModel) cmdResume(arg string) string {
 	if m.mgr == nil {
 		return "没有会话内核"
 	}
-	list := cliSessionsInDir(m.mgr, m.cwd)
+	m.syncRemoteCatalog()
+	list := m.sessionsForSwitch()
 	if arg == "" {
 		if len(list) == 0 {
-			return "这个目录还没有会话。用 /new 新建，或先发一条任务。"
+			return "还没有会话。用 /new 新建，或先发一条任务。"
 		}
 		var b strings.Builder
-		b.WriteString("主会话（进入子会话用标签或 /agents）\n")
+		b.WriteString("会话\n")
 		for _, a := range list {
 			sn := a.Snapshot()
 			mark := " "
 			if sn.ID == m.agentID {
 				mark = "*"
 			}
+			name := sn.Name
+			if sn.ParentID != "" {
+				name = childTabPrefix + name
+			}
 			dir := shortPath(a.EffectiveWorkDir(m.mgr))
-			fmt.Fprintf(&b, "%s %-14s %-20s %-8s %s\n", mark, sn.Name, sn.ID, sn.Status, dir)
+			fmt.Fprintf(&b, "%s %-16s %-20s %-8s %s\n", mark, name, sn.ID, sn.Status, dir)
 		}
 		return strings.TrimRight(b.String(), "\n")
 	}
-	var target *agent.Agent
-	if a, ok := m.mgr.Get(arg); ok && a.Snapshot().ParentID == "" {
-		target = a
-	} else {
-		for _, a := range m.mgr.List() {
-			sn := a.Snapshot()
-			if sn.ParentID != "" {
-				continue
-			}
-			if sn.ID == arg || sn.Name == arg {
-				target = a
-				break
-			}
-		}
+	arg = strings.TrimSpace(arg)
+	if a, ok := m.mgr.Get(arg); ok {
+		return m.switchToAgent(a)
 	}
-	if target == nil {
-		return "没有这个会话：" + arg + "。进入子会话请用会话标签或 /agents <名字>。"
+	if a, err := m.mgr.FindByName(strings.TrimPrefix(arg, childTabPrefix)); err == nil {
+		return m.switchToAgent(a)
 	}
-	return m.switchToAgent(target)
+	return "没有这个会话：" + arg
 }
 
 func (m *cliModel) cmdSession() string {
@@ -355,25 +349,18 @@ func (m *cliModel) openResumePicker() bool {
 	if m.mgr == nil {
 		return false
 	}
-	seen := map[string]bool{}
-	var items []clitui.PickerItem
-	for _, a := range m.mgr.List() {
-		sn := a.Snapshot()
-		if !sessionBusy(sn.Status) {
-			continue
-		}
-		seen[sn.ID] = true
-		items = append(items, m.sessionPickerItem(a, "正在跑"))
-	}
-	for _, a := range cliSessionsInDir(m.mgr, m.cwd) {
-		sn := a.Snapshot()
-		if seen[sn.ID] {
-			continue
-		}
-		items = append(items, m.sessionPickerItem(a, ""))
-	}
-	if len(items) == 0 {
+	m.syncRemoteCatalog()
+	list := m.sessionsForSwitch()
+	if len(list) == 0 {
 		return false
+	}
+	var items []clitui.PickerItem
+	for _, a := range list {
+		state := ""
+		if sessionBusy(a.Snapshot().Status) {
+			state = "正在跑"
+		}
+		items = append(items, m.sessionPickerItem(a, state))
 	}
 	m.suggest = m.suggest.Close()
 	m.picker = m.picker.Open("resume", "切换会话", items)
@@ -477,6 +464,7 @@ func (m *cliModel) switchToAgent(target *agent.Agent) string {
 		return "没有这个会话"
 	}
 	sn := target.Snapshot()
+	m.pullRemoteTranscript(sn.ID)
 	note := ""
 	orig := target.EffectiveWorkDir(m.mgr)
 	busy := sessionBusy(sn.Status)
@@ -548,40 +536,103 @@ func (m *cliModel) sessionTabs() []sessionTab {
 	if m.mgr == nil {
 		return nil
 	}
-	mains := cliSessionsInDir(m.mgr, m.cwd)
 	root := m.conversationRootID()
 	var out []sessionTab
 	seen := map[string]bool{}
+	add := func(a *agent.Agent) {
+		if a == nil {
+			return
+		}
+		sn := a.Snapshot()
+		if sn.ID == "" || seen[sn.ID] {
+			return
+		}
+		seen[sn.ID] = true
+		out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status), Child: sn.ParentID != ""})
+	}
+	if a, ok := m.mgr.Get(root); ok {
+		add(a)
+		for _, c := range childrenOf(m.mgr, root) {
+			add(c)
+		}
+	}
+	dir := m.cwd
+	if a, ok := m.mgr.Get(root); ok {
+		if d := a.EffectiveWorkDir(m.mgr); d != "" {
+			dir = d
+		}
+	}
+	for _, a := range cliSessionsInDir(m.mgr, dir) {
+		add(a)
+	}
+	for _, a := range m.mgr.List() {
+		if sessionBusy(a.Snapshot().Status) {
+			add(a)
+		}
+	}
+	if m.agentID != "" {
+		if a, ok := m.mgr.Get(m.agentID); ok {
+			add(a)
+		}
+	}
+	return out
+}
+
+// sessionsForSwitch 是切换名单：当前这一家、同一目录的主会话，然后才是别的目录。
+// 以前只列当前目录的主会话，别的目录和协助在命令行里等于没有。
+func (m *cliModel) sessionsForSwitch() []*agent.Agent {
+	if m.mgr == nil {
+		return nil
+	}
+	var out []*agent.Agent
+	seen := map[string]bool{}
+	add := func(a *agent.Agent) {
+		if a == nil {
+			return
+		}
+		sn := a.Snapshot()
+		if sn.ID == "" || seen[sn.ID] {
+			return
+		}
+		seen[sn.ID] = true
+		out = append(out, a)
+	}
+	root := m.conversationRootID()
+	if a, ok := m.mgr.Get(root); ok {
+		add(a)
+		for _, c := range childrenOf(m.mgr, root) {
+			add(c)
+		}
+	}
+	dir := m.cwd
+	if a, ok := m.mgr.Get(root); ok {
+		if d := a.EffectiveWorkDir(m.mgr); d != "" {
+			dir = d
+		}
+	}
+	for _, a := range cliSessionsInDir(m.mgr, dir) {
+		add(a)
+		for _, c := range childrenOf(m.mgr, a.Snapshot().ID) {
+			add(c)
+		}
+	}
+	var rest []*agent.Agent
 	for _, a := range m.mgr.List() {
 		sn := a.Snapshot()
-		if !sessionBusy(sn.Status) {
+		if seen[sn.ID] {
 			continue
 		}
-		out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status), Child: sn.ParentID != ""})
-		seen[sn.ID] = true
+		rest = append(rest, a)
 	}
-	for _, a := range mains {
-		sn := a.Snapshot()
-		if !seen[sn.ID] {
-			out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status)})
-			seen[sn.ID] = true
-		}
-		if sn.ID == root {
-			for _, c := range childrenOf(m.mgr, sn.ID) {
-				cs := c.Snapshot()
-				if seen[cs.ID] {
-					continue
-				}
-				out = append(out, sessionTab{ID: cs.ID, Name: cs.Name, Status: string(cs.Status), Child: true})
-				seen[cs.ID] = true
+	for i := 0; i < len(rest); i++ {
+		for j := i + 1; j < len(rest); j++ {
+			if sessionActivity(rest[j]) > sessionActivity(rest[i]) {
+				rest[i], rest[j] = rest[j], rest[i]
 			}
 		}
 	}
-	if m.agentID != "" && !seen[m.agentID] {
-		if a, ok := m.mgr.Get(m.agentID); ok {
-			sn := a.Snapshot()
-			out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status), Child: sn.ParentID != ""})
-		}
+	for _, a := range rest {
+		add(a)
 	}
 	return out
 }

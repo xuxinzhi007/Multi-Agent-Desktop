@@ -137,6 +137,21 @@ func (r *remoteRuntime) Stop(ctx context.Context, agentID string) error {
 	return err
 }
 
+func (r *remoteRuntime) RecentMessages(ctx context.Context, agentID string) ([]llm.Message, error) {
+	raw, err := r.call(ctx, "API.AgentMessagesBefore", agentID, -1, 80)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var msgs []llm.Message
+	if err := json.Unmarshal(raw, &msgs); err != nil {
+		return nil, err
+	}
+	return msgs, nil
+}
+
 func (r *remoteRuntime) List(ctx context.Context) ([]AgentView, error) {
 	raw, err := r.call(ctx, "API.ListAgents")
 	if err != nil {
@@ -248,6 +263,19 @@ func (m *cliModel) absorbRemote(event string, data any) {
 	}
 	id, _ := mp["id"].(string)
 	switch event {
+	case "agent.created":
+		if id == "" {
+			return
+		}
+		name, _ := mp["name"].(string)
+		role, _ := mp["role"].(string)
+		workDir, _ := mp["workDir"].(string)
+		parentID, _ := mp["parentId"].(string)
+		status, _ := mp["status"].(string)
+		m.mgr.AdoptRemote(agent.RemoteSession{
+			ID: id, Name: name, Role: role, Status: agent.Status(status),
+			WorkDir: workDir, ParentID: parentID,
+		})
 	case "agent.status":
 		st, _ := mp["status"].(string)
 		m.mgr.NoteRemoteStatus(id, st)
@@ -266,6 +294,51 @@ func (m *cliModel) absorbRemote(event string, data any) {
 		}
 		m.mgr.AppendRemoteMessage(id, parsed)
 	}
+}
+
+func (m *cliModel) syncRemoteCatalog() {
+	if m == nil || m.remote == nil || m.mgr == nil {
+		return
+	}
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	list, err := m.remote.List(ctx)
+	if err != nil {
+		return
+	}
+	for _, v := range list {
+		m.mgr.AdoptRemote(agent.RemoteSession{
+			ID:       v.ID,
+			Name:     v.Name,
+			Role:     v.Role,
+			Status:   agent.Status(v.Status),
+			WorkDir:  v.WorkDir,
+			ParentID: v.ParentID,
+			Messages: v.Messages,
+			LLM:      v.LLM,
+		})
+	}
+}
+
+func (m *cliModel) pullRemoteTranscript(id string) {
+	if m == nil || m.remote == nil || m.mgr == nil || id == "" {
+		return
+	}
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	msgs, err := m.remote.RecentMessages(ctx, id)
+	if err != nil || len(msgs) == 0 {
+		return
+	}
+	m.mgr.ReplaceRemoteMessages(id, msgs)
 }
 
 func (m *cliModel) stopCurrent() bool {

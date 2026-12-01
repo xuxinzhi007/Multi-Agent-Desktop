@@ -623,6 +623,21 @@ func (m *Manager) AppendRemoteMessage(id string, msg llm.Message) {
 	a.mu.Unlock()
 }
 
+// ReplaceRemoteMessages 用执行端上的最近一页盖住本地快照。
+// 接在已有执行端上时，名单接口不带对话，不补这一页，切过去就是空的。
+func (m *Manager) ReplaceRemoteMessages(id string, msgs []llm.Message) {
+	if m == nil || id == "" {
+		return
+	}
+	a, ok := m.Get(id)
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	a.Messages = append([]llm.Message(nil), msgs...)
+	a.mu.Unlock()
+}
+
 // newTransientAgent 造一个不进会话名单的临时 Agent（read 类子任务专用）。
 //
 // 与 createWith 的区别，逐条对应「不落常驻会话」的要求：
@@ -742,13 +757,7 @@ func (m *Manager) assistFor(parentID, prefer string, busy map[string]bool) (stri
 	}
 	// 权限模式也跟着父会话，否则助手会回到逐次审批，
 	// 在飞书里又变成「等一张看不见的卡」。这一份同样落盘。
-	if c := m.Approvals(); c != nil {
-		mode := c.ModeOf(parentID)
-		c.SetMode(created.ID, mode)
-		created.mu.Lock()
-		created.PermissionMode = string(mode)
-		created.mu.Unlock()
-	}
+	m.inheritPermission(created.ID, parentID)
 	return created.ID, nil
 }
 
@@ -1863,15 +1872,78 @@ func clipBio(s string) string {
 
 // SetPermissionMode 记下这个会话的权限档并落盘。
 // 审批中心的状态是运行期的，会话上的这一份才是重启后能恢复的依据。
+// 已经在的子会话跟着改。新建的协助若停在默认档，会继续弹主会话已经放开的审批。
 func (m *Manager) SetPermissionMode(id, mode string) {
+	mode = strings.TrimSpace(mode)
+	if mode == "" || !m.writePermission(id, mode) {
+		return
+	}
+	var kids []string
+	for _, a := range m.List() {
+		if a.ID != id && descendantOf(m, a.ID, id) {
+			kids = append(kids, a.ID)
+		}
+	}
+	for _, kid := range kids {
+		m.writePermission(kid, mode)
+	}
+}
+
+// inheritPermission 让新建的子会话用父会话现在的档。
+// 父会话之后再改档，走 SetPermissionMode，已有的子会话会跟着改。
+func (m *Manager) inheritPermission(childID, parentID string) {
+	if m == nil || childID == "" || parentID == "" {
+		return
+	}
+	mode := ""
+	if c := m.Approvals(); c != nil {
+		mode = string(c.ModeOf(parentID))
+	}
+	if mode == "" {
+		if p, ok := m.Get(parentID); ok {
+			mode = p.Snapshot().PermissionMode
+		}
+	}
+	if mode == "" {
+		return
+	}
+	m.writePermission(childID, mode)
+}
+
+func (m *Manager) writePermission(id, mode string) bool {
 	a, ok := m.Get(id)
 	if !ok {
-		return
+		return false
 	}
 	a.mu.Lock()
 	a.PermissionMode = mode
 	a.mu.Unlock()
+	if c := m.Approvals(); c != nil {
+		parsed := approval.ParseMode(mode)
+		c.SetMode(id, parsed)
+		c.ResolvePendingForMode(id, parsed)
+	}
 	m.goSave()
+	return true
+}
+
+func descendantOf(m *Manager, id, ancestor string) bool {
+	cur := id
+	for i := 0; i < 32; i++ {
+		a, ok := m.Get(cur)
+		if !ok {
+			return false
+		}
+		p := a.Snapshot().ParentID
+		if p == "" {
+			return false
+		}
+		if p == ancestor {
+			return true
+		}
+		cur = p
+	}
+	return false
 }
 
 // RememberTool 记下「本会话对这个工具 + 这个根 (+ 命令族签名) 以后都放行」并落盘。

@@ -380,6 +380,7 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 			_ = m.SetAgentLLM(created.ID, *base.LLMCfg)
 		}
 		_ = m.SetAgentWorkDir(created.ID, opts.baseDir)
+		m.inheritPermission(created.ID, parent.ID)
 
 		k := spawnResult{agent: created, task: t}
 		if opts.useWorktree {

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/llm"
 )
 
@@ -84,5 +85,34 @@ func TestAssistInheritsGlobalModelWhenParentHasNone(t *testing.T) {
 	}
 	if dir := m.agents[id].EffectiveWorkDir(m); dir == "" {
 		t.Fatal("助手没有工作目录")
+	}
+}
+
+func TestAssistFollowsParentPermission(t *testing.T) {
+	m := NewManager(llm.Config{Provider: "mock", Model: "m"}, func(string, any) {})
+	t.Cleanup(m.drainTest)
+	center := approval.New(nil)
+	m.SetApprovals(center)
+	parent := m.Create("p", "主会话", "")
+	_ = m.SetAgentWorkDir(parent.ID, t.TempDir())
+	m.SetPermissionMode(parent.ID, string(approval.ModeFull))
+	parent.mu.Lock()
+	parent.Status = StatusRunning
+	parent.mu.Unlock()
+
+	id, err := m.Assist(parent.ID, map[string]bool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, ok := m.Get(id)
+	if !ok {
+		t.Fatal("missing helper")
+	}
+	if child.Snapshot().PermissionMode != string(approval.ModeFull) || center.ModeOf(id) != approval.ModeFull {
+		t.Fatalf("新建协助没有跟上 full：agent=%s center=%s", child.Snapshot().PermissionMode, center.ModeOf(id))
+	}
+	m.SetPermissionMode(parent.ID, string(approval.ModeReadOnly))
+	if child.Snapshot().PermissionMode != string(approval.ModeReadOnly) || center.ModeOf(id) != approval.ModeReadOnly {
+		t.Fatalf("主会话改档后协助还停在旧档：agent=%s center=%s", child.Snapshot().PermissionMode, center.ModeOf(id))
 	}
 }

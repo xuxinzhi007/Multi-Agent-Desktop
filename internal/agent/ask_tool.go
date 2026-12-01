@@ -346,6 +346,7 @@ func (t *createAgentTool) Execute(ctx context.Context, raw json.RawMessage) tool
 	if dir != "" {
 		_ = t.m.SetAgentWorkDir(created.ID, dir)
 	}
+	t.m.inheritPermission(created.ID, from.ID)
 	if in.Task == "" {
 		return tool.OK(fmt.Sprintf("已创建「%s」。需要它干活时调用 ask_agent。", created.Name))
 	}
