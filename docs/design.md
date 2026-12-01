@@ -282,6 +282,25 @@ running / queued --BlockAgent--> blocked
 
 每次有副作用的调用（`bash` / `write_file` / `edit_file`）追加一行到 `<dataDir>/audit.jsonl`，字段包括会话、命令或文件、状态、退出码、耗时。前端只读地拿最近记录，不提供修改入口。危险命令（根目录/系统目录递归删除、格式化、写块设备、关机重启、fork bomb）由 `shellguard` 在执行前拦下，bash 的 `Preview` 与 `Execute` 各检查一次，防绕过注册表直调。
 
+### 5.2b 提示缓存前缀：主会话与子会话（已落地）
+
+主会话的缓存键是 `cfg.SessionKey`（`internal/agent/loop_backend.go`），取这一轮的 `turnRunID`：私聊是 `agentID`、群聊是 `agentID__<channel>`、飞书是 `agentID__feishu__<chat>`，最终在 `internal/llm/chat.go` 里变成请求体的 `prompt_cache_key`。
+
+子会话（`delegate` 出来的子任务）走 `internal/agent/delegate.go` 的 `runTransientLoop`，以前**完全没设** `SessionKey`，兄弟子会话之间没有共享的缓存键。现在设为 `cfg.SessionKey = "sub_" + mode`（`mode` 是 `read` / `research` / `write` / `isolated`），同一档位的兄弟子会话共用一个缓存键。
+
+系统提示同时拆成两段：`subagentSystemParts(who, mode)` 返回 `(static, tail)`。
+
+| 段 | 内容 | 变化频率 |
+|---|---|---|
+| `static` | 角色、规则、工具说明 | 跨子会话逐字节相同 |
+| `tail` | 身份行、mode 说明、工作目录行 | 随子会话变 |
+
+工作目录行 `workspaceRootLine(workDir, extra)` 也从静态段**挪到了 tail**：`write` 档每个子会话有独立 git worktree，目录名不同；原来它拼在静态段里，等于系统提示第一个字符就分叉，兄弟之间连一个公共前缀都没有，prompt cache 完全失效。
+
+`tail` 通过 `llm.Runner` 的 `SystemTail` 字段传给上游，和主会话 loop 路径的 `System` / `SystemTail` 拆分是**同一套机制**（见 `internal/loop/loop.go` 里这两个字段的注释）。
+
+> 教训：前缀缓存是**字节级**判断。任何按会话变化的东西（工作目录、身份、档位）都必须落在尾部，混进静态段等于没有缓存。
+
 ### 5.3 Agent 间协作与父子（已落地）
 
 两条路并存：
@@ -556,6 +575,23 @@ MCP 默认只读工作区 `.mcp.json`（及工作区 `.cursor/mcp.json`）和本
 界面上的版本号取自 `mygo.App.Version()`（`SystemInfo.Version`），不在前端写死字符串。
 
 `StaleBuild` 只在当前目录像一份源码树（有 `go.mod`，且不是 `/` 或用户主目录）时，把非测试 `.go` 的修改时间和本进程的可执行文件比一下。诊断面板在源码更新、进程还是旧的时提示重启。打包后的进程不做这次扫描，避免碰到桌面和文稿。
+
+### 5.12 CLI attach 的断线重连（已落地）
+
+CLI 的 attach 模式（`cli_attach.go`）订阅执行端的 `GET /api/events`。以前 `stream()` 一旦 EOF 或连接失败，只发一次 `runtime.down` 就直接 `return`，**永不重试**——执行端（占着 8780 的那个进程）重启一次，所有 attach 着的终端就永久失联，只能退出重开。
+
+现在拆成 `streamOnce()`（接一次流）加外层重连循环：
+
+| 项 | 行为 |
+|---|---|
+| 退避 | 500ms 起，每次翻倍，封顶 5s |
+| 断连 | 只有连上过才断、断一次发一次 `runtime.down` |
+| 重连成功 | 发一次 `runtime.up` |
+| 退出条件 | 只有 ctx 取消 |
+
+`remoteRuntime` 增加 `down` 原子标记：断连期间 `call()` 立刻返回「执行端断开了，正在自动重连」，不再让每条请求干等 30 秒超时。
+
+CLI 状态栏（`cli_tui_status.go`）最左边显示 `⚠ 执行端断开·重连中`，放在最前面是为了不被 `fitWidth` 截掉。
 
 ---
 

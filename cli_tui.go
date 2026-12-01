@@ -285,6 +285,7 @@ type cliModel struct {
 	crossWriteNotice  string // 别的终端会话正在改的文件（跨进程写意图板）
 	promptTok         int    // 累计输入 token（上游真实用量）
 	cachedTok         int    // 累计命中前缀缓存的输入 token
+	execDown          bool   // attach 的执行端断了，正在自动重连
 }
 
 func newCLIModel(ctx context.Context, mgr *agent.Manager, agentID, cwd string, resume bool, wantModel ...string) *cliModel {
@@ -865,20 +866,30 @@ func (m *cliModel) renderCell(c transcriptCell) string {
 		return strings.Join(lines, "\n")
 
 	case cellUser:
-		roleStyle, barStyle, textStyle := m.theme.UserRole, m.theme.UserBar, m.theme.Text
+		// 用户消息用整块底色，像聊天里自己发出去的气泡：助手的话是白底正文，
+		// 用户的话是铺满宽度的一块色块。区分靠「块」而不是靠“换个颜色”，
+		// 色弱、16 色、录屏降采样下同样分得开（做法参考 pi 的 userMessageBg）。
+		style := m.theme.UserBg
+		label := m.theme.UserRole.Render("你")
+		segs := func(seg string) string { return seg }
 		if c.queued {
-			roleStyle, barStyle, textStyle = m.theme.Muted, m.theme.Muted, m.theme.Muted
+			// 排队中的消息整块压暗：底色透一阶，正文和标题都走 Muted。
+			// 不能只靠底色变浅，暗色主题下两阶背景几乎看不出差别。
+			style = m.theme.UserBgDim
+			label = m.theme.Muted.Render("你")
+			segs = func(seg string) string { return m.theme.Muted.Render(seg) }
 		}
-		head := barStyle.Render("▎ ") + roleStyle.Render("你")
-		bar := barStyle.Render("▎ ")
-		var lines []string
-		lines = append(lines, head)
+		inner := max(8, m.width-4)
+		body := []string{label}
 		for _, ln := range strings.Split(visibleUserTranscript(c.raw), "\n") {
-			for _, seg := range clitui.WrapPlain(ln, w) {
-				lines = append(lines, bar+textStyle.Render(seg))
+			for _, seg := range clitui.WrapPlain(ln, inner) {
+				body = append(body, segs(seg))
 			}
 		}
-		return strings.Join(lines, "\n")
+		// Width 是「内容宽」，padding 另外加。用 m.width-2 刚好让“内容 + 左右各 1 格”
+		// 落在终端宽度上：写 m.width 会多出两列，被 finishFrame 从右边裁掉，
+		// 块内左右留白就不对称了。
+		return style.Width(max(10, m.width-2)).Padding(0, 1, 0, 1).Render(strings.Join(body, "\n"))
 
 	case cellThink:
 		return m.renderThinkCell(c, w)
@@ -892,12 +903,14 @@ func (m *cliModel) renderCell(c transcriptCell) string {
 		if !c.done {
 			state = " " + m.theme.Accent.Render(spinFrames[m.spin%len(spinFrames)])
 		}
-		head := m.theme.AgentBar.Render("▎ ") + m.theme.AgentRole.Render(role) + state
+		// 助手消息：圆点 + 角色名，正文不缩进（工具块才缩两格），也不用竖条。
+		// 和用户消息的整块底色形成两种完全不同的形状：块 vs 白底。
+		head := m.theme.AgentRole.Render("⏺ ") + m.theme.AgentRole.Render(role) + state
 		body := clitui.RenderMarkdown(c.raw, w, m.theme)
 		if body == "" && !c.done {
 			body = m.theme.Muted.Render("正在生成…")
 		}
-		return head + "\n" + clitui.PrefixBlock(m.theme.AgentBar.Render("▎ "), body)
+		return head + "\n" + body
 
 	case cellTool:
 		return m.renderToolCell(c, w)
@@ -1097,12 +1110,11 @@ func (m *cliModel) renderToolCell(c transcriptCell, w int) string {
 			line += "  " + m.theme.Muted.Render(clitui.FitWidth(outcome, remain))
 		}
 	}
-	// 完成的 edit/write 等带 diff 的工具默认在工具行展开 diff，方便改动时直接核对；
-	// 完整 diff 仍存进单元格，按 Ctrl+O 看带行号的详情。
-	// 走 RenderDiffRows 而不是在这里手写：行号、背景色、截断提示都已经在里面，
-	// 两处各写一份只会一边修好一边还坏。
+	// 行内 diff 预览只留很短一截：内容靠行号和 +/- 表达（已经不挂竖条、
+	// 不铺底色），不再是一屏色墙；完整改动按 Ctrl+O。
 	if c.done && strings.TrimSpace(c.diff) != "" {
-		rows := clitui.RenderDiffRows(c.diff, max(12, w-4), 24, "   ", "…（还有 %d 行，Ctrl+O 看完整改动）", false, m.theme)
+		const diffPreviewLines = 6
+		rows := clitui.RenderDiffRows(c.diff, max(12, w-4), diffPreviewLines, "   ", "…（还有 %d 行，Ctrl+O 看完整改动）", false, m.theme)
 		for _, row := range rows {
 			line += "\n" + row
 		}
@@ -1379,26 +1391,28 @@ func (m *cliModel) refreshActiveCells() {
 }
 
 func (m *cliModel) layout() {
-	if m.width < 20 {
-		m.width = 20
-	}
-	if m.height < 8 {
-		m.height = 8
-	}
-	m.input = m.input.SetWidth(m.width)
-	m.suggest = m.suggest.SetWidth(m.width)
-	m.picker = m.picker.SetWidth(m.width)
-	m.approvals = m.approvals.SetWidth(m.width)
+	// m.width/m.height 只由 tea.WindowSizeMsg 写入，就是终端真实尺寸。
+	// 这里过去把小于下限的值写回 m.width/m.height，等于把「渲染用的最小尺寸」
+	// 冒充成「终端尺寸」：终端只有 15 列时 m.width 被抬到 20，
+	// 子组件按 20 列排版、终端只有 15 列，每行都超出后自己折行，
+	// 屏幕行数于是比 m.height 多，底部状态栏被顶出去。
+	// 钳制只对子组件有意义，留在局部变里。
+	w := max(20, m.width)
+	h := max(8, m.height)
+	m.input = m.input.SetWidth(w)
+	m.suggest = m.suggest.SetWidth(w)
+	m.picker = m.picker.SetWidth(w)
+	m.approvals = m.approvals.SetWidth(w)
 
 	statusH := 1
 	if m.toolModal.Open() {
-		modalH := max(4, m.height-statusH)
-		m.toolModal = m.toolModal.Sync(m.tools, m.width, modalH)
+		modalH := max(4, h-statusH)
+		m.toolModal = m.toolModal.Sync(m.tools, w, modalH)
 		return
 	}
 	if m.feishu.Open() {
-		modalH := max(4, m.height-statusH)
-		m.feishu.Resize(m.width, modalH)
+		modalH := max(4, h-statusH)
+		m.feishu.Resize(w, modalH)
 		return
 	}
 
@@ -1417,15 +1431,15 @@ func (m *cliModel) layout() {
 	} else if m.picker.Active() {
 		overlayH = m.picker.Height()
 	}
-	maxBottom := m.height - statusH - activityH - tabH - draftImgH - noticeH - 2
+	maxBottom := h - statusH - activityH - tabH - draftImgH - noticeH - 2
 	if inputH+overlayH > maxBottom {
 		overlayH = max(0, maxBottom-inputH)
 	}
-	vpH := max(1, m.height-statusH-activityH-tabH-draftImgH-noticeH-inputH-overlayH)
-	if m.lastRenderW != m.width || m.vp.ItemCount() != len(m.cells) {
+	vpH := max(1, h-statusH-activityH-tabH-draftImgH-noticeH-inputH-overlayH)
+	if m.lastRenderW != w || m.vp.ItemCount() != len(m.cells) {
 		m.rebuildViewport(false)
 	}
-	m.vp = m.vp.SetSize(m.width, vpH)
+	m.vp = m.vp.SetSize(w, vpH)
 }
 
 // viewportOriginY 是对话视口在整屏里的起始行。鼠标事件是屏幕坐标，
@@ -1805,7 +1819,11 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		m.busy = false
 		m.phase = ""
 		m.finishLiveCells()
-		m.pushSystem("执行端没了，这边不会再起一套。")
+		m.execDown = true
+		m.pushSystem("执行端断开了，正在自动重连（不另起一套）。")
+	case "runtime.up":
+		m.execDown = false
+		m.pushSystem("执行端回来了，接着说。")
 	case "feishu.inbound":
 		// 飞书来了消息：只更新面板和未读标记，不动主会话。
 		line, ok := msg.data.(clitui.FeishuLine)
@@ -2306,11 +2324,11 @@ func (m *cliModel) View() string {
 	status := m.theme.StatusBg.Render(m.statusLine())
 	if m.toolModal.Open() {
 		modalH := max(1, m.height-1)
-		return m.toolModal.View(modalH) + "\n" + status
+		return m.finishFrame(m.toolModal.View(modalH) + "\n" + status)
 	}
 	if m.feishu.Open() {
 		modalH := max(1, m.height-1)
-		return m.feishu.View(modalH) + "\n" + status
+		return m.finishFrame(m.feishu.View(modalH) + "\n" + status)
 	}
 	var parts []string
 	if bar := m.sessionTabBar(); bar != "" {
@@ -2341,12 +2359,48 @@ func (m *cliModel) View() string {
 	}
 	parts = append(parts, m.input.View(), status)
 	out := strings.Join(parts, "\n")
+	return m.finishFrame(out)
+}
+
+// finishFrame 是整屏唯一的出口：裁宽 → 补宽 → 裁高 → 补高。
+//
+// 之前只有主分支进这段，两个模态提前 return 直接跳过；而且只「补」不「截」，
+// 宽于终端的一行会被终端自己折成两行，实际行数比 m.height 多，
+// 底部状态栏被顶出屏幕、顶行被滚掉——看上去就是一大片空白和错位。
+// 只给「缺的行」补空行同样不够：短行的旧尾巴不会被覆盖，行尾挂一堆碎片。
+// 所以不变式定死：输出恰好 m.height 行，每行恰好 m.width 列。
+func (m *cliModel) finishFrame(out string) string {
+	w, h := max(1, m.width), max(1, m.height)
 	lines := strings.Split(out, "\n")
-	if len(lines) > m.height {
-		lines = lines[len(lines)-m.height:]
+	var pad string
+	for i, ln := range lines {
+		ln = clitui.NormalizeLine(ln)
+		// 快路径：纯 ASCII 且字节数正好等于列数，不需再扫宽。
+		if len(ln) != w || strings.IndexByte(ln, 0x1b) >= 0 {
+			cw := lipgloss.Width(ln)
+			if cw > w {
+				ln = clitui.TruncateWidth(ln, w)
+				cw = lipgloss.Width(ln)
+			}
+			if cw < w {
+				if pad == "" {
+					pad = strings.Repeat(" ", w)
+				}
+				ln += pad[:w-cw]
+			}
+		}
+		lines[i] = ln
 	}
-	for len(lines) < m.height {
-		lines = append(lines, strings.Repeat(" ", m.width))
+	if len(lines) > h {
+		lines = lines[len(lines)-h:]
+	}
+	if len(lines) < h {
+		if pad == "" {
+			pad = strings.Repeat(" ", w)
+		}
+		for len(lines) < h {
+			lines = append(lines, pad)
+		}
 	}
 	return strings.Join(lines, "\n")
 }

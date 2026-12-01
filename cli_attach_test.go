@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"multi-agent-desktop/internal/llm"
 )
@@ -51,16 +52,31 @@ func TestRemoteStreamDeliversEvents(t *testing.T) {
 	}))
 	defer srv.Close()
 	remote := newRemoteRuntime(srv.URL)
-	var got string
-	remote.stream(context.Background(), func(event string, data any) {
+	// 事件流现在是「断了自动重连」，不会自己返回；
+	// 测试得给一个能取消的 ctx，收到东西就取消。
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	got := make(chan string, 1)
+	go remote.stream(ctx, func(event string, data any) {
 		if event != "agent.delta" {
 			return
 		}
 		mp, _ := data.(map[string]any)
-		got, _ = mp["delta"].(string)
+		if delta, _ := mp["delta"].(string); delta != "" {
+			select {
+			case got <- delta:
+			default:
+			}
+			cancel()
+		}
 	})
-	if got != "你好" {
-		t.Fatalf("事件没送到界面：%q", got)
+	select {
+	case delta := <-got:
+		if delta != "你好" {
+			t.Fatalf("事件没送到界面：%q", delta)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("事件没送到界面：等了 5 秒没收到 agent.delta")
 	}
 }
 
