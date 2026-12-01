@@ -564,11 +564,13 @@ func (m *cliModel) onCompactDone(msg cliCompactDoneMsg) {
 	m.layout()
 }
 func (m *cliModel) startFeishu(arg string) (tea.Model, tea.Cmd) {
-	cmd, rest := splitSlash(arg)
+	cmd, _ := splitSlash(arg)
 	if cmd == "" {
 		cmd = "status"
 	}
 	switch cmd {
+	case "inbox", "msgs", "消息":
+		return m.openFeishu()
 	case "status":
 		m.pushSystem(feishuStatusText())
 		m.layout()
@@ -617,19 +619,118 @@ func (m *cliModel) startFeishu(arg string) (tea.Model, tea.Cmd) {
 			return cliFeishuDoneMsg{text: "飞书个人身份已生效：" + name}
 		}
 	default:
-		m.pushSystem("用法：/feishu status | login | logout。多余参数：" + rest)
+		m.pushSystem(feishuUsage(cmd))
 		m.layout()
 		return m, nil
 	}
 }
 
-func feishuStatusText() string {
-	tools := feishu.AgentTools(feishuAccountBook{cliSettings})
-	if len(tools) == 0 {
-		return "飞书工具没有装上。"
+// feishuUsage 是输错子命令时的提示。
+//
+// 不只说「不认识」，还要把可选值连解释一起摆出来：用户输错的场合，
+// 十有八九是不知道到底有哪几个。
+func feishuUsage(bad string) string {
+	var b strings.Builder
+	if bad != "" {
+		fmt.Fprintf(&b, "没有 /feishu %s 这个子命令。\n\n", bad)
 	}
-	res := tools[0].Execute(context.Background(), nil)
-	return res.Content
+	b.WriteString("用法：/feishu <子命令>\n")
+	b.WriteString("  inbox    看飞书新消息（主会话不受影响，等同 ^F）\n")
+	b.WriteString("  status   当前飞书身份、令牌什么时候过期（默认）\n")
+	b.WriteString("  login    在浏览器登录个人身份\n")
+	b.WriteString("  logout   退出个人身份，之后走应用身份")
+	return b.String()
+}
+
+// feishuStatusText 是 /feishu status 在终端里的样子。
+//
+// 不复用工具返回值：那段文案是给模型读的，堆在终端里既没对齐也没重点。
+// 终端这里只回答三个问题：我是谁、还能用多久、过期了该怎么办。
+func feishuStatusText() string {
+	acc, ok := feishuAccountBook{cliSettings}.Account()
+	if !ok || acc.AppID == "" {
+		return "还没有配置飞书应用。\n" +
+			"  · 在桌面端设置里填 App ID / App Secret\n" +
+			"  · 或设置环境变量 FEISHU_APP_ID / FEISHU_APP_SECRET\n" +
+			"配好后 /feishu login 拿个人身份。"
+	}
+
+	var b strings.Builder
+	b.WriteString("飞书接入\n")
+	fmt.Fprintf(&b, "  应用     %s\n", acc.AppID)
+
+	// 身份：有未过期的个人令牌就是 user，否则只能以机器人身份发消息。
+	now := time.Now().Unix()
+	userReady := acc.Access != "" && (acc.Expire <= 0 || acc.Expire > now)
+	if userReady {
+		// 名字存在凭据库里（/feishu login 时从 WhoAmI 拿的），配置里不一定有。
+		// 拿不到就不把 open_id 拉到括号里：下一行已经列了，写两遍只是噪音。
+		if who := userDisplayName(acc.AppID, acc.Name); who != "" {
+			fmt.Fprintf(&b, "  身份     个人（%s）\n", who)
+		} else {
+			b.WriteString("  身份     个人\n")
+		}
+	} else {
+		b.WriteString("  身份     机器人（应用身份）\n")
+	}
+
+	switch {
+	case acc.Expire <= 0:
+		b.WriteString("  令牌     无个人令牌\n")
+	case acc.Expire <= now:
+		fmt.Fprintf(&b, "  令牌     已过期（%s）\n", shortTime(acc.Expire))
+	default:
+		fmt.Fprintf(&b, "  令牌     %s 到期（还剩 %s）\n", shortTime(acc.Expire), humanLeft(acc.Expire-now))
+	}
+
+	if acc.OpenID != "" {
+		fmt.Fprintf(&b, "  open_id  %s\n", acc.OpenID)
+	}
+
+	b.WriteString("\n")
+	if userReady {
+		b.WriteString("  看新消息    /feishu inbox（或 ^F）\n")
+		b.WriteString("  换回机器人  /feishu logout\n")
+	} else {
+		b.WriteString("  现在只能以机器人身份说话，收不到发给你的私聊。\n")
+		b.WriteString("  运行 /feishu login 用个人身份（会打开浏览器授权）。")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// userDisplayName 找出当前登录用户的显示名。
+// 配置里没有时回退到凭据库：/feishu login 会把 WhoAmI 拿到的名字存进去。
+func userDisplayName(appID, fromConfig string) string {
+	if s := strings.TrimSpace(fromConfig); s != "" {
+		return s
+	}
+	for _, acc := range feishu.ReadAllMCPAccounts(feishu.DefaultMCPStorePath()) {
+		if acc.AppID == appID && strings.TrimSpace(acc.Name) != "" {
+			return strings.TrimSpace(acc.Name)
+		}
+	}
+	return ""
+}
+
+// shortTime 把 Unix 秒排成本地时间，不带上时区尾巴。
+func shortTime(unix int64) string {
+	return time.Unix(unix, 0).Format("2006-01-02 15:04")
+}
+
+// humanLeft 把剩余秒数说成人话。
+func humanLeft(sec int64) string {
+	switch {
+	case sec <= 0:
+		return "已过期"
+	case sec < 60:
+		return fmt.Sprintf("%d 秒", sec)
+	case sec < 3600:
+		return fmt.Sprintf("%d 分钟", sec/60)
+	case sec < 86400:
+		return fmt.Sprintf("%d 小时", sec/3600)
+	default:
+		return fmt.Sprintf("%d 天", sec/86400)
+	}
 }
 
 func feishuLogout() string {

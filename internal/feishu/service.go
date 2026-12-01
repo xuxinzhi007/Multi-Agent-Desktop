@@ -67,6 +67,22 @@ type Hooks struct {
 	Actions func(ctx context.Context, appID, secret, messageID, text string, buttons []CardButton) (string, error)
 	// Decide 把飞书卡片上的允许或拒绝送回审批。
 	Decide func(id string, allow, remember bool) error
+	// Inbound 每收到一条飞书消息就叫一下，不论这条会不会被回答。
+	// CLI/TUI 用它做未读标记；桌面路径不挂，不产生额外影响。
+	Inbound func(Inbound)
+}
+
+// Inbound 是一条已落库的飞书入站消息。
+//
+// 只带展示需要的字段：终端里要看到谁、在哪、说了什么，不关心事件体。
+type Inbound struct {
+	ChatID   string
+	ChatName string
+	ChatKind string
+	From     string
+	Text     string
+	MsgID    string
+	At       int64
 }
 
 // HistoryMsg 是桥接到频道表的一条历史消息，字段对齐 Line。
@@ -511,6 +527,26 @@ func (s *Service) SetHistorySink(h HistorySink) {
 	s.mu.Lock()
 	s.sink = h
 	s.mu.Unlock()
+}
+
+// SetInbound 换掉入站回调。
+func (s *Service) SetInbound(fn func(Inbound)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.hooks.Inbound = fn
+	s.mu.Unlock()
+}
+
+// inboundHook 读入站回调。回调在别的 goroutine 挂着，必须加锁读。
+func (s *Service) inboundHook() func(Inbound) {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hooks.Inbound
 }
 
 // SetOwner 记下这份连接属于哪个机器人，写进会话记录。
@@ -2608,6 +2644,17 @@ func (s *Service) noteLine(cfg Config, t Turn) {
 		s.log.Name(t.ChatID, from)
 	} else if t.ChatName != "" {
 		s.log.Name(t.ChatID, t.ChatName)
+	}
+	if in := s.inboundHook(); in != nil {
+		in(Inbound{
+			ChatID:   t.ChatID,
+			ChatName: s.log.NameOf(t.ChatID),
+			ChatKind: t.ChatType,
+			From:     from,
+			Text:     text,
+			MsgID:    t.MessageID,
+			At:       at,
+		})
 	}
 }
 

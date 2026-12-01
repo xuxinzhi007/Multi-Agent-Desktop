@@ -179,11 +179,21 @@ func (m *cliModel) statusLine() string {
 	if m.crossWriteNotice != "" {
 		parts = append([]string{m.crossWriteNotice}, parts...)
 	}
+	// 飞书未读要排在最前：它是「有东西等你处理」的信号，
+	// 放在中间会被 fitWidth 截掉，等于没提示。
+	if n := m.feishu.Unread(); n > 0 {
+		parts = append([]string{fmt.Sprintf("✉ 飞书 %d（^F 看）", n)}, parts...)
+	}
 	left := strings.Join(parts, "  ·  ")
 
+	// 右侧提示按「现在最需要知道什么」排。滚动提示只在真有东西
+	// 滚不动/滚得动时才出：内容没超过视口时写「PgUp 滚动」是噪音。
 	right := "/ 指令  ^K 模型  ^T 思考  ^O 详情"
 	if m.busy {
 		right = "Esc 停止  ^T 思考  ^O 详情  ^C 退出"
+	}
+	if m.vp.CanScroll() {
+		right = "PgUp/PgDn 翻页  " + right
 	}
 	maxLeft := m.width - lipgloss.Width(right) - 2
 	if maxLeft < 8 {

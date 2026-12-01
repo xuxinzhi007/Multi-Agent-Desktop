@@ -19,6 +19,9 @@ type Hub struct {
 	sink  HistorySink
 	mu    sync.Mutex
 	bots  map[string]*Service
+	// inbound 是后挂的入站回调。TUI 要在构造完 Hub 之后才能拿到
+	// tea.Program，所以不能只靠 NewHub 时的 Hooks。
+	inbound func(Inbound)
 }
 
 // NewHub 构造一组飞书机器人。
@@ -48,6 +51,25 @@ func (h *Hub) SetHistorySink(s HistorySink) {
 	h.mu.Unlock()
 	for _, svc := range bots {
 		svc.SetHistorySink(s)
+	}
+}
+
+// SetInbound 挂上入站消息回调，并同步给已经建好的连接。
+// 终端的未读标记靠它；不挂时什么都不发生。
+func (h *Hub) SetInbound(fn func(Inbound)) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.inbound = fn
+	h.hooks.Inbound = fn
+	bots := make([]*Service, 0, len(h.bots))
+	for _, svc := range h.bots {
+		bots = append(bots, svc)
+	}
+	h.mu.Unlock()
+	for _, svc := range bots {
+		svc.SetInbound(fn)
 	}
 }
 

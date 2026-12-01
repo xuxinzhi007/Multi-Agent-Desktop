@@ -337,6 +337,19 @@ func (l *Log) Name(id, name string) {
 	l.save()
 }
 
+// NameOf 读这个会话当前记下的名字。没记过返回空。
+func (l *Log) NameOf(id string) string {
+	if l == nil || id == "" {
+		return ""
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r, ok := l.rooms[id]; ok {
+		return r.Name
+	}
+	return ""
+}
+
 // Kind 记下这是群还是私聊。
 func (l *Log) Kind(id, kind string) {
 	if l == nil || id == "" || strings.TrimSpace(kind) == "" {

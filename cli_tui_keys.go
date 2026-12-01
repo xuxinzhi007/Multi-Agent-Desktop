@@ -97,6 +97,13 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	}
+	if m.feishu.HandleKey(msg) {
+		m.layout()
+		return m, nil
+	}
+	if msg.String() == "ctrl+f" && !m.picker.Active() && !m.approvals.Active() {
+		return m.openFeishu()
+	}
 	if msg.String() == "ctrl+o" {
 		m.toolModal = m.toolModal.Toggle(m.tools, m.width, max(4, m.height-1))
 		m.layout()

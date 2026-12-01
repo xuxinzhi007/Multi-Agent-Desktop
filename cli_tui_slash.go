@@ -310,6 +310,17 @@ func slashArgItems(cmds []slashCmd) map[string][]clitui.SuggestItem {
 	}
 	arg["/paste"] = []clitui.SuggestItem{{Name: "clear", Hint: "清空待发送的附图", Kind: "子命令"}}
 	arg["/add-dir"] = []clitui.SuggestItem{{Name: "clear", Hint: "清空所有附加目录", Kind: "子命令"}}
+	arg["/feishu"] = []clitui.SuggestItem{
+		{Name: "inbox", Hint: "看飞书新消息（主会话不受影响）", Kind: "子命令"},
+		{Name: "status", Hint: "当前用的是哪个飞书身份、令牌什么时候过期", Kind: "子命令"},
+		{Name: "login", Hint: "在浏览器重新登录个人身份（浏览器授权）", Kind: "子命令"},
+		{Name: "logout", Hint: "退出个人身份，之后走应用身份", Kind: "子命令"},
+	}
+	arg["/undo"] = []clitui.SuggestItem{
+		{Name: "chat", Hint: "只撤回对话记录，保留文件改动", Kind: "子命令"},
+		{Name: "files", Hint: "只回退文件改动，保留对话", Kind: "子命令"},
+		{Name: "both", Hint: "对话和文件都撤回", Kind: "子命令"},
+	}
 	return arg
 }
 

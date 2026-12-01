@@ -216,6 +216,11 @@ type headlessIO struct {
 	// 收尾时如果它失败了，要说清楚「验证没过」而不是静默结束。
 	verifyFailed bool
 	verifyDetail string
+
+	// feishu 是本进程接上的飞书 Hub（可能为 nil），feishuOff 记没接上时的原因。
+	// TUI 靠它看消息；一次性 -p 不接。
+	feishu    feishuSource
+	feishuOff string
 }
 
 func (h *headlessIO) inputIsTTY() bool {
@@ -627,6 +632,9 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 	}
 
 	if headlessTerminal(h) {
+		// 只在 TUI 里接飞书：一次性 -p 跑完就退，接了也没人看。
+		stopFeishu := startCLIFeishu(cliSettings, h)
+		defer stopFeishu()
 		return runTermUI(ctx, h, mgr, args.AgentID, cwd, args.Resume, args.taskText(), args.Model)
 	}
 	if err := ctx.Err(); err != nil {

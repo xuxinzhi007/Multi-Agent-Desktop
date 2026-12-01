@@ -157,6 +157,12 @@ func (m VScroll) ScrollInfo() (offset, visible, total int) {
 	return offset, visible, total
 }
 
+// CanScroll 报告内容是否超出了视口。
+// 状态栏用它决定要不要提示翻页：内容装得下时提示是噪音。
+func (m VScroll) CanScroll() bool {
+	return len(m.lines) > m.height
+}
+
 func (m VScroll) Update(msg tea.Msg) (VScroll, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:

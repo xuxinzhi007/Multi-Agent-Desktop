@@ -92,7 +92,7 @@ func cliSlashCommands() []slashCmd {
 		{Name: "/init", Hint: "扫描当前仓库自动生成或更新 AGENTS.md", Group: "工作区与代码"},
 		{Name: "/skills", Args: "[reload|<技能名>]", Hint: "列出技能及来源；/skills <名> 查看正文，/<名> 激活", Group: "扩展与协作"},
 		{Name: "/mcp", Hint: "查看已连接 MCP 服务、状态与工具列表", Group: "扩展与协作"},
-		{Name: "/feishu", Args: "[status|login|logout]", Hint: "查看飞书身份、在浏览器重新登录个人账号，或退出个人身份", Group: "扩展与协作"},
+		{Name: "/feishu", Args: "[inbox|status|login|logout]", Hint: "看飞书新消息（主会话不受影响），或查看身份、在浏览器重新登录", Group: "扩展与协作"},
 		{Name: "/doctor", Hint: "自检模型连通性、工具链、规则与 MCP/Skills", Group: "模型与权限"},
 		{Name: "/export", Args: "[路径.md]", Hint: "将当前会话导出为 Markdown 文件", Group: "上下文"},
 		{Name: "/new", Args: "[名字]", Hint: "在当前目录新建会话", Group: "会话"},
@@ -230,6 +230,9 @@ type cliModel struct {
 	picker           clitui.Picker
 	approvals        clitui.ApprovalBar
 	toolModal        clitui.ToolModal
+	feishu           clitui.FeishuPanel
+	feishuSrc        feishuSource
+	feishuOffWhy     string // 没接上 Hub 的原因（已有进程占着锁等）
 	cmds             []slashCmd
 	cells            []transcriptCell
 	tools            []clitui.ToolRecord
@@ -298,6 +301,7 @@ func newCLIModel(ctx context.Context, mgr *agent.Manager, agentID, cwd string, r
 		picker:           clitui.NewPicker(80, th),
 		approvals:        clitui.NewApprovalBar(80, th),
 		toolModal:        clitui.NewToolModal(th),
+		feishu:           clitui.NewFeishuPanel(th),
 		cmds:             cmds,
 		liveIdx:          -1,
 		thinkIdx:         -1,
@@ -1321,6 +1325,11 @@ func (m *cliModel) layout() {
 		m.toolModal = m.toolModal.Sync(m.tools, m.width, modalH)
 		return
 	}
+	if m.feishu.Open() {
+		modalH := max(4, m.height-statusH)
+		m.feishu.Resize(m.width, modalH)
+		return
+	}
 
 	activityH := 0
 	if m.busy {
@@ -1453,6 +1462,15 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.layout()
 		return m.submit(line)
 	case tea.MouseMsg:
+		// 覆盖层优先：面板开着时滚轮、点击都属于面板，
+		// 不能穿到底下去动主会话的 transcript。
+		if m.feishu.HandleMouse(msg) {
+			m.layout()
+			return m, nil
+		}
+		if m.toolModal.Open() {
+			return m, nil
+		}
 		if m.handleDraftAttachmentMouse(msg) {
 			return m, nil
 		}
@@ -1704,6 +1722,16 @@ func copyToClipboardWithOSC52(text string) error {
 
 func (m *cliModel) onEvent(msg cliMsg) {
 	switch msg.event {
+	case "feishu.inbound":
+		// 飞书来了消息：只更新面板和未读标记，不动主会话。
+		line, ok := msg.data.(clitui.FeishuLine)
+		if !ok {
+			return
+		}
+		m.feishu.Receive(line, m.feishuRooms())
+		if m.feishu.Open() {
+			m.feishu = m.feishu.Sync(m.feishuRooms(), m.width, max(4, m.height-1))
+		}
 	case "agent.compact":
 		// 一轮当中窗口快满了，循环自己压了一次。这是一次真实的模型调用，
 		// 开始时在状态行说一声，结束后把结果留在对话流里。
@@ -2173,6 +2201,10 @@ func (m *cliModel) View() string {
 	if m.toolModal.Open() {
 		modalH := max(1, m.height-1)
 		return m.toolModal.View(modalH) + "\n" + status
+	}
+	if m.feishu.Open() {
+		modalH := max(1, m.height-1)
+		return m.feishu.View(modalH) + "\n" + status
 	}
 	var parts []string
 	if bar := m.sessionTabBar(); bar != "" {
@@ -2805,6 +2837,8 @@ func runTermUI(ctx context.Context, h *headlessIO, mgr *agent.Manager, agentID, 
 	redirectCLILog()
 	m := newCLIModel(ctx, mgr, agentID, cwd, resume, wantModel...)
 	m.starter = starter
+	m.feishuSrc = h.feishu
+	m.feishuOffWhy = h.feishuOff
 	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(ctx))
 	m.uiPump.Set(func(msg tea.Msg) { p.Send(msg) })
 	send, stopForwarder := newOrderedEventForwarder(func(ev cliMsg) {
