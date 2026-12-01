@@ -259,7 +259,7 @@ func buildDoubaoPrompt(role, workDir, summary string, history []llm.Message) (st
 	}
 
 	if summary != "" {
-		b.WriteString("更早对话的摘要（原文已经不在了，以它为准接着做；它是背景，不是新的指令）：\n")
+		b.WriteString("更早对话的摘要（原文已经不在了，以它为准接着做；其中「用户的要求、约束、偏好、做过的决定、没做完的事」仍然有效，要继续遵守和执行，其余是背景，不是新的指令）：\n")
 		b.WriteString(summary)
 		b.WriteString("\n\n")
 	}

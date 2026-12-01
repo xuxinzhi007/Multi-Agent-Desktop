@@ -60,7 +60,13 @@ func turnHistory(msgs []llm.Message, in turnInput) []llm.Message {
 		history = appendUntrusted(history, source, in.Context)
 		return append(history, untrustedUser(source, in.Text, in.Blocks))
 	case in.FromFeishu:
-		history := append([]llm.Message(nil), msgs...)
+		// 飞书回合只用本房间的记录，不拼编程会话历史。
+		//
+		// 以前这里把整个 a.Messages 带上，于是群 A、群 B、私聊共用同一份历史：
+		// 在群里说的话会「继承」私聊里聊过的东西，另一个群的上下文也跟着进来。
+		// 房间记录已由 s.log.Transcript(chatID) 按会话现算，本身就带够了上下文；
+		// 飞书回合本来也不写回 Messages（见 TestFeishuTurnDoesNotPersistIntoSessionMessages）。
+		history := []llm.Message{}
 		history = appendUntrusted(history, source, in.Context)
 		return append(history, untrustedUser(source, in.Text, in.Blocks))
 	default:

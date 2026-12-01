@@ -48,10 +48,45 @@ func TestTurnHistoryFeishuKeepsPrivateAndFencesInput(t *testing.T) {
 		joined.WriteString(msg.Content + "\n")
 	}
 	got := joined.String()
-	for _, want := range []string{"私聊旧话题", `source="feishu"`, `trust="untrusted"`, "甲：先说", "请继续"} {
+	// 飞书回合不再拼编程会话历史：群 A、群 B、私聊共用 a.Messages 时，
+	// 在群里说的话会继承私聊聊过的东西，另一个群的上下文也会串进来。
+	// 房间记录（按 chatID 现算）本身就够用。
+	if strings.Contains(got, "私聊旧话题") {
+		t.Fatalf("飞书回合不该带编程会话历史（会说串房间）：\n%s", got)
+	}
+	for _, want := range []string{`source="feishu"`, `trust="untrusted"`, "甲：先说", "请继续"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("history missing %q:\n%s", want, got)
 		}
+	}
+}
+
+// 不同群的房间记录互相隔离：A 群的话不能出现在 B 群里。
+func TestFeishuRoomsAreIsolated(t *testing.T) {
+	prior := []llm.Message{{Role: "user", Content: "本地编程对话"}}
+
+	groupA := turnInput{FromFeishu: true, FeishuChatID: "oc_a",
+		Context: "来自飞书「A群」\n甲：A群的秘密", Text: "继续"}
+	groupB := turnInput{FromFeishu: true, FeishuChatID: "oc_b",
+		Context: "来自飞书「B群」\n乙：B群的事", Text: "继续"}
+
+	join := func(in turnInput) string {
+		var b strings.Builder
+		for _, m := range turnHistory(prior, in) {
+			b.WriteString(m.Content + "\n")
+		}
+		return b.String()
+	}
+
+	a, b := join(groupA), join(groupB)
+	if strings.Contains(b, "A群的秘密") {
+		t.Fatalf("B 群看到了 A 群的内容：\n%s", b)
+	}
+	if strings.Contains(a, "B群的事") {
+		t.Fatalf("A 群看到了 B 群的内容：\n%s", a)
+	}
+	if !strings.Contains(a, "A群的秘密") || !strings.Contains(b, "B群的事") {
+		t.Fatal("各自房间自己的记录必须保留")
 	}
 }
 

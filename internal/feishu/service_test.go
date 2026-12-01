@@ -1335,9 +1335,13 @@ func TestRetryReRunsOriginalPrompt(t *testing.T) {
 
 // 超长答案：卡片先显示头部 + 「展开全文」按钮，不点不露出全文；
 // 点击后同一张卡 patch 成完整答案。
-func TestLongAnswerFoldsAndExpands(t *testing.T) {
-	full := strings.Repeat("字", foldThreshold+100)
+// 超长答案不再挂「展开全文」按钮，改成拆成后续消息发出去。
+// 卡片本身有 4000 字硬上限，但消息条数没有；折叠按钮多数人不会点，
+// 表现就是回答被腰斩。
+func TestLongAnswerSplitsIntoFollowupMessages(t *testing.T) {
+	full := strings.Repeat("这是一段很长的回答内容。\n\n", 400)
 	var patches []string
+	var replies []string
 	s := New(Hooks{
 		Run: func(context.Context, RunRequest) (string, error) {
 			return full, nil
@@ -1349,27 +1353,28 @@ func TestLongAnswerFoldsAndExpands(t *testing.T) {
 			patches = append(patches, stopID+"|"+text)
 			return nil
 		},
+		Reply: func(_ context.Context, _, _, _, text string) (string, error) {
+			replies = append(replies, text)
+			return "om_followup", nil
+		},
 	})
 	s.cfg = Config{AppID: "cli", AppSecret: "sec", AgentID: "a1"}
 	s.dispatch(Turn{EventID: "e1", ChatType: "p2p", MsgType: "text", Text: "长答案", MessageID: "om"})
 
-	folded := ""
 	for _, p := range patches {
-		if strings.HasPrefix(p, expandAct+":om_card|") {
-			folded = p
+		if strings.HasPrefix(p, expandAct+":") {
+			t.Fatalf("长答案不该再挂展开按钮：%q", p)
 		}
 	}
-	if folded == "" {
-		t.Fatalf("超长答案缺展开按钮：%v", patches)
+	if len(replies) == 0 {
+		t.Fatal("长答案应当拆成后续消息发出")
 	}
-	if strings.Contains(folded, full) {
-		t.Fatal("折叠卡露出了全文")
+	var joined strings.Builder
+	for _, r := range replies {
+		joined.WriteString(r)
 	}
-
-	s.dispatch(Turn{EventID: "act", MsgType: "card.action", Action: expandAct, ActionID: "om_card"})
-	last := patches[len(patches)-1]
-	if !strings.Contains(last, full) {
-		t.Fatalf("展开后卡片不是全文：%q", last)
+	if !strings.Contains(joined.String(), "（续 1/") {
+		t.Fatalf("续篇应当标明序号：%v", replies)
 	}
 }
 

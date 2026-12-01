@@ -100,7 +100,14 @@ func (m *Manager) SetAgentLLM(id string, cfg llm.Config) error {
 			cfg.APIKey = a.LLMCfg.APIKey
 		}
 		cfg = fillSavedCreds(m, cfg)
+		// 会话「没选模型」是合法状态：不要把空 Model 固化成厂商默认名
+		//（ApplyDefaults 会把 qoder 的空 Model 填成 DefaultQoderModel）。
+		// 默认值应在真正的请求路径再补，而不是在保存会话配置时提前固化。
+		modelEmpty := cfg.Model == ""
 		cfg = llm.ApplyDefaults(cfg)
+		if modelEmpty {
+			cfg.Model = ""
+		}
 		a.LLMCfg = &cfg
 	}
 	// 选了豆包 CLI 就走 CLI 后端：这条通道的工具循环在 CLI 进程里，

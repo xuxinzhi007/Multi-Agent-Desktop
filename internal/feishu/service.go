@@ -113,6 +113,10 @@ type liveRun struct {
 	lines  []string
 	say    string
 	closed bool
+	// finalized 表示这一轮已经写出最终答案。
+	// 已定稿的卡片不能再被断线重写：用户看到的是完整回答，
+	// 被一句「服务已经停了」盖掉就是丢结果。
+	finalized bool
 	// subs 是派活批次的进度块，按 batchId 分组。
 	// 与 lines 分开：子任务并发更新，往时间线里混会打散顺序。
 	subs map[string]*subBatch
@@ -201,13 +205,78 @@ func humanError(err error) string {
 	}
 }
 
-// foldAnswer 超长答案折叠成卡片头部；folded 为假时原样返回。
+// foldAnswer 保留给还在用折叠语义的调用方；新路径一律走 splitForCard。
 func foldAnswer(text string) (head string, folded bool) {
 	rs := []rune(text)
 	if len(rs) <= foldThreshold {
 		return text, false
 	}
 	return string(rs[:foldHeadRunes]) + "…", true
+}
+
+// cardMaxRunes 是飞书卡片承载正文的上限，与 link.go 里的截断保持一致。
+// 留一点余量给「（续 n/m）」这类前后缀。
+const cardMaxRunes = 3600
+
+// splitForCard 把回答拆成「卡片能放的一段 + 若干续篇」。
+//
+// 不折叠、不丢内容：飞书卡片有 4000 字硬上限，但消息条数没有。
+// 以前超长就砍到 600 字挂个「展开全文」按钮，多数人不点，等于内容丢了。
+//
+// 切分优先落在段落边界（空行），其次换行，最后才硬切——
+// 让续篇读起来是完整的段落，不是断在句子中间。
+func splitForCard(text string) (head string, rest []string) {
+	rs := []rune(text)
+	if len(rs) <= cardMaxRunes {
+		return text, nil
+	}
+	remaining := rs
+	for len(remaining) > 0 {
+		if len(remaining) <= cardMaxRunes {
+			if head == "" {
+				head = string(remaining)
+				return head, nil
+			}
+			rest = append(rest, string(remaining))
+			return head, rest
+		}
+		cut := cutPoint(remaining, cardMaxRunes)
+		piece := string(remaining[:cut])
+		if head == "" {
+			head = piece
+		} else {
+			rest = append(rest, piece)
+		}
+		remaining = remaining[cut:]
+	}
+	return head, rest
+}
+
+// cutPoint 在 limit 之内找一个自然的断点。
+// 找不到就硬切——宁可断在句子中间，也不能丢内容。
+func cutPoint(rs []rune, limit int) int {
+	if limit >= len(rs) {
+		return len(rs)
+	}
+	// 先找段落边界（连续两个换行），只在后半段里找，避免切出来太碎。
+	for i := limit; i > limit/2; i-- {
+		if i+1 < len(rs) && rs[i] == '\n' && rs[i+1] == '\n' {
+			return i + 2
+		}
+	}
+	for i := limit; i > limit/2; i-- {
+		if rs[i-1] == '\n' {
+			return i
+		}
+	}
+	// 中文句子边界。
+	for i := limit; i > limit/2; i-- {
+		switch rs[i-1] {
+		case '。', '！', '？', '.', '!', '?', '；', ';':
+			return i
+		}
+	}
+	return limit
 }
 
 // Service 维持一条长连接。事件处理只入队，模型调用在 worker 里。
@@ -517,7 +586,12 @@ func (s *Service) run(ctx context.Context, gen int, appID, secret string) {
 			go s.ensureBot(ctx, appID, secret)
 			go s.closeStale(appID, secret)
 			go s.watchScopes(ctx, appID, secret)
-		} else {
+		} else if state == "error" {
+			// 只有真断开才收掉正在跑的轮次。
+			//
+			// 以前这里写的是 else 分支：长连接一进入 connecting（正常重连），
+			// 就把所有进行中的卡片全部取消并改写——实测「回答已经写完了，
+			// 突然变成一句服务已经停了」。重连不应该惩罚已经跑完或正在跑的任务。
 			s.dropRun()
 		}
 	})
@@ -711,12 +785,18 @@ func (s *Service) dispatch(t Turn) {
 	}
 	s.mu.Lock()
 	run.closed = true
+	run.finalized = true
 	cardID = run.card
 	s.mu.Unlock()
 
-	// 卡片收尾内容与按钮：失败挂重试，超长答案挂展开全文；都在同一张卡上。
+	// 卡片收尾内容与按钮：失败挂重试；长答案不折叠，改为后续消息续发全文。
+	//
+	// 以前超长时把卡片砍成 600 字再挂一个「展开全文」按钮——多数人不会点，
+	// 表现就是回答被腰斩。飞书卡片本身有 4000 字硬上限，正确做法是
+	// 卡片放能放的部分，剩下的拆成后续消息发出去。
 	cardText := final
 	cardStop := ""
+	var overflow []string
 	if cardID != "" {
 		switch {
 		case failed:
@@ -728,16 +808,7 @@ func (s *Service) dispatch(t Turn) {
 			s.mu.Unlock()
 			cardStop = actionID(retryAct, cardID)
 		default:
-			if head, folded := foldAnswer(final); folded {
-				s.mu.Lock()
-				if s.fullTexts == nil {
-					s.fullTexts = map[string]string{}
-				}
-				s.fullTexts[cardID] = final
-				s.mu.Unlock()
-				cardText = head
-				cardStop = actionID(expandAct, cardID)
-			}
+			cardText, overflow = splitForCard(final)
 		}
 	}
 
@@ -745,6 +816,17 @@ func (s *Service) dispatch(t Turn) {
 	// 收尾立即落地，绕过节流；先清掉被压住的尾包，避免旧帧覆盖最终内容。
 	// 只有连进度卡片都没建出来时，才退回发一条文本作为回复。
 	s.clearThrottle(cardID)
+	// 长答案的续篇先准备好，卡片落地之后再依次发，顺序才对得上。
+	if len(overflow) > 0 {
+		defer func() {
+			for i, part := range overflow {
+				body := fmt.Sprintf("（续 %d/%d）\n%s", i+1, len(overflow), part)
+				if id := s.send(cfg.AppID, cfg.AppSecret, t.MessageID, body); id != "" && s.log != nil {
+					s.log.Add(Line{ID: id, ChatID: t.ChatID, From: "你", Text: body, At: time.Now().Unix(), Self: true})
+				}
+			}
+		}()
+	}
 	sent := ""
 	if cardID != "" {
 		if s.paint(cfg, cardID, cardText, cardStop) == nil && s.log != nil {
@@ -1312,6 +1394,11 @@ func (s *Service) dropRun() {
 	var runs []*liveRun
 	for _, run := range s.runs {
 		if run.closed {
+			continue
+		}
+		// 已经定稿的轮次不再碰：内容已经给用户了，断线不该把它改写成失败。
+		if run.finalized {
+			run.closed = true
 			continue
 		}
 		run.closed = true

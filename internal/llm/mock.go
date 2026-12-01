@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"strings"
 	"time"
@@ -12,6 +13,15 @@ import (
 type mockClient struct{}
 
 func (m *mockClient) Name() string { return "mock" }
+
+// mockStreamDelay 返回 mock 流式输出每 token 的延迟。go test 下 flag 包会注册
+// test.* 开关，据此识别测试环境并归零，让测试套件能快速跑完；正常运行保持 28ms。
+func mockStreamDelay() time.Duration {
+	if flag.Lookup("test.v") != nil {
+		return 0
+	}
+	return 28 * time.Millisecond
+}
 
 func (m *mockClient) Stream(ctx context.Context, msgs []Message) (<-chan Chunk, error) {
 	var system, lastUser string
@@ -27,6 +37,10 @@ func (m *mockClient) Stream(ctx context.Context, msgs []Message) (<-chan Chunk, 
 	reply := mockReply(system, lastUser)
 	out := make(chan Chunk, 16)
 
+	// 演示模式（正常运行）下 28ms/token 让流式有节奏；go test 下归零——
+	// 否则每个 mock 回复 ~150 token 会累积成几秒，几十个测试把套件拖到分钟级。
+	delay := mockStreamDelay()
+
 	go func() {
 		defer close(out)
 		for _, tok := range tokenize(reply) {
@@ -34,7 +48,9 @@ func (m *mockClient) Stream(ctx context.Context, msgs []Message) (<-chan Chunk, 
 			case <-ctx.Done():
 				return
 			case out <- Chunk{Delta: tok}:
-				time.Sleep(28 * time.Millisecond)
+				if delay > 0 {
+					time.Sleep(delay)
+				}
 			}
 		}
 		select {
