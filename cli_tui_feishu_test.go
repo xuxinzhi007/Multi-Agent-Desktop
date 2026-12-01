@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -100,31 +101,36 @@ func TestFeishuInboxExplainsWhyOff(t *testing.T) {
 	}
 }
 
-// 终端接飞书不会替人回消息。
-//
-// 判定标准不是「没有任何写钩子」——收尾残留卡片确实需要 Patch/Reply。
-// 真正的不变量是：能开一轮对话的钩子一个都不能有。
-// Run 一挂，飞书来消息就会落到终端这个进程去做，主会话被占。
-func TestCLIFeishuHooksNeverAnswerMessages(t *testing.T) {
-	h := cliFeishuHooks()
-	if h.Run != nil {
-		t.Fatal("终端不能在飞书消息上跑模型")
+// 没有会话时不能跑模型。有会话时终端和桌面用同一套钩子，飞书消息能查仓库并回消息。
+func TestFeishuRuntimeHooksFollowManager(t *testing.T) {
+	bare := feishuRuntimeHooks(nil)
+	if bare.Run != nil || bare.Claim != nil || bare.Decide != nil {
+		t.Fatal("没有会话时不该挂查询和审批")
 	}
-	if h.Working != nil {
-		t.Fatal("终端不该新建处理中卡片")
+	if bare.Dial == nil || bare.Patch == nil || bare.Reply == nil {
+		t.Fatal("拨号和收卡片要留着")
 	}
-	if h.Actions != nil || h.Decide != nil {
-		t.Fatal("终端不该处理审批按钮")
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	h := feishuRuntimeHooks(&API{mgr: mgr})
+	if h.Run == nil || h.Claim == nil || h.Decide == nil {
+		t.Fatal("有会话时飞书要能查询、认领会话、处理审批")
 	}
-	if h.Claim != nil {
-		t.Fatal("终端不该给飞书消息分配会话")
+}
+
+// 锁在先启动的进程上时，后启动的不拨号。
+func TestSecondProcessDoesNotDialFeishu(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hub.lock")
+	holder, err := feishu.AcquireHub(path)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if h.Dial == nil {
-		t.Fatal("Dial 要挂上，否则连不上长连接")
-	}
-	// Patch / Reply 是收尾能力：上次进程被杀留下的卡片要靠它收掉。
-	if h.Patch == nil {
-		t.Fatal("缺少 Patch，残留卡片永远收不掉")
+	t.Cleanup(func() { holder.Close() })
+
+	api := &API{}
+	holdFeishuHub(api, t.TempDir(), path)
+	if api.bot != nil || api.feishuHold != nil {
+		t.Fatal("锁被占着时不该拨号")
 	}
 }
 

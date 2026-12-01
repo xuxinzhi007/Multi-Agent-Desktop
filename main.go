@@ -43,18 +43,22 @@ import (
 
 // API 是暴露给前端的全部能力。`mygo generate` 据此生成 typed TS client。
 // 这是单进程应用的后端服务层，所有方法通过 mygo.Bind 直接被前端调用。
+// runtimeAPI 是这次启动造出来的会话入口。终端接飞书时用它，不另做一套。
+var runtimeAPI *API
+
 type API struct {
-	mgr       *agent.Manager
-	runner    *pty.Runner
-	channels  *channel.Manager
-	kb        knowledge.Store
-	settings  *config.Store
-	bot       *feishu.Hub
-	gw        *gwhost.Host
-	win       *mygo.Window
-	imageDir  string
-	shellMu   sync.Mutex
-	shellBusy map[string]bool
+	mgr        *agent.Manager
+	runner     *pty.Runner
+	channels   *channel.Manager
+	kb         knowledge.Store
+	settings   *config.Store
+	bot        *feishu.Hub
+	feishuHold *feishu.Holder
+	gw         *gwhost.Host
+	win        *mygo.Window
+	imageDir   string
+	shellMu    sync.Mutex
+	shellBusy  map[string]bool
 	// 设备授权是两段式：先拿验证码给用户看，再等他确认。
 	authMu sync.Mutex
 	auths  map[string]feishu.DeviceAuth
@@ -1888,12 +1892,13 @@ func main() {
 	})
 
 	api = &API{mgr: mgr, runner: runner, channels: channels, kb: kbStore, settings: settings, imageDir: img}
+	runtimeAPI = api
 	roster := &channelFeed{ch: channels, api: api}
 	mgr.SetChannels(roster)
 	cliSettings = settings
 
-	// 飞书 Hub、内嵌网关、计划心跳只属于桌面路径。
-	// CLI（npm run cli / go run . -headless）不应走进这套装配。
+	// 桌面在这里拨飞书。终端在 runHeadless 里拨，两边抢同一把锁，先拿到的回答。
+	// 网关和计划心跳只属于桌面。
 	if !cli.Headless {
 		attachFeishuHub(api, dataDir)
 		api.syncFeishu()
@@ -1965,29 +1970,22 @@ func main() {
 
 // attachFeishuHub 只在桌面路径调用。CLI 启动不得构造 Hub。
 func attachFeishuHub(api *API, dataDir string) {
+	holdFeishuHub(api, dataDir, feishu.DefaultLockPath())
+}
+
+// holdFeishuHub 拿到长连接锁才拨号。锁在别的进程（通常是已经打开的终端）上时不连，
+// 避免两个进程同时收同一条飞书消息。
+func holdFeishuHub(api *API, dataDir, lockPath string) {
 	if api == nil {
 		return
 	}
-	api.bot = feishu.NewHub(feishu.Hooks{
-		Run:     api.runFeishu,
-		Show:    api.showFeishu,
-		Sees:    api.agentSees,
-		Reply:   feishu.ReplyText,
-		Working: feishu.ReplyWorking,
-		Patch:   feishu.PatchCard,
-		Dial:    feishu.Dial,
-		React:   feishu.React,
-		Claim:   api.claimFeishu,
-		Roster:  api.feishuRoster,
-		Root: func(id string) string {
-			if api.mgr == nil {
-				return id
-			}
-			return api.mgr.RootID(id)
-		},
-		Actions: feishu.ReplyActions,
-		Decide:  api.decideFeishu,
-	})
+	holder, err := feishu.AcquireHub(lockPath)
+	if err != nil {
+		log.Printf("feishu: %v", err)
+		return
+	}
+	api.feishuHold = holder
+	api.bot = feishu.NewHub(feishuRuntimeHooks(api))
 	api.bot.SetLog(filepath.Join(dataDir, "feishu-rooms.json"))
 }
 

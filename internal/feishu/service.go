@@ -827,7 +827,8 @@ func (s *Service) dispatch(t Turn) {
 		return
 	}
 	if s.hooks.Run == nil {
-		s.send(cfg.AppID, cfg.AppSecret, t.MessageID, "本机会话没有接上")
+		// 没挂查询时不回答。消息已经落库。
+		// Reply 仍可能为了收掉残留卡片而挂着，这里一 send 就会把「没接上」写进群里。
 		return
 	}
 	// 同群串行：同一时间只跑一轮；限速窗口内超轮次不丢消息，延后重入队。

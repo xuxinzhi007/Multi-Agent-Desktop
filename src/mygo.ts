@@ -826,10 +826,6 @@ export interface WorktreeOpResult {
 
 // ---- Services ----
 
-/**
- * API 是暴露给前端的全部能力。`mygo generate` 据此生成 typed TS client。
- * 这是单进程应用的后端服务层，所有方法通过 mygo.Bind 直接被前端调用。
- */
 export const API = {
   /**
    * AgentCapabilities 列出这个会话此刻真正拥有的能力。

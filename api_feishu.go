@@ -20,6 +20,30 @@ import (
 	"multi-agent-desktop/internal/feishu"
 )
 
+// feishuRuntimeHooks 是桌面和终端共用的飞书能力。
+// 有会话时才能查仓库并回消息；没有会话时只保留拨号和收卡片，避免空跑。
+func feishuRuntimeHooks(s *API) feishu.Hooks {
+	h := feishu.Hooks{
+		Reply:   feishu.ReplyText,
+		Working: feishu.ReplyWorking,
+		Patch:   feishu.PatchCard,
+		Dial:    feishu.Dial,
+		React:   feishu.React,
+		Actions: feishu.ReplyActions,
+	}
+	if s == nil || s.mgr == nil {
+		return h
+	}
+	h.Run = s.runFeishu
+	h.Show = s.showFeishu
+	h.Sees = s.agentSees
+	h.Claim = s.claimFeishu
+	h.Roster = s.feishuRoster
+	h.Decide = s.decideFeishu
+	h.Root = func(id string) string { return s.mgr.RootID(id) }
+	return h
+}
+
 func (s *API) feishuRoster() []feishu.Named {
 	if s.mgr == nil {
 		return nil

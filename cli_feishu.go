@@ -9,29 +9,23 @@ import (
 	"multi-agent-desktop/internal/feishu"
 )
 
-// startCLIFeishu 让终端也能收飞书消息。
+// startCLIFeishu 让终端在拿到长连接时自己查、自己回。
 //
-// 这里只接「拉消息」这一半：消息照样落进 room log，TUI 出未读标记。
-// 回复、审批卡、卡片更新都不挂——终端是只读视角，飞书那边不会因为
-// 终端开了就多出一条回复，主会话也不会被占用。
-//
-// 只读靠的是「不提供写钩子」：Service 里 Reply/Run 为 nil 时不外发。
-// 这比加一个「dry run」开关更硬——没有路径能发出去。
-//
-// 同一时刻只允许一个进程持有长连接（见 feishu.AcquireHub）：
-// 已经开着的桌面优先，终端只提示不抢。
-func startCLIFeishu(settings *config.Store, h *headlessIO) func() {
+// 和桌面用同一套 feishuRuntimeHooks。锁被别的进程占着就不拨号，
+// 避免两个进程各回一遍。先启动的那个回答。
+func startCLIFeishu(api *API, h *headlessIO) func() {
 	noop := func() {}
-	if h == nil || settings == nil {
+	if h == nil || api == nil || api.settings == nil {
 		return noop
 	}
+	settings := api.settings
 	if !feishuConfigured(settings) {
 		h.feishuOff = "还没配飞书应用。先在桌面端填 App ID / App Secret，或设置 FEISHU_APP_ID / FEISHU_APP_SECRET。"
 		return noop
 	}
 	holder, err := feishu.AcquireHub(feishu.DefaultLockPath())
 	if err != nil {
-		h.feishuOff = err.Error() + "。飞书消息在那边看，终端这边不重复接。"
+		h.feishuOff = err.Error() + "。飞书由先启动的那个进程回答，这边不重复接。"
 		log.Printf("feishu(cli): %v", err)
 		return noop
 	}
@@ -49,7 +43,7 @@ func startCLIFeishu(settings *config.Store, h *headlessIO) func() {
 			return
 		}
 	}
-	bot := feishu.NewHub(cliFeishuHooks())
+	bot := feishu.NewHub(feishuRuntimeHooks(api))
 	bot.SetLog(cliFeishuRoomLog())
 	bot.SetInbound(func(in feishu.Inbound) {
 		h.write("feishu.inbound", clitui.FeishuLine{
@@ -63,29 +57,12 @@ func startCLIFeishu(settings *config.Store, h *headlessIO) func() {
 	})
 	bot.Sync(cliFeishuBots(settings))
 	h.feishu = bot
-	log.Printf("feishu(cli): 已接上 %d 个机器人（只读）", len(cliFeishuBots(settings)))
+	log.Printf("feishu(cli): 已接上 %d 个机器人", len(cliFeishuBots(settings)))
 	return func() {
 		bot.Sync(nil)
 		// 防抖窗口里可能还压着没落盘的消息，退出前写掉。
 		bot.Flush()
 		holder.Close()
-	}
-}
-
-// cliFeishuHooks 决定终端这个进程能对飞书做什么。
-//
-// 不给 Run / Working / Actions / Decide：终端不回消息、不建卡片、不批审批。
-// 给 Patch / Reply：只为了收尾。上一次进程被强杀时，飞书上会留一张
-// 「还在处理」的卡片；没有写能力就永远收不掉，用户下次发消息看到的
-// 还是那张卡在转圈的老卡片。
-//
-// 收尾能力因此被限制在「清理已经没人管的卡片」这一个用途上，
-// 不构成「终端会替你回消息」。
-func cliFeishuHooks() feishu.Hooks {
-	return feishu.Hooks{
-		Dial:  feishu.Dial,
-		Patch: feishu.PatchCard,
-		Reply: feishu.ReplyText,
 	}
 }
 

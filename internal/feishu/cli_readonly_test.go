@@ -1,18 +1,17 @@
 package feishu
 
 import (
+	"context"
 	"path/filepath"
 	"sync"
 	"testing"
 )
 
-// 终端那条路是只读的：不挂 Reply/Run/Patch，收到消息也一个字都不外发。
-// 同时消息必须照常落库，否则 TUI 里什么都看不到。
+// 没挂 Run 时只收不回。消息必须照常落库。
 func TestReadOnlyHubReceivesButNeverReplies(t *testing.T) {
 	var mu sync.Mutex
 	var inbound []Inbound
 
-	// 复刻 cliFeishuHooks：只给 Dial，写钩子全不给。
 	// Reply 为 nil 时 s.send 直接返回，这是「只看不回」的硬保证。
 	h := NewHub(Hooks{})
 	h.SetInbound(func(in Inbound) {
@@ -62,6 +61,31 @@ func TestReadOnlyHubReceivesButNeverReplies(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("room log 里找不到这条消息：%+v", rooms)
+	}
+}
+
+// 终端实际挂了 Reply（用来收掉上次留下的「处理中」卡片），但没有 Run。
+// 收到该接的消息时不能借这支 Reply 往群里发「本机会话没有接上」。
+func TestCLIReplyHookWithoutRunDoesNotAnswer(t *testing.T) {
+	var mu sync.Mutex
+	var replied []string
+	s := New(Hooks{
+		Reply: func(_ context.Context, _, _, _, text string) (string, error) {
+			mu.Lock()
+			replied = append(replied, text)
+			mu.Unlock()
+			return "om_out", nil
+		},
+	})
+	s.cfg = Config{AppID: "cli", AppSecret: "sec", AgentID: "a1", Enabled: true}
+	s.dispatch(Turn{
+		EventID: "e-reply", ChatType: "p2p", ChatID: "oc_cli",
+		MsgType: "text", Text: "能看到我的子页面吗", MessageID: "om_reply", Sender: "徐新志",
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(replied) != 0 {
+		t.Fatalf("没有 Run 时不该外发：%v", replied)
 	}
 }
 

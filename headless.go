@@ -633,7 +633,7 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 
 	if headlessTerminal(h) {
 		// 只在 TUI 里接飞书：一次性 -p 跑完就退，接了也没人看。
-		stopFeishu := startCLIFeishu(cliSettings, h)
+		stopFeishu := startCLIFeishu(runtimeAPI, h)
 		defer stopFeishu()
 		return runTermUI(ctx, h, mgr, args.AgentID, cwd, args.Resume, args.taskText(), args.Model)
 	}
@@ -724,6 +724,10 @@ func noteShutdown(step string) {
 func shutdownRuntime(api *API, mgr *agent.Manager, gw *gwhost.Host) {
 	if api != nil && api.bot != nil {
 		api.bot.Sync(nil)
+	}
+	if api != nil && api.feishuHold != nil {
+		api.feishuHold.Close()
+		api.feishuHold = nil
 	}
 	if planSvc != nil {
 		planSvc.Stop()
