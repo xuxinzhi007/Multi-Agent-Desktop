@@ -36,6 +36,25 @@ func (*ApplyPatch) Name() string { return "apply_patch" }
 
 func (*ApplyPatch) Writes() bool { return true }
 
+func (*ApplyPatch) WritePaths(in json.RawMessage) []string {
+	var args struct {
+		Patches []struct {
+			Path string `json:"path"`
+		} `json:"patches"`
+	}
+	if json.Unmarshal(in, &args) != nil || len(args.Patches) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(args.Patches))
+	for _, p := range args.Patches {
+		if strings.TrimSpace(p.Path) == "" {
+			return nil
+		}
+		out = append(out, p.Path)
+	}
+	return out
+}
+
 func (*ApplyPatch) Description() string {
 	return "Apply a batch of file changes in one call: add new files, update existing files via a unique " +
 		"context anchor (oldText -> newText), or delete files. The whole batch is validated before anything " +

@@ -116,6 +116,30 @@ func TestIsReadOnlySplitsAndOrChains(t *testing.T) {
 }
 
 // 管道不逐段拆：每段单看都不像写，合起来可能是写文件。
+func TestReadOnlyQueryAllowsCurlGetAndRejectsPost(t *testing.T) {
+	ok := []string{
+		"curl -s https://example.test/job/info",
+		"curl -fsSL https://example.test/job/info",
+		"git status && curl -s https://example.test/flow",
+	}
+	for _, c := range ok {
+		if !IsReadOnlyQuery(c) {
+			t.Errorf("查询应当可以并发：%q", c)
+		}
+	}
+	bad := []string{
+		"curl -s -X POST https://example.test/job -d '{}'",
+		"curl -s -o out.json https://example.test/job",
+		"curl -s --upload-file a https://example.test/job",
+		"curl -s https://example.test/job | tee out",
+	}
+	for _, c := range bad {
+		if IsReadOnlyQuery(c) {
+			t.Errorf("会写的请求不该并发：%q", c)
+		}
+	}
+}
+
 func TestIsReadOnlyDoesNotSplitPipes(t *testing.T) {
 	if IsReadOnly("cat a | tee b") {
 		t.Error("管道后接 tee 是写，不该放行")

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -454,8 +455,8 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			truncRetries++
 			names := strings.Join(turn.TruncatedTools, "、")
 			st.Messages = append(st.Messages, llm.Message{
-				Role: "system",
-				Content: fmt.Sprintf("[输出截断·第%d/%d次] 工具调用（%s）的参数达到输出上限被截断，已丢弃。请把改动拆小后重新发起：edit_file 用小段唯一锚点、apply_patch 分多次、不要一次写整个大文件。", truncRetries, maxTruncRetries, names),
+				Role:      "system",
+				Content:   fmt.Sprintf("[输出截断·第%d/%d次] 工具调用（%s）的参数达到输出上限被截断，已丢弃。请把改动拆小后重新发起：edit_file 用小段唯一锚点、apply_patch 分多次、不要一次写整个大文件。", truncRetries, maxTruncRetries, names),
 				Timestamp: time.Now().Unix(),
 			})
 			if truncRetries >= maxTruncRetries {
@@ -1050,10 +1051,47 @@ type callOutcome struct {
 	invoked bool
 }
 
+func indexRange(from, to int) []int {
+	out := make([]int, to-from)
+	for k := range out {
+		out[k] = from + k
+	}
+	return out
+}
+
+func (r *Runner) writePaths(c tool.Call) []string {
+	if r.Tools == nil {
+		return nil
+	}
+	raw := r.Tools.WritePaths(c)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		p = filepath.ToSlash(filepath.Clean(strings.TrimSpace(p)))
+		if p == "" || p == "." {
+			return nil
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func pathsOverlap(used map[string]bool, paths []string) bool {
+	for _, p := range paths {
+		if used[p] {
+			return true
+		}
+	}
+	return false
+}
+
 // runCalls 执行一轮工具调用，按「连续且并发安全」分段派发。
 //
-// 分段规则：连续的 ConcurrencySafe 调用合成一批，批内并发（上限见
-// maxConcurrentSafeCalls）；其余调用逐条独占串行。批次之间仍按 Calls 顺序推进。
+// 分段规则：连续的只读调用合成一批；连续且路径互不重叠的写文件也合成一批。
+// 批内并发（上限见 maxConcurrentSafeCalls）。说不清改哪的写、同一路径上的后续写，
+// 逐条独占。批次之间仍按 Calls 顺序推进。
 //
 // 顺序契约（与改动前逐条串行时一致）：
 //   - tool.start 按 Calls 原序在派发前发出；
@@ -1069,21 +1107,42 @@ func (r *Runner) runCalls(ctx context.Context, st *State, calls []tool.Call, ste
 	}
 	var groups []group
 	for i := 0; i < len(calls); {
-		if r.Tools != nil && r.Tools.ConcurrencySafe(calls[i].Name) {
+		if r.Tools != nil && r.Tools.CallConcurrencySafe(calls[i]) {
 			j := i
-			for j < len(calls) && r.Tools.ConcurrencySafe(calls[j].Name) {
+			for j < len(calls) && r.Tools.CallConcurrencySafe(calls[j]) {
 				j++
 			}
-			seg := make([]int, j-i)
-			for k := range seg {
-				seg[k] = i + k
-			}
-			groups = append(groups, group{safe: seg, unsafe: -1})
+			groups = append(groups, group{safe: indexRange(i, j), unsafe: -1})
 			i = j
-		} else {
+			continue
+		}
+		paths := r.writePaths(calls[i])
+		if len(paths) == 0 {
 			groups = append(groups, group{unsafe: i})
 			i++
+			continue
 		}
+		used := map[string]bool{}
+		for _, p := range paths {
+			used[p] = true
+		}
+		j := i + 1
+		for j < len(calls) && (r.Tools == nil || !r.Tools.CallConcurrencySafe(calls[j])) {
+			next := r.writePaths(calls[j])
+			if len(next) == 0 || pathsOverlap(used, next) {
+				break
+			}
+			for _, p := range next {
+				used[p] = true
+			}
+			j++
+		}
+		if j == i+1 {
+			groups = append(groups, group{unsafe: i})
+		} else {
+			groups = append(groups, group{safe: indexRange(i, j), unsafe: -1})
+		}
+		i = j
 	}
 
 	for _, g := range groups {

@@ -55,7 +55,21 @@ func (*Bash) Description() string {
 		"pass timeout_ms to raise or lower the cap for this call. " +
 		"On timeout the process group is killed and the output so far is returned with status timeout. " +
 		"Prefer read_file/write_file/edit_file for file operations — " +
-		"they are validated and reversible."
+		"they are validated and reversible. " +
+		"Read-only commands (ls, git status, git log, curl without a request body, upload, or -o) " +
+		"should be issued together in one turn when they do not depend on each other; they run concurrently. " +
+		"Writes, POST/PUT/PATCH/DELETE, and any command that depends on a previous result stay one at a time."
+}
+
+// CallConcurrencySafe 只读查询可以跟同一轮的其它读一起跑。写命令独占。
+func (*Bash) CallConcurrencySafe(in json.RawMessage) bool {
+	var args struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(in, &args) != nil {
+		return false
+	}
+	return shellguard.IsReadOnlyQuery(args.Command)
 }
 
 func (*Bash) Writes() bool { return true }
@@ -469,6 +483,15 @@ type WriteFile struct {
 
 func (*WriteFile) Name() string { return "write_file" }
 func (*WriteFile) Writes() bool { return true }
+func (*WriteFile) WritePaths(in json.RawMessage) []string {
+	var args struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(in, &args) != nil {
+		return nil
+	}
+	return []string{args.Path}
+}
 func (*WriteFile) Description() string {
 	return "Write content to a file, replacing it entirely. Creates parent directories. " +
 		"Use ONLY for new files or small full rewrites. To change part of an existing file, prefer edit_file " +
@@ -563,6 +586,15 @@ type EditFile struct {
 
 func (*EditFile) Name() string { return "edit_file" }
 func (*EditFile) Writes() bool { return true }
+func (*EditFile) WritePaths(in json.RawMessage) []string {
+	var args struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(in, &args) != nil {
+		return nil
+	}
+	return []string{args.Path}
+}
 func (*EditFile) Description() string {
 	return "Replace an exact string in a file. oldText must appear exactly once. " +
 		"Copy it from read_file output. If it differs from the file only in line endings, trailing whitespace " +

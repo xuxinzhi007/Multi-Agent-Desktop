@@ -128,14 +128,14 @@ type Tool interface {
 // 所有治理逻辑集中在这里：查表、校验、去重、预算、审批、超时、截断。
 // 任何绕过 Registry 直接调 Tool.Execute 的代码都等于绕过治理。
 type Registry struct {
-	mu      sync.RWMutex
-	tools   map[string]Tool
+	mu    sync.RWMutex
+	tools map[string]Tool
 	// specsCache 是 Specs() 的稳定快照：Register 后清空，Specs() 按需重算。
 	// loop 每轮都会要工具声明去组 prompt，重新生成 + 排序是纯 CPU 浪费，
 	// 而且让 postChat 每轮重新 marshal 出完全相同的 tools 数组。
 	specsCache []Spec
-	seen    map[string]*seenEntry // 幂等键 -> 首个调用的结果与完成信号
-	repeats map[string]int        // 幂等键 -> 连续重复次数
+	seen       map[string]*seenEntry // 幂等键 -> 首个调用的结果与完成信号
+	repeats    map[string]int        // 幂等键 -> 连续重复次数
 
 	// Approver 在写操作执行前被调用。为 nil 表示不需要审批。
 	Approver Approver
@@ -219,6 +219,18 @@ func (r *Registry) Len() int {
 	return len(r.tools)
 }
 
+// CallConcurrencySaver 可选：同一个工具里，有的调用能并发，有的必须独占。
+// bash 就是这样：只读查询可以跟别的读一起跑，写命令不行。
+type CallConcurrencySaver interface {
+	CallConcurrencySafe(in json.RawMessage) bool
+}
+
+// WriteTarget 报告这一次调用会改哪些路径。
+// 返回空表示说不清（bash、未知工具）。说不清的写必须独占，不能跟别的写并行。
+type WriteTarget interface {
+	WritePaths(in json.RawMessage) []string
+}
+
 // ConcurrencySafe 报告名为 name 的工具是否可在同一轮内与其它调用并发执行。
 // 工具不存在、或未显式实现 ConcurrencySafe() 一律返回 false ——
 // 安全是白名单，不是「不是写操作就算只读」。
@@ -233,6 +245,45 @@ func (r *Registry) ConcurrencySafe(name string) bool {
 		return cs.ConcurrencySafe()
 	}
 	return false
+}
+
+// CallConcurrencySafe 按这一次调用的参数决定能不能进并发批。
+// 工具实现了 CallConcurrencySaver 就以它为准，否则退回按工具名的白名单。
+func (r *Registry) CallConcurrencySafe(c Call) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	t, ok := r.tools[c.Name]
+	r.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	if cs, ok := t.(CallConcurrencySaver); ok {
+		return cs.CallConcurrencySafe(c.Input)
+	}
+	if cs, ok := t.(ConcurrencySaver); ok {
+		return cs.ConcurrencySafe()
+	}
+	return false
+}
+
+// WritePaths 返回这一次调用声明的写入路径。没实现或解析不出时是空。
+func (r *Registry) WritePaths(c Call) []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	t, ok := r.tools[c.Name]
+	r.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	wt, ok := t.(WriteTarget)
+	if !ok {
+		return nil
+	}
+	return wt.WritePaths(c.Input)
 }
 
 // Specs 返回所有工具的定义，供组装模型上下文时描述可用能力。

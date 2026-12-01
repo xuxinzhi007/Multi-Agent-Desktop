@@ -717,8 +717,8 @@ func loopSystemPromptStatic(who identity) string {
 		// 工具怎么用写在工具自己的 Description 里，这里只留跨工具的规则。
 		// 两边都写一遍等于每轮让模型读两遍同一件事，白占上下文预算。
 		"规则：",
-		"1. 先读再改。改文件前先 read_file 看清现状；定位代码时，凡是互不依赖的只读检索（repo_map / glob / grep / read_file / git log）必须在同一轮并发发出——放同一个 tool_calls 块一次全发，禁止等一个返回再发下一个、逐个串行试探。",
-		"2. edit_file 的 oldText 必须与文件完全一致（含缩进），且只能出现一次。同一文件的多处不连续改动合进一次 apply_patch（edits 数组按序应用），不要拆成多轮、也不要用一大段 oldText 硬包；不同文件的写入可以并发。并发是给互不依赖的读取和不同文件的写入用的，同一文件的多次写入不许并发。",
+		"1. 先读再改。改文件前先 read_file 看清现状。定位代码、核对现状、查看互不依赖的结果时，只读调用必须放进同一个 tool_calls 一次发完：repo_map / glob / grep / read_file，以及只读 bash（git status、git log、不带请求体的 curl 查询）。禁止等一个返回再发下一个。会改数据的请求（创建、提交、POST、写文件）一条一条来。",
+		"2. edit_file 的 oldText 必须与文件完全一致（含缩进），且只能出现一次。同一文件的多处不连续改动合进一次 apply_patch（edits 数组按序应用），不要拆成多轮、也不要用一大段 oldText 硬包。不同文件的 write_file / edit_file / apply_patch 会并行；同一文件的多次写入，以及 bash 里会改数据的命令，仍然一条一条来。",
 		"3. 工具失败时先读错误再决定改参数还是换路，不要原样重试。",
 		"4. 只有本轮实际改过代码（write_file / edit_file / apply_patch，或 bash 改了文件）才必须调用 verify，且只有 verify 返回通过（status ok）才算完成；不要用 bash 跑一次编译或类型检查命令代替 verify。纯问答、分析、读代码给结论不需要 verify，直接回答。能直接回答的就直接答，不要为了显得查过而跑工具。verify 标注的存量问题与本次改动无关，不要顺手去修。",
 		"5. verify 通过后再用文字说结论，不要再调工具；正文只写结果，不写「让我先」这类过程句。",

@@ -200,6 +200,51 @@ var shellRewriteTokens = []string{
 	" -delete", " -exec", " xargs ",
 }
 
+// IsReadOnlyQuery 判断这条命令能不能跟别的读一起跑。
+// 只读白名单里的命令可以。另外只放行不写文件、不提交正文的 curl：
+// 查状态、对结果这种 GET。带 -d / -X POST / 上传 / 落盘的仍然独占。
+func IsReadOnlyQuery(command string) bool {
+	segs := splitAndOr(command)
+	if len(segs) == 0 {
+		return false
+	}
+	for _, seg := range segs {
+		if isSingleReadOnly(seg) || isCurlRead(seg) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isCurlRead(command string) bool {
+	flat := strings.Join(strings.Fields(command), " ")
+	if flat != "curl" && !strings.HasPrefix(flat, "curl ") {
+		return false
+	}
+	for _, tok := range shellRewriteTokens {
+		if strings.Contains(flat, tok) {
+			return false
+		}
+	}
+	for _, bad := range []string{" -d", " --data", " -F", " --form", " -T", " --upload-file", " -o", " --output"} {
+		if strings.Contains(flat, bad) {
+			return false
+		}
+	}
+	lower := strings.ToLower(flat)
+	for _, bad := range []string{
+		"-xpost", "-xput", "-xpatch", "-xdelete",
+		"-x post", "-x put", "-x patch", "-x delete",
+		"--request post", "--request put", "--request patch", "--request delete",
+	} {
+		if strings.Contains(lower, bad) {
+			return false
+		}
+	}
+	return true
+}
+
 // IsReadOnly 判断一条命令是否只读。
 //
 // 判定顺序：先确认没有写/串联符号，再看命令前缀是否落在白名单里。
