@@ -87,6 +87,81 @@ func TestParseUsageAnthropicCacheReadAndCreation(t *testing.T) {
 	}
 }
 
+// DeepSeek 形状的命中数非零：DeepSeek 不给 prompt_tokens_details，而是在
+// usage 顶层平铺 prompt_cache_hit_tokens / prompt_cache_miss_tokens。
+// 这里必须把命中数搬进 CachedReadTokens，其余三个总数照常解析。
+func TestParseUsageDeepSeekCacheHitTokens(t *testing.T) {
+	raw := json.RawMessage(`{
+		"prompt_tokens": 12,
+		"completion_tokens": 34,
+		"total_tokens": 46,
+		"prompt_cache_hit_tokens": 5,
+		"prompt_cache_miss_tokens": 7
+	}`)
+	u := parseUsage(raw)
+	if u.Unknown {
+		t.Fatal("带 usage 的响应不应标 Unknown")
+	}
+	if u.Source != "openai.usage" {
+		t.Errorf("Source = %q, want %q", u.Source, "openai.usage")
+	}
+	if u.PromptTokens != 12 || u.CompletionTokens != 34 || u.TotalTokens != 46 {
+		t.Errorf("token 计数 = (%d, %d, %d), want (12, 34, 46)", u.PromptTokens, u.CompletionTokens, u.TotalTokens)
+	}
+	if u.CachedReadTokens != 5 {
+		t.Errorf("CachedReadTokens = %d, want 5", u.CachedReadTokens)
+	}
+}
+
+// DeepSeek 全 miss：prompt_cache_hit_tokens 显式为 0。
+// DeepSeek 只给平铺字段，漏解析它会让命中数恒为 0，界面一直显示 0%——
+// 这正是要防的回归。所以这个 0 必须是「有效值 0」，不能是 Unknown。
+func TestParseUsageDeepSeekCacheHitZero(t *testing.T) {
+	raw := json.RawMessage(`{
+		"prompt_tokens": 12,
+		"completion_tokens": 34,
+		"total_tokens": 46,
+		"prompt_cache_hit_tokens": 0,
+		"prompt_cache_miss_tokens": 12
+	}`)
+	u := parseUsage(raw)
+	if u.Unknown {
+		t.Fatal("显式给出 0 命中也属于有效 usage，不应标 Unknown")
+	}
+	if u.Source != "openai.usage" {
+		t.Errorf("Source = %q, want %q", u.Source, "openai.usage")
+	}
+	if u.PromptTokens != 12 || u.CompletionTokens != 34 || u.TotalTokens != 46 {
+		t.Errorf("token 计数 = (%d, %d, %d), want (12, 34, 46)", u.PromptTokens, u.CompletionTokens, u.TotalTokens)
+	}
+	// 0 是有效命中数（全 miss），不是「未知」。
+	if u.CachedReadTokens != 0 {
+		t.Errorf("CachedReadTokens = %d, want 0", u.CachedReadTokens)
+	}
+}
+
+// 两种形状同时出现时 OpenAI 形状优先：取 prompt_tokens_details.cached_tokens，
+// 不与平铺的 prompt_cache_hit_tokens 相加（它们是同一份命中数的不同形状）。
+func TestParseUsageOpenAIDetailsTakePrecedenceOverDeepSeek(t *testing.T) {
+	raw := json.RawMessage(`{
+		"prompt_tokens": 12,
+		"completion_tokens": 34,
+		"total_tokens": 46,
+		"prompt_tokens_details": {"cached_tokens": 9},
+		"prompt_cache_hit_tokens": 5
+	}`)
+	u := parseUsage(raw)
+	if u.Unknown {
+		t.Fatal("带 usage 的响应不应标 Unknown")
+	}
+	if u.Source != "openai.usage" {
+		t.Errorf("Source = %q, want %q", u.Source, "openai.usage")
+	}
+	if u.CachedReadTokens != 9 {
+		t.Errorf("CachedReadTokens = %d, want 9（details 优先，且不与平铺字段相加）", u.CachedReadTokens)
+	}
+}
+
 func TestParseUsageAbsentIsUnknown(t *testing.T) {
 	cases := map[string]json.RawMessage{
 		"nil":     nil,

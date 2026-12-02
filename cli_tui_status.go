@@ -160,6 +160,10 @@ func (m *cliModel) statusLine() string {
 		mode = string(m.pendingMode)
 	}
 	parts := []string{m.currentAgentName(), displayPath(m.cwd), modelLabel}
+	if m.execDown {
+		// 断连比什么都重要，排在最前，否则被 fitWidth 截掉等于没说。
+		parts = append([]string{"⚠ 执行端断开·重连中"}, parts...)
+	}
 	if mode != "" {
 		parts = append(parts, mode)
 	}
@@ -173,7 +177,10 @@ func (m *cliModel) statusLine() string {
 	if totalTok := m.tokensIn + m.tokensOut; totalTok > 0 {
 		parts = append(parts, fmt.Sprintf("耗 %s tok", formatCompactTokens(totalTok)))
 	}
-	if m.promptTok > 0 && m.cachedTok > 0 {
+	// 只要开了会就能显示命中率：没命中时也写 0%。
+	// 以前要求 cachedTok > 0 才显示，结果是「缓存完全没命中的时候它直接消失」，
+	// 而这正是最需要知道出问题的时刻。
+	if m.promptTok > 0 {
 		parts = append(parts, fmt.Sprintf("缓存命中 %d%%", m.cachedTok*100/m.promptTok))
 	}
 	if m.vp.HasSelection() {

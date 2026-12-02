@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"multi-agent-desktop/internal/agent"
@@ -61,6 +62,9 @@ type remoteRuntime struct {
 	base  string
 	token string
 	http  *http.Client
+	// down 标记事件流已经断了。只为了让 call 立刻失败，
+	// 而不是让每条请求都去等 30 秒超时。重连成功会清掉。
+	down atomic.Bool
 }
 
 func newRemoteRuntime(base string) *remoteRuntime {
@@ -80,6 +84,10 @@ func (r *remoteRuntime) auth(req *http.Request) {
 func (r *remoteRuntime) call(ctx context.Context, method string, args ...any) (json.RawMessage, error) {
 	if r == nil {
 		return nil, fmt.Errorf("没有执行端")
+	}
+	if r.down.Load() {
+		// 事件流断着：直接说清楚，别让人对着「正在连接模型并思考」干等 30 秒。
+		return nil, fmt.Errorf("执行端断开了，正在自动重连")
 	}
 	rawArgs := make([]json.RawMessage, 0, len(args))
 	for _, arg := range args {
@@ -167,27 +175,87 @@ func (r *remoteRuntime) List(ctx context.Context) ([]AgentView, error) {
 	return list, nil
 }
 
-// stream 订阅执行端的事件。连接断开时回调 runtime.down，不在这边另起执行端。
+// stream 订阅执行端的事件，断了自动重连。
+//
+// 以前断开一次就只发 runtime.down 然后彻底收摊——执行端哪怕一秒后
+// 就回来了，这个界面也再也接不上，只能退出重开。改一版源码、执行端
+// 重启一次，attach 着的终端就废一个，看着就像「一改就断」。
+//
+// 现在：连上过的一断就发一次 down，之后退避重试；重新连上发一次 up。
 func (r *remoteRuntime) stream(ctx context.Context, fn func(event string, data any)) {
 	if r == nil || fn == nil {
 		return
 	}
+	const (
+		minDelay = 500 * time.Millisecond
+		maxDelay = 5 * time.Second
+	)
+	delay := minDelay
+	down := false          // 已经发过 down，等一次 up
+	connectedOnce := false // 连上过没有：首次就连不上别立刻报
+	fails := 0
+	for ctx.Err() == nil {
+		ok, err := r.streamOnce(ctx, fn)
+		if ctx.Err() != nil {
+			return
+		}
+		msg := "执行端的事件流断了"
+		if err != nil {
+			msg = err.Error()
+		}
+		if ok {
+			fails = 0
+			delay = minDelay
+			connectedOnce = true
+			r.down.Store(false)
+			if down {
+				down = false
+				fn("runtime.up", map[string]any{})
+			}
+			// 连上过又断了：立刻说，不用等重试次数。
+			if !down {
+				down = true
+				r.down.Store(true)
+				fn("runtime.down", map[string]any{"error": msg})
+			}
+		} else {
+			fails++
+			// 连上过一次，或者连续失败三次，才认为真断了。
+			if !down && (connectedOnce || fails >= 3) {
+				down = true
+				r.down.Store(true)
+				fn("runtime.down", map[string]any{"error": msg})
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		if delay < maxDelay {
+			delay *= 2
+			if delay > maxDelay {
+				delay = maxDelay
+			}
+		}
+	}
+}
+
+// streamOnce 接一次事件流。第一个返回值表示这次有没有真的连上（收到 200）。
+func (r *remoteRuntime) streamOnce(ctx context.Context, fn func(event string, data any)) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.base+"/api/events", nil)
 	if err != nil {
-		fn("runtime.down", map[string]any{"error": err.Error()})
-		return
+		return false, err
 	}
 	r.auth(req)
 	// 事件流跟着 ctx 结束，不能用带 30 秒超时的短客户端。
 	resp, err := (&http.Client{}).Do(req)
 	if err != nil {
-		fn("runtime.down", map[string]any{"error": err.Error()})
-		return
+		return false, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		fn("runtime.down", map[string]any{"error": resp.Status})
-		return
+		return false, fmt.Errorf("%s", resp.Status)
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 4<<20)
@@ -225,9 +293,10 @@ func (r *remoteRuntime) stream(ctx context.Context, fn func(event string, data a
 		}
 	}
 	flush()
-	if ctx.Err() == nil {
-		fn("runtime.down", map[string]any{"error": "执行端的事件流断了"})
+	if err := sc.Err(); err != nil {
+		return true, err
 	}
+	return true, fmt.Errorf("执行端的事件流断了")
 }
 
 func adoptRemoteSessions(ctx context.Context, mgr *agent.Manager, remote *remoteRuntime) error {
