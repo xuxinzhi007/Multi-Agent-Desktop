@@ -292,6 +292,8 @@ func hydratePersisted(saved *Agent) *Agent {
 		PermissionMode: saved.PermissionMode,
 		AllowedTools:   append([]string(nil), saved.AllowedTools...),
 		Proposal:       saved.Proposal,
+		Persona:        saved.Persona,
+		HistoryRev:     saved.HistoryRev,
 		CtxSummary:     saved.CtxSummary,
 		CtxCovered:     saved.CtxCovered,
 		queue:          make(chan PromptRequest, 32),

@@ -1998,15 +1998,20 @@
   white-space: nowrap;
 }
 
+.c-bg-wait {
+  margin: 4px 0 8px;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--text-tertiary);
+}
+
 .c-think {
   width: fit-content;
   max-width: 100%;
-  margin: 4px 0 8px;
-  padding: 4px 8px 4px 10px;
+  margin: 2px 0 6px;
+  padding: 0;
   border: 0;
-  border-left: 2px solid var(--border-strong);
-  border-radius: 0 var(--radius-md) var(--radius-md) 0;
-  background: var(--bg-inset);
+  background: transparent;
 }
 
 .c-think:has(.c-think__body) {
@@ -2018,13 +2023,14 @@
   max-width: 100%;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
-  padding: 2px 0;
+  padding: 0;
   border: 0;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
   font-size: var(--text-xs);
+  line-height: 1.4;
   text-align: left;
   cursor: pointer;
 }
@@ -2043,8 +2049,8 @@
 }
 
 .c-think__body {
-  margin: 0;
-  padding: 4px 0 2px;
+  margin: 4px 0 0;
+  padding: 0 0 0 13px;
   max-height: 180px;
   overflow-x: hidden;
   overflow-y: auto;
@@ -2053,7 +2059,7 @@
   overflow-wrap: anywhere;
   font-size: var(--text-xs);
   line-height: 1.55;
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
 }
 
 .c-think__output {
@@ -2082,9 +2088,6 @@
 
 .c-think--live {
   width: fit-content;
-  background: transparent;
-  border-left-color: transparent;
-  padding-left: 0;
 }
 
 .c-think__meta {

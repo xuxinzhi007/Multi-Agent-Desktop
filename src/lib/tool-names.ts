@@ -33,6 +33,13 @@ export function toolLabel(name: string): string {
   return LABELS[name] ?? LABELS[name.toLowerCase()] ?? name
 }
 
+/** 这些工具是在等别的会话，父会话自己并没有停在前台。 */
+const BACKGROUND_TOOLS = new Set(['ask_agent', 'create_agent', 'delegate'])
+
+export function isBackgroundTool(name: string): boolean {
+  return BACKGROUND_TOOLS.has(name)
+}
+
 // 归一化后比较：Write / write / write_file / writeFile 视为同一个。
 const WRITE_TOOLS = new Set([
   'write',

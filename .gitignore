@@ -45,3 +45,4 @@ _bench/
 # 运行时产物：loop 检查点（测试会写）
 internal/agent/.loop/
 rule-horror-game/
+multi-agent-desktop

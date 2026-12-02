@@ -32,3 +32,30 @@ func TestSetProfileRejectsBroadDir(t *testing.T) {
 		t.Fatal(res.Content)
 	}
 }
+
+func TestSetProfileSetsPersona(t *testing.T) {
+	m := NewManager(llm.Config{}, func(string, any) {})
+	a := m.Create("a", "甲", "旧简介")
+	res := (&setProfileTool{m: m, id: a.ID}).Execute(context.Background(),
+		[]byte(`{"role":"侧栏简介","persona":"你是质量审判官。只找真实问题，不吹彩虹屁。"}`))
+	if res.Status != tool.StatusOK {
+		t.Fatal(res.Content)
+	}
+	sn := a.Snapshot()
+	if sn.Role != "侧栏简介" || sn.Persona != "你是质量审判官。只找真实问题，不吹彩虹屁。" {
+		t.Fatalf("role=%q persona=%q", sn.Role, sn.Persona)
+	}
+}
+
+// persona 与 role 解耦：只写模型指令，不能把侧栏简介顶掉。
+func TestSetPersonaKeepsRole(t *testing.T) {
+	m := NewManager(llm.Config{}, func(string, any) {})
+	a := m.Create("a", "甲", "侧栏简介")
+	if err := m.SetPersona(a.ID, "你是审判官"); err != nil {
+		t.Fatal(err)
+	}
+	sn := a.Snapshot()
+	if sn.Role != "侧栏简介" || sn.Persona != "你是审判官" {
+		t.Fatalf("role=%q persona=%q", sn.Role, sn.Persona)
+	}
+}

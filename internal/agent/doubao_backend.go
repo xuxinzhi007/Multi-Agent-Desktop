@@ -50,7 +50,10 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, in turnInput) 
 	a.mu.Lock()
 	// 同 loop_backend：群回合不拼私聊历史，否则切到豆包 CLI 就复现串扰。
 	history := turnHistory(a.Messages, in)
-	role := a.Role
+	role := a.Persona
+	if role == "" {
+		role = a.Role
+	}
 	summary, covered := a.CtxSummary, a.CtxCovered
 	a.mu.Unlock()
 	if in.ephemeral() {

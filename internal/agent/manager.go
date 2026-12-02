@@ -33,9 +33,14 @@ const (
 
 // Agent 是一个独立的 agent 会话，持有自己的历史、模型和取消函数。
 type Agent struct {
-	ID        string        `json:"id"`
-	Name      string        `json:"name"`
-	Role      string        `json:"role"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Role 是给人看的简介（侧栏里那一行）。Persona 单独存模型指令后，
+	// 系统提示不再把 Role 当职责注入；Persona 空时回落 Role，旧存档语义不变。
+	Role    string `json:"role"`
+	// Persona 是给模型的系统指令（"你是X，职责Y"）。空表示没单独设过。
+	// 由 set_profile / create_agent 的 persona 参数写入，与 Role 解耦。
+	Persona string `json:"persona,omitempty"`
 	Color     string        `json:"color"`
 	Status    Status        `json:"status"`
 	CreatedAt int64         `json:"createdAt"`
@@ -1720,6 +1725,7 @@ func (a *Agent) Snapshot() *Agent {
 		ID:             a.ID,
 		Name:           a.Name,
 		Role:           a.Role,
+		Persona:        a.Persona,
 		Color:          a.Color,
 		Status:         a.Status,
 		CreatedAt:      a.CreatedAt,
@@ -1767,6 +1773,7 @@ func (a *Agent) viewMap() map[string]any {
 		"id":             a.ID,
 		"name":           a.Name,
 		"role":           a.Role,
+		"persona":        a.Persona,
 		"color":          a.Color,
 		"status":         string(a.Status),
 		"createdAt":      a.CreatedAt,
@@ -1834,6 +1841,21 @@ func (m *Manager) SetProfile(id, name, role string) error {
 		a.BioPinned = true
 		a.Proposal = ""
 	}
+	a.mu.Unlock()
+	m.emit("agent.profile", a.viewMap())
+	m.goSave()
+	return nil
+}
+
+// SetPersona 单独写模型指令，不动给人看的简介。空串表示没单独设过，之后回落 Role。
+func (m *Manager) SetPersona(id, persona string) error {
+	a, ok := m.Get(id)
+	if !ok {
+		return fmt.Errorf("agent %s not found", id)
+	}
+	persona = strings.TrimSpace(persona)
+	a.mu.Lock()
+	a.Persona = persona
 	a.mu.Unlock()
 	m.emit("agent.profile", a.viewMap())
 	m.goSave()

@@ -252,8 +252,8 @@ func TestAPISessionConfig(t *testing.T) {
 	defer stopAll(t, s)
 	s.mgr.SetWorkDir("/global")
 
-	a1 := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
-	a2 := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
+	a1 , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a2 , _ := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
 
 	v1, err := s.SetAgentWorkDir(a1.ID, "/tmp/a1")
 	if err != nil {
@@ -325,7 +325,7 @@ func TestAttachNoteToAgent(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 	s.kb = newTestKB(t)
-	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
 
 	note, err := s.UpsertNote(KnowledgeNote{Title: "约定", Body: "用 Go 风格"})
 	if err != nil {
@@ -440,8 +440,8 @@ func TestSendToChannelPartialFailureKeepsOthers(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	gone := s.CreateAgent(CreateAgentRequest{Name: "Gone", Role: "r"})
-	healthy := s.CreateAgent(CreateAgentRequest{Name: "Healthy", Role: "r"})
+	gone , _ := s.CreateAgent(CreateAgentRequest{Name: "Gone", Role: "r"})
+	healthy , _ := s.CreateAgent(CreateAgentRequest{Name: "Healthy", Role: "r"})
 
 	ch := s.CreateChannel("g", []string{gone.ID, healthy.ID}, "")
 	if _, err := s.channels.SetSpeaker(ch.ID, healthy.ID); err != nil {
@@ -511,8 +511,8 @@ func TestDeleteAgentRemovesChannelMember(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	a1 := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
-	a2 := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
+	a1 , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a2 , _ := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
 	ch := s.CreateChannel("g", []string{a1.ID, a2.ID}, "")
 
 	if ok := s.DeleteAgent(a1.ID); !ok {
@@ -693,7 +693,7 @@ func TestSendToChannelDoesNotDuplicateChannel(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -746,7 +746,7 @@ func TestChannelReplyLandsInChannel(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -789,7 +789,7 @@ func TestSendToChannelTranscriptExcludesCurrent(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -846,7 +846,7 @@ func TestMockPromptDoesNotLeaveAgentBlocked(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "后端"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -877,8 +877,8 @@ func TestGroupReplyStaysOutOfPrivate(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	speaker := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
-	other := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
+	speaker , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	other , _ := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
 	for _, id := range []string{speaker.ID, other.ID} {
 		if raw, ok := s.mgr.Get(id); ok {
 			raw.Backend = "mock"
@@ -934,7 +934,7 @@ func TestPrivateSendDoesNotTouchChannels(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -978,8 +978,8 @@ func TestRouteShowsForwardInBothSessions(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	from := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
-	to := s.CreateAgent(CreateAgentRequest{Name: "B", Role: "r"})
+	from , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	to , _ := s.CreateAgent(CreateAgentRequest{Name: "B", Role: "r"})
 	for _, id := range []string{from.ID, to.ID} {
 		if raw, ok := s.mgr.Get(id); ok {
 			raw.Backend = "mock"
@@ -1022,7 +1022,7 @@ both:
 func TestListAgentsKeepsHistoryOffTheWire(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
-	view := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	view , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	a, ok := s.mgr.Get(view.ID)
 	if !ok {
 		t.Fatal("created agent missing")
@@ -1068,7 +1068,7 @@ func TestListAgentsKeepsHistoryOffTheWire(t *testing.T) {
 func TestHistoryPageWalksBackwardByIndex(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
-	view := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	view , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	a, ok := s.mgr.Get(view.ID)
 	if !ok {
 		t.Fatal("created agent missing")
@@ -1112,8 +1112,8 @@ func TestLastSentenceTruncates(t *testing.T) {
 func TestGroupImageStaysOutOfPrivate(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
-	speaker := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
-	other := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
+	speaker , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	other , _ := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
 	for _, id := range []string{speaker.ID, other.ID} {
 		raw, _ := s.mgr.Get(id)
 		raw.Backend = "mock"
@@ -1163,7 +1163,7 @@ func TestGroupImageStaysOutOfPrivate(t *testing.T) {
 func TestGroupBlindDoesNotPost(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
-	speaker := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	speaker , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
 	raw, _ := s.mgr.Get(speaker.ID)
 	raw.Backend = "mock"
 	raw.LLMCfg = &llm.Config{Provider: "qoder", Model: "Qwen3.8-Max"}
@@ -1210,7 +1210,7 @@ func waitPendingCard(t *testing.T, c *approval.Center) {
 func TestSetAgentPermissionResolvesPendingCards(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
-	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	s.mgr.SetApprovals(approval.New(nil))
 	c := s.mgr.Approvals()
 	root := t.TempDir()
@@ -1297,7 +1297,7 @@ func TestSetAgentPermissionRejectsUnknownMode(t *testing.T) {
 	defer stopAll(t, s)
 	s.mgr.SetApprovals(approval.New(nil))
 	c := s.mgr.Approvals()
-	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	got, err := s.SetAgentPermission(a.ID, "sudo-everything")
 	if err != nil {
 		t.Fatal(err)
@@ -1318,7 +1318,7 @@ func TestSetAgentPermissionRejectsUnknownMode(t *testing.T) {
 func TestSetAgentPermissionAutoKeepsOutOfRootWrite(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
-	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	s.mgr.SetApprovals(approval.New(nil))
 	c := s.mgr.Approvals()
 	c.SetRoots(a.ID, t.TempDir(), nil)
@@ -1356,5 +1356,22 @@ func TestToApprovalDoneParsesStructAndMap(t *testing.T) {
 	}
 	if id, ok := approvalDoneID("ap-3"); !ok || id != "ap-3" {
 		t.Fatalf("字符串 id 应兼容：%q ok=%v", id, ok)
+	}
+}
+
+// 名字唯一是防串话规则（"名字和你相同的才是你"）的地基：
+// 用户入口创建必须拒绝重名，而不是建出两个谁也说不清自己是谁的会话。
+func TestCreateAgentRejectsDuplicateName(t *testing.T) {
+	s := newTestAPI(t)
+	if _, err := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"}); err == nil {
+		t.Fatal("重名创建被放行")
+	}
+	// 改名也不能改成别人正在用的名字。
+	_, _ = s.CreateAgent(CreateAgentRequest{Name: "B1", Role: "r"})
+	if _, err := s.SetAgentProfile("B1", "A1", "r"); err == nil {
+		t.Fatal("改名撞名被放行")
 	}
 }

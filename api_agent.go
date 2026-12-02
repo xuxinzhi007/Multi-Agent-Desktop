@@ -88,10 +88,22 @@ func (s *API) AgentMessagesBefore(id string, before, limit int) []HistoryMessage
 	return out
 }
 
-// CreateAgent 新建一个 agent。
-func (s *API) CreateAgent(req CreateAgentRequest) AgentView {
-	a := s.mgr.CreateWithBackend("", req.Name, req.Role, "loop")
-	return toAgentView(a)
+// CreateAgent 新建一个 agent。名字必须唯一：重复会直接报错，
+// 否则防串话规则（"list_agents 里名字和你相同的才是你"）悬空，
+// 同名会话谁也说不清自己是谁。
+func (s *API) CreateAgent(req CreateAgentRequest) (AgentView, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return AgentView{}, fmt.Errorf("名字不能为空")
+	}
+	if _, err := s.mgr.FindByName(name); err == nil {
+		return AgentView{}, fmt.Errorf("已经有叫 %s 的会话", name)
+	}
+	a := s.mgr.CreateWithBackend("", name, req.Role, "loop")
+	if p := strings.TrimSpace(req.Persona); p != "" {
+		_ = s.mgr.SetPersona(a.ID, p)
+	}
+	return toAgentView(a), nil
 }
 
 // DeleteAgent 删除一个 agent，并从所有频道成员中剔除。
@@ -214,10 +226,17 @@ func (s *API) CreateSupervisor(req SupervisorRequest) (AgentView, error) {
 	return view, nil
 }
 
-// CreateCLIAgent 新建一个 CLI backend 的 agent。
-func (s *API) CreateCLIAgent(name, role, backend string) AgentView {
+// CreateCLIAgent 新建一个 CLI backend 的 agent。同样要求名字唯一。
+func (s *API) CreateCLIAgent(name, role, backend string) (AgentView, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return AgentView{}, fmt.Errorf("名字不能为空")
+	}
+	if _, err := s.mgr.FindByName(name); err == nil {
+		return AgentView{}, fmt.Errorf("已经有叫 %s 的会话", name)
+	}
 	a := s.mgr.CreateWithBackend("", name, role, backend)
-	return toAgentView(a)
+	return toAgentView(a), nil
 }
 
 // PromptAgent 发消息并流式回流。
@@ -226,7 +245,14 @@ func (s *API) PromptAgent(ctx context.Context, req PromptRequest) error {
 }
 
 // SetAgentProfile 改给人看的名字和简介，立刻保存并显示。
+// 改名同样要求唯一：与 create_agent 工具、set_profile 工具同一道门。
 func (s *API) SetAgentProfile(id, name, role string) (AgentView, error) {
+	name = strings.TrimSpace(name)
+	if name != "" {
+		if other, err := s.mgr.FindByName(name); err == nil && other.ID != id {
+			return AgentView{}, fmt.Errorf("已经有叫 %s 的会话", name)
+		}
+	}
 	if err := s.mgr.SetProfile(id, name, role); err != nil {
 		return AgentView{}, err
 	}

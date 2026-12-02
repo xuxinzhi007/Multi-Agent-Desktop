@@ -24,13 +24,16 @@ func TestCreateAgentCopiesParent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res := (&createAgentTool{m: m, fromID: a.ID}).Execute(context.Background(), []byte(`{"name":"帮手","role":"审查"}`))
+	res := (&createAgentTool{m: m, fromID: a.ID}).Execute(context.Background(), []byte(`{"name":"帮手","role":"审查","persona":"你是取证员，只信实测"}`))
 	if res.Status != tool.StatusOK {
 		t.Fatalf("status=%s content=%s", res.Status, res.Content)
 	}
 	b, err := m.FindByName("帮手")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if b.Persona != "你是取证员，只信实测" {
+		t.Fatalf("persona=%q", b.Persona)
 	}
 	if b.Backend != "loop" {
 		t.Fatalf("backend=%s", b.Backend)

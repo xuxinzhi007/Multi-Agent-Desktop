@@ -85,7 +85,11 @@ func (m *Manager) EstimateContextUsage(agentID, workDir string) ContextStats {
 	if a, ok := m.Get(agentID); ok {
 		a.mu.Lock()
 		msgs = append([]llm.Message(nil), a.Messages...)
-		summary, covered, role = a.CtxSummary, a.CtxCovered, a.Role
+		role = a.Persona
+		if role == "" {
+			role = a.Role
+		}
+		summary, covered = a.CtxSummary, a.CtxCovered
 		knowledgeIDs = append([]string(nil), a.Knowledge...)
 		a.mu.Unlock()
 	}

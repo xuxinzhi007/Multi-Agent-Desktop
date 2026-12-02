@@ -7,13 +7,14 @@ import { Popover } from 'radix-ui'
 import MentionPicker from './MentionPicker'
 import type { MentionTarget } from './MentionText'
 import { CopyButton, ForwardMenu, MessageBody, StreamingMarkdown } from './MessageRow'
-import { ReasoningCard, Thinking } from './ThinkRail'
+import { formatWait, ReasoningCard, Thinking } from './ThinkRail'
 import { API, type AgentRuntimeRequest, type AgentView as Agent, type Channel, type Config, type Message } from '../mygo'
 import { runtimeBadge, runtimeStateOf, splitLines, type RuntimeKind } from '../lib/runtime'
 import { indexIncoming, peerCallsOf, toolTextById, type Caller, type PeerCall } from '../lib/agent-calls'
 import type { SessionError, ShellLog } from '../lib/useBackend'
 import { parseMessage, viewIndexOf } from '../lib/message'
 import { foldAssistantTranscript, groupShellLogs, type ShellGroup } from '../lib/transcriptPresent'
+import { isBackgroundTool } from '../lib/tool-names'
 import {
   agentTone,
   elapsedBetween,
@@ -48,7 +49,7 @@ type Props = {
   /** 本会话执行过的命令，直接渲染在对话流里 */
   shellLogs?: ShellLog[]
   /** 这一轮已经发生的工具步骤。思考中靠它显示在读什么、跑了什么。 */
-  steps?: { tool: string; target: string; status: 'running' | 'ok' | 'error' | 'waiting' | 'cancelled'; detail?: string; path?: string; diff?: string; output?: string }[]
+  steps?: { tool: string; target: string; status: 'running' | 'ok' | 'error' | 'waiting' | 'cancelled'; detail?: string; path?: string; diff?: string; output?: string; at?: number }[]
   /** 模型这一轮的思考文本，还没写进消息时先显示在这里。 */
   reasoning?: string
   /** 这一轮请求的等待计时。first 是到首个推理或正文的毫秒。 */
@@ -194,6 +195,21 @@ function TurnChanges({
 
 // 更早的对话已经压缩成摘要时，在名字下面说一声：这些消息还在对话里，
 // 只是不再原样发给模型。没压过就什么都不显示。
+function BackgroundWait({ tool, target, since }: { tool: string; target: string; since: number }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [since])
+  const name = target.replace(new RegExp(`^${tool}\\s+`), '').trim() || target || tool
+  const secs = Math.max(0, Math.round((now - since) / 1000))
+  return (
+    <div className="c-bg-wait" data-msg-row="background">
+      {`后台等 ${name} · 已等 ${formatWait(secs)}。上面的结论还在，这一步不占前台。`}
+    </div>
+  )
+}
+
 function CompactNote({ agent }: { agent: Agent }) {
   const covered = agent.ctxCovered ?? 0
   if (covered <= 0) return null
@@ -588,6 +604,12 @@ export default function AgentView(p: Props) {
     peers,
     speakerColor: agent.color,
   }
+  const background = (p.steps ?? []).filter((s) => s.status === 'running' && isBackgroundTool(s.tool))
+  const foregroundSteps = (p.steps ?? []).filter((s) => !isBackgroundTool(s.tool))
+  const thinkRail =
+    !p.agent.busy &&
+    background.length === 0 &&
+    ((running && !p.streaming) || (!!p.streaming && (foregroundSteps.length > 0 || !!p.reasoning)))
   const renderMsg = (m: Message, idx: number, calls: PeerCall[]) => (
     <Bubble
       key={idx}
@@ -752,12 +774,10 @@ export default function AgentView(p: Props) {
           />
         )}
 
-        {running && !p.agent.busy && !p.streaming && (
-          <Thinking steps={p.steps ?? []} reasoning={p.reasoning} pace={p.pace} />
-        )}
-        {!!p.streaming && !p.agent.busy && ((p.steps?.length ?? 0) > 0 || !!p.reasoning) && (
-          <Thinking steps={p.steps ?? []} reasoning={p.reasoning} pace={p.pace} />
-        )}
+        {thinkRail && <Thinking steps={foregroundSteps} reasoning={p.reasoning} pace={p.pace} />}
+        {background.map((s) => (
+          <BackgroundWait key={`${s.tool}-${s.target}`} tool={s.tool} target={s.target} since={s.at || p.pace?.since || Date.now()} />
+        ))}
 
         {!running && <TurnChanges files={p.changes ?? []} onOpen={p.onOpenChanges} />}
 
@@ -2027,6 +2047,14 @@ function BubbleImpl({
   onRoute,
   onOpenKnowledge,
 }: BubbleProps) {
+  if (m.role === 'system' && (m.content || '').startsWith('上下文：')) {
+    return (
+      <div className="c-bg-wait" data-msg-row="context">
+        {(m.content || '').slice('上下文：'.length)}
+      </div>
+    )
+  }
+
   if (m.role === 'system' && (m.content || '').startsWith('插话：')) {
     return (
       <div className="c-msg c-msg--steer fade-up" data-msg-row="steer">
@@ -2161,11 +2189,14 @@ function BubbleImpl({
           )}
         </div>
       </div>
-      <div data-msg-body className={live ? 'markdown-body c-msg-card c-msg-card--live' : 'markdown-body c-msg-card'} style={{ fontSize: 'var(--text-md)', lineHeight: 1.7, wordBreak: 'break-word', color: 'var(--text-secondary)' }}>
-        {m.reasoning && <ReasoningCard text={m.reasoning} live={live} />}
-        <StreamingMarkdown text={displayContent} live={!!live} />
-        <PeerCallList calls={calls} agents={agents} />
-      </div>
+      {m.reasoning && <ReasoningCard text={m.reasoning} live={live} />}
+      {displayContent.trim() && (
+        <div data-msg-body className={live ? 'markdown-body c-msg-card c-msg-card--live' : 'markdown-body c-msg-card'} style={{ fontSize: 'var(--text-md)', lineHeight: 1.7, wordBreak: 'break-word', color: 'var(--text-secondary)' }}>
+          <StreamingMarkdown text={displayContent} live={!!live} />
+          <PeerCallList calls={calls} agents={agents} />
+        </div>
+      )}
+      {!displayContent.trim() && <PeerCallList calls={calls} agents={agents} />}
       {artifacts.length > 0 && (
         <div className="c-artifacts">
           {artifacts.map((a) =>

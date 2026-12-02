@@ -254,6 +254,7 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 	history := turnHistory(a.Messages, in)
 	knowledgeIDs := append([]string(nil), a.Knowledge...)
 	role := a.Role
+	persona := a.Persona
 	ctxSummary, ctxCovered := a.CtxSummary, a.CtxCovered
 	a.mu.Unlock()
 	llm.LoadImages(m.ImageDir(), history)
@@ -266,6 +267,7 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 	static, dynamic := loopSystemForTurnParts(m, a, turnPromptOpts{
 		WorkDir:      workDir,
 		Role:         role,
+		Persona:      persona,
 		Text:         text,
 		KnowledgeIDs: knowledgeIDs,
 		FeishuOn:     in.FromFeishu,
@@ -592,6 +594,8 @@ type identity struct {
 	Name string
 	ID   string
 	Role string
+	// Persona 是给模型的职责指令；空则回落 Role（旧存档与旧调用点兼容）。
+	Persona string
 }
 
 // workspaceRootLine 拼提示词里的根目录一行。
@@ -634,6 +638,7 @@ func workspaceRootLine(workDir string, extra []string) string {
 type turnPromptOpts struct {
 	WorkDir      string
 	Role         string
+	Persona      string
 	Text         string
 	KnowledgeIDs []string
 	FeishuOn     bool
@@ -659,7 +664,7 @@ func loopSystemForTurnParts(m *Manager, a *Agent, opts turnPromptOpts) (string, 
 	workDir, role, text, knowledgeIDs := opts.WorkDir, opts.Role, opts.Text, opts.KnowledgeIDs
 	feishuOn := opts.FeishuOn
 	feishuJoin := opts.FeishuJoin
-	static := loopSystemPromptStatic(identity{Name: a.Name, ID: a.ID, Role: role})
+	static := loopSystemPromptStatic(identity{Name: a.Name, ID: a.ID, Role: role, Persona: opts.Persona})
 	var dynamicParts []string
 	if m.knowledge != nil && len(knowledgeIDs) > 0 {
 		if block, _ := m.knowledge.View(a.ID, role, knowledgeIDs, text, 1600); block != "" {
@@ -707,7 +712,11 @@ func loopSystemForTurnTail(dynamic []string) []llm.Message {
 // 所有输入在构造时已经确定，同一 who 反复调用必须逐字节相同。
 func loopSystemPromptStatic(who identity) string {
 	head := "你是「" + who.Name + "」（id " + who.ID + "）。"
-	if r := strings.TrimSpace(who.Role); r != "" {
+	r := strings.TrimSpace(who.Persona)
+	if r == "" {
+		r = strings.TrimSpace(who.Role)
+	}
+	if r != "" {
 		head += "职责：" + r + "。"
 	}
 	lines := []string{

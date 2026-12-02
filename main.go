@@ -117,6 +117,8 @@ type ShellRequest struct {
 type CreateAgentRequest struct {
 	Name string `json:"name"`
 	Role string `json:"role"`
+	// Persona 是写进系统提示的职责指令；空则回落 Role。
+	Persona string `json:"persona,omitempty"`
 }
 
 // AgentRuntimeRequest 是设置会话运行时的参数。

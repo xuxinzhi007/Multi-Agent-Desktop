@@ -371,22 +371,72 @@ export function useBackend() {
     sub(events.agentCreated, (a) =>
       setState((s) => (s.agents.some((x) => x.id === a.id) ? s : { ...s, agents: [...s.agents, shellAgent(a)] })),
     )
+    const pushNote = (id: string, text: string) => {
+      if (!id || !text) return
+      setState((s) => ({
+        ...s,
+        agents: s.agents.map((a) => {
+          if (a.id !== id) return a
+          const list = a.messages ?? []
+          const last = list[list.length - 1]
+          if (last?.role === 'system' && last.content === text) return a
+          return {
+            ...a,
+            messages: sortAgentMessages([
+              ...list,
+              { role: 'system', content: text, timestamp: Math.floor(Date.now() / 1000) },
+            ]),
+          }
+        }),
+      }))
+    }
     sub(events.agentProfile, (a) =>
       setState((s) => ({
         ...s,
-        agents: s.agents.map((x) =>
-          x.id === a.id
-            ? {
-                ...x,
-                name: a.name,
-                role: a.role,
-                proposal: a.proposal,
-                ctxCovered: a.ctxCovered,
-              }
-            : x,
-        ),
+        agents: s.agents.map((x) => {
+          if (x.id !== a.id) return x
+          const prev = x.ctxCovered ?? 0
+          const next = a.ctxCovered ?? 0
+          const note =
+            next > prev ? `上下文：更早的 ${next} 条已压成摘要，不再原样发给模型` : ''
+          const list = x.messages ?? []
+          const last = list[list.length - 1]
+          const messages =
+            note && !(last?.role === 'system' && last.content === note)
+              ? sortAgentMessages([
+                  ...list,
+                  { role: 'system', content: note, timestamp: Math.floor(Date.now() / 1000) },
+                ])
+              : list
+          return {
+            ...x,
+            name: a.name,
+            role: a.role,
+            proposal: a.proposal,
+            ctxCovered: a.ctxCovered,
+            messages,
+          }
+        }),
       })),
     )
+    const rawCompact = (globalThis as { mygo?: { on?: (n: string, f: (d: unknown) => void) => () => void } }).mygo?.on
+    if (rawCompact) {
+      unsubs.push(
+        rawCompact('agent.compact', (data) => {
+          const e = (data ?? {}) as { id?: string; phase?: string; text?: string }
+          if (!e.id) return
+          if (e.phase === 'start') {
+            pushNote(e.id, `上下文：${e.text || '窗口快满了，正在把更早的对话压成摘要'}`)
+            return
+          }
+          if (e.phase === 'failed') {
+            pushNote(e.id, `上下文：压缩没有完成${e.text ? `：${e.text}` : ''}`)
+            return
+          }
+          pushNote(e.id, `上下文：${e.text || '更早的对话已压成摘要，不再原样发给模型'}`)
+        }),
+      )
+    }
     sub(events.agentDeleted, (id) =>
       setState((s) => ({
         ...s,
@@ -575,6 +625,8 @@ export function useBackend() {
         dropDeltas(e.id)
         reasonGap.add(e.id)
       }
+      const pendingThought = e.phase === 'start' ? reasonBuf.get(e.id)?.text || '' : ''
+      if (e.phase === 'start') reasonBuf.delete(e.id)
       const detail =
         e.phase !== 'end'
           ? ''
@@ -597,6 +649,35 @@ export function useBackend() {
             path: e.path,
             at: Date.now(),
           }
+          const spoken = (s.streaming[e.id] || '').trim()
+          const thought = `${s.reasoning[e.id] || ''}${pendingThought}`.trim()
+          const agents =
+            spoken || thought
+              ? s.agents.map((a) => {
+                  if (a.id !== e.id) return a
+                  const list = a.messages ?? []
+                  const last = list[list.length - 1]
+                  if (last?.role === 'assistant' && (last.content || '').trim() === spoken) {
+                    if (!thought || last.reasoning === thought) return a
+                    return {
+                      ...a,
+                      messages: sortAgentMessages([...list.slice(0, -1), { ...last, reasoning: thought }]),
+                    }
+                  }
+                  return {
+                    ...a,
+                    messages: sortAgentMessages([
+                      ...list,
+                      {
+                        role: 'assistant',
+                        content: spoken,
+                        reasoning: thought,
+                        timestamp: Math.floor(Date.now() / 1000),
+                      },
+                    ]),
+                  }
+                })
+              : s.agents
           if (at >= 0) {
             const tools = s.tools.slice()
             const prev = tools[at]
@@ -609,14 +690,18 @@ export function useBackend() {
             }
             return {
               ...s,
+              agents,
               streaming: omit(s.streaming, e.id),
+              reasoning: omit(s.reasoning, e.id),
               pace: { ...(s.pace ?? {}), [e.id]: { since: Date.now() } },
               tools,
             }
           }
           return {
             ...s,
+            agents,
             streaming: omit(s.streaming, e.id),
+            reasoning: omit(s.reasoning, e.id),
             pace: { ...(s.pace ?? {}), [e.id]: { since: Date.now() } },
             tools: [...s.tools, { key: `tool-${++toolSeq}`, ...row }].slice(-120),
           }
@@ -850,20 +935,29 @@ export function useBackend() {
   const sendImpl = useCallback((action: string, data?: unknown): Promise<unknown> => {
     switch (action) {
       case 'agent.create':
-        return API.createAgent(data as { name: string; role: string })
+        return API.createAgent(data as { name: string; role: string }).catch((e: unknown) => {
+          toastInfo(e instanceof Error ? e.message : String(e))
+          return null
+        })
       case 'agent.createCLI':
         return API.createCLIAgent(
           (data as { name: string }).name,
           (data as { role: string }).role,
           (data as { backend: string }).backend,
-        )
+        ).catch((e: unknown) => {
+          toastInfo(e instanceof Error ? e.message : String(e))
+          return null
+        })
       case 'agent.createSupervisor':
         return API.createSupervisor(data as { name: string; role: string; goal: string; workDir: string })
       case 'agent.delete':
         return API.deleteAgent((data as { id: string }).id)
       case 'agent.profile': {
         const { id, name, role } = data as { id: string; name: string; role: string }
-        return API.setAgentProfile(id, name, role)
+        return API.setAgentProfile(id, name, role).catch((e: unknown) => {
+          toastInfo(e instanceof Error ? e.message : String(e))
+          return null
+        })
       }
       case 'feishu.bind': {
         const { chatId, agentId } = data as { chatId: string; agentId: string }

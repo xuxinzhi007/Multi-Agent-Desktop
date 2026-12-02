@@ -120,3 +120,26 @@ func TestTrimmedHistoryStillFormsContext(t *testing.T) {
 		t.Fatalf("摘要之后应当是 200 条原文，实际 %d", len(cp.Messages)-1)
 	}
 }
+
+// Persona 与 HistoryRev 都要随落盘往返：Persona 丢了模型人格清空，
+// HistoryRev 丢了翻页代际防护重启后失效。
+func TestPersistRoundTripKeepsPersonaAndHistoryRev(t *testing.T) {
+	a := &Agent{
+		ID:         "a1",
+		Name:       "甲",
+		Role:       "简介",
+		Persona:    "你是质量审判官",
+		HistoryRev: 7,
+	}
+	saved := a.persistCopy()
+	if saved.Persona != "你是质量审判官" || saved.HistoryRev != 7 {
+		t.Fatalf("persistCopy 丢字段: persona=%q rev=%d", saved.Persona, saved.HistoryRev)
+	}
+	back := hydratePersisted(saved)
+	if back.Persona != "你是质量审判官" || back.HistoryRev != 7 {
+		t.Fatalf("hydratePersisted 丢字段: persona=%q rev=%d", back.Persona, back.HistoryRev)
+	}
+	if back.Role != "简介" {
+		t.Fatalf("role 也该保留: %q", back.Role)
+	}
+}
