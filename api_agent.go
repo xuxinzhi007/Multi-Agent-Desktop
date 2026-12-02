@@ -40,25 +40,33 @@ func (s *API) refreshAgentsFromStore() {
 	s.mgr.RefreshFromStore()
 }
 
+// HistoryMessage 是翻页给界面的一条。ViewIndex 是它在会话里的绝对下标。
+// 屏幕上往上翻只用这个下标，不把已加载条数再当成下标。
+type HistoryMessage struct {
+	llm.Message
+	ViewIndex int `json:"viewIndex"`
+	Rev       int `json:"rev,omitempty"`
+}
+
 // AgentMessages 返回这个会话最近的一页。磁盘上的历史不在这里截断。
-func (s *API) AgentMessages(id string, limit int) []llm.Message {
+func (s *API) AgentMessages(id string, limit int) []HistoryMessage {
 	return s.AgentMessagesBefore(id, -1, limit)
 }
 
 // AgentMessagesBefore 返回 before 位置之前的一页，用于向上翻更多历史。
 //
-// before 是绝对下标（不是倒数偏移），前端拿当前第一条的 index 传回来。
+// before 是绝对下标，取当前已加载消息里最小的 viewIndex。
 // before < 0 表示要最新的一页。
-// 只发 tail 时用户永远只能看到最近 40 条，更早的对话就永久看不到了。
-func (s *API) AgentMessagesBefore(id string, before, limit int) []llm.Message {
+func (s *API) AgentMessagesBefore(id string, before, limit int) []HistoryMessage {
 	if s.mgr == nil {
-		return []llm.Message{}
+		return []HistoryMessage{}
 	}
 	a, ok := s.mgr.Get(id)
 	if !ok {
-		return []llm.Message{}
+		return []HistoryMessage{}
 	}
-	msgs := a.Snapshot().Messages
+	snap := a.Snapshot()
+	msgs := snap.Messages
 	if limit <= 0 || limit > 80 {
 		limit = agentMessagePage
 	}
@@ -71,9 +79,13 @@ func (s *API) AgentMessagesBefore(id string, before, limit int) []llm.Message {
 		start = 0
 	}
 	if start >= end {
-		return []llm.Message{}
+		return []HistoryMessage{}
 	}
-	return append([]llm.Message(nil), msgs[start:end]...)
+	out := make([]HistoryMessage, 0, end-start)
+	for i, m := range msgs[start:end] {
+		out = append(out, HistoryMessage{Message: m, ViewIndex: start + i, Rev: snap.HistoryRev})
+	}
+	return out
 }
 
 // CreateAgent 新建一个 agent。

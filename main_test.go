@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1061,6 +1062,40 @@ func TestListAgentsKeepsHistoryOffTheWire(t *testing.T) {
 	}
 	if !strings.Contains(joined, "note-0") || !strings.Contains(joined, "note-4") {
 		t.Fatal("session store dropped history")
+	}
+}
+
+func TestHistoryPageWalksBackwardByIndex(t *testing.T) {
+	s := newTestAPI(t)
+	defer stopAll(t, s)
+	view := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a, ok := s.mgr.Get(view.ID)
+	if !ok {
+		t.Fatal("created agent missing")
+	}
+	for i := 0; i < 60; i++ {
+		a.AppendSystemMessage(fmt.Sprintf("n-%d", i))
+	}
+	tail := s.AgentMessages(view.ID, 40)
+	if len(tail) != 40 || tail[0].ViewIndex != 20 || tail[39].Content != "n-59" {
+		t.Fatalf("tail = %d start %d last %q", len(tail), tail[0].ViewIndex, tail[len(tail)-1].Content)
+	}
+	older := s.AgentMessagesBefore(view.ID, tail[0].ViewIndex, 40)
+	if len(older) != 20 || older[0].ViewIndex != 0 || older[19].ViewIndex != 19 {
+		t.Fatalf("older = %+v", older)
+	}
+	if older[len(older)-1].ViewIndex >= tail[0].ViewIndex {
+		t.Fatal("older page overlaps the tail")
+	}
+	if again := s.AgentMessagesBefore(view.ID, older[0].ViewIndex, 40); len(again) != 0 {
+		t.Fatalf("at the start got %d", len(again))
+	}
+	raw, err := json.Marshal(tail[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"viewIndex":20`) {
+		t.Fatalf("page json = %s", raw)
 	}
 }
 

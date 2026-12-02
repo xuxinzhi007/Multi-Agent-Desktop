@@ -17,7 +17,7 @@ import {
 } from '../mygo'
 import { toastInfo } from '../components/Toast'
 import { linkParents } from './agent-tree'
-import { bodyOf, sortAgentMessages, sortChannelMessages } from './message'
+import { bodyOf, historyRevOf, mergeOlderMessages, oldestViewIndex, sortAgentMessages, sortChannelMessages } from './message'
 import type { ToolCall } from '../components/Inspector'
 
 export type LLMConfig = Config
@@ -61,6 +61,10 @@ type State = {
   opened: string
   /** 哪些会话还有更早的历史没加载。为真时才显示「加载更早」。 */
   hasOlder: Record<string, boolean>
+  /** 打开会话时那一页的起始下标。比它更小的是翻出来看的旧对话，不进上下文条。 */
+  windowStart: Record<string, number>
+  /** 历史代际。压缩或撤回之后下标作废，整页换掉。 */
+  historyRev: Record<string, number>
   /** 已经乐观插入消息、但后端还没回执的 agent */
   pending: Record<string, boolean>
   /** 最近一次停止的原因与进度。「为什么停」必须能说清，不能只显示「已停止」。 */
@@ -95,6 +99,8 @@ const EMPTY: State = {
   tokenUsage: {},
   opened: '',
   hasOlder: {},
+  windowStart: {},
+  historyRev: {},
   pending: {},
   stops: {},
   approvals: [],
@@ -132,9 +138,12 @@ function shellAgent<T extends Agent>(a: T): T {
 
 export function useBackend() {
   const [state, setState] = useState<State>(EMPTY)
+  const stateRef = useRef(state)
+  stateRef.current = state
   const openedRef = useRef('')
   const pageGen = useRef(0)
   const localApprovalIds = useRef(new Set<string>())
+  const olderLock = useRef<Record<string, boolean>>({})
 
   useEffect(() => {
     let alive = true
@@ -1050,19 +1059,26 @@ export function useBackend() {
         const list = messages ?? []
         setState((s) => {
           if (s.opened !== id) return s
-          const more = list.length >= PAGE
           const cur = s.agents.find((a) => a.id === id)
           const curMsgs = cur?.messages ?? []
+          const rev = list.length > 0 ? historyRevOf(list[0]) : s.historyRev[id] ?? 0
+          const sameRev = s.historyRev[id] === undefined || s.historyRev[id] === rev
           const prefix =
+            sameRev &&
             curMsgs.length >= list.length &&
             list.every((m, i) => curMsgs[i]?.role === m.role && curMsgs[i]?.content === m.content)
-          const extra = curMsgs.filter(
-            (m) => m.role === 'user' && !list.some((x) => x.role === 'user' && x.content === m.content),
-          )
+          const extra = sameRev
+            ? curMsgs.filter(
+                (m) => m.role === 'user' && !list.some((x) => x.role === 'user' && x.content === m.content),
+              )
+            : []
           const next = sortAgentMessages(prefix ? curMsgs : [...list, ...extra])
+          const start = oldestViewIndex(prefix ? curMsgs : list)
           return {
             ...s,
-            hasOlder: { ...s.hasOlder, [id]: more },
+            hasOlder: { ...s.hasOlder, [id]: typeof start === 'number' && start > 0 },
+            historyRev: { ...s.historyRev, [id]: rev },
+            windowStart: typeof start === 'number' && !prefix ? { ...s.windowStart, [id]: start } : s.windowStart,
             agents: s.agents.map((a) =>
               a.id === id ? { ...a, messages: next, last: lastFrom(next) || a.last } : shellAgent(a),
             ),
@@ -1075,37 +1091,57 @@ export function useBackend() {
   /**
    * 往前再拉一页历史。
    *
-   * 后端只发最近 40 条，没有这个入口的话更早的对话永远看不到。
-   * before 用当前已有条数当绝对下标：后端按 messages[0, before) 取一页。
+   * before 用已加载消息里最小的 viewIndex。用条数会把同一段再拼一次。
+   * 请求不能放进 setState：StrictMode 会把更新函数跑两遍，点一次就出两份。
    */
   const loadOlder = useCallback((id: string) => {
-    setState((s) => {
-      const cur = s.agents.find((a) => a.id === id)
-      if (!cur || !s.hasOlder[id]) return s
-      const before = (cur.messages ?? []).length
-      API.agentMessagesBefore(id, before, PAGE)
-        .then((older) => {
-          if (!older?.length) {
-            setState((p) => ({ ...p, hasOlder: { ...p.hasOlder, [id]: false } }))
-            return
-          }
-          setState((p) => ({
+    if (!id || olderLock.current[id]) return
+    const cur = stateRef.current
+    const agent = cur.agents.find((a) => a.id === id)
+    const origin = oldestViewIndex(agent?.messages ?? [])
+    if (!agent || !cur.hasOlder[id] || origin === undefined || origin <= 0) {
+      setState((s) => ({ ...s, hasOlder: { ...s.hasOlder, [id]: false } }))
+      return
+    }
+    olderLock.current[id] = true
+    API.agentMessagesBefore(id, origin, PAGE)
+      .then((older) => {
+        const page = older ?? []
+        const rev = page.length > 0 ? historyRevOf(page[0]) : cur.historyRev[id] ?? 0
+        if (cur.historyRev[id] !== undefined && rev !== cur.historyRev[id]) {
+          return API.agentMessages(id, PAGE).then((tail) => {
+            const list = tail ?? []
+            const nextRev = list.length > 0 ? historyRevOf(list[0]) : rev
+            const start = oldestViewIndex(list)
+            setState((p) => ({
+              ...p,
+              hasOlder: { ...p.hasOlder, [id]: typeof start === 'number' && start > 0 },
+              historyRev: { ...p.historyRev, [id]: nextRev },
+              windowStart: typeof start === 'number' ? { ...p.windowStart, [id]: start } : p.windowStart,
+              agents: p.agents.map((a) =>
+                a.id === id ? { ...a, messages: sortAgentMessages(list), last: a.last || lastFrom(list) } : a,
+              ),
+            }))
+          })
+        }
+        setState((p) => {
+          const now = p.agents.find((a) => a.id === id)
+          const merged = sortAgentMessages(mergeOlderMessages(page, now?.messages ?? []))
+          const added = merged.length - (now?.messages?.length ?? 0)
+          const nextOrigin = oldestViewIndex(page)
+          return {
             ...p,
-            hasOlder: { ...p.hasOlder, [id]: older.length >= PAGE },
+            hasOlder: { ...p.hasOlder, [id]: added > 0 && typeof nextOrigin === 'number' && nextOrigin > 0 },
             agents: p.agents.map((a) =>
-              a.id === id
-                ? {
-                    ...a,
-                    messages: sortAgentMessages([...older, ...(a.messages ?? [])]),
-                    last: a.last || lastFrom(older),
-                  }
-                : a,
+              a.id === id ? { ...a, messages: merged, last: a.last || lastFrom(merged) } : a,
             ),
-          }))
+          }
         })
-        .catch(() => {})
-      return s
-    })
+      })
+      .catch(() => {})
+      .finally(() => {
+        olderLock.current[id] = false
+      })
   }, [])
 
   const parkAgents = useCallback(() => {

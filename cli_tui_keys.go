@@ -199,6 +199,12 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.layout()
 			return m, nil
 		}
+		if strings.TrimSpace(m.input.Value()) != "" {
+			m.input = m.input.Reset()
+			m.suggest = m.suggest.Close()
+			m.layout()
+			return m, nil
+		}
 	}
 	// 粘贴突发检测必须在 suggest 的 Enter 分支之前：否则粘贴内容里以 / 开头的行
 	// 会被当成斜杠命令直接执行。

@@ -450,6 +450,21 @@ export interface HistoryCursor {
   id?: string;
 }
 
+/**
+ * HistoryMessage 是翻页给界面的一条。ViewIndex 是它在会话里的绝对下标。
+ * 屏幕上往上翻只用这个下标，不把已加载条数再当成下标。
+ */
+export interface HistoryMessage {
+  role: string;
+  content: string;
+  blocks?: Block[];
+  toolCalls?: ToolCall[];
+  toolId?: string;
+  timestamp?: number;
+  reasoning?: string;
+  viewIndex: number;
+}
+
 export interface ImageFile {
   mime: string;
   data: string;
@@ -877,17 +892,16 @@ export const API = {
     return call("API.AgentCapabilities", agentID);
   },
   /** AgentMessages 返回这个会话最近的一页。磁盘上的历史不在这里截断。 */
-  agentMessages(id: string, limit: number): Promise<Message[]> {
+  agentMessages(id: string, limit: number): Promise<HistoryMessage[]> {
     return call("API.AgentMessages", id, limit);
   },
   /**
    * AgentMessagesBefore 返回 before 位置之前的一页，用于向上翻更多历史。
    *
-   * before 是绝对下标（不是倒数偏移），前端拿当前第一条的 index 传回来。
+   * before 是绝对下标，取当前已加载消息里最小的 viewIndex。
    * before < 0 表示要最新的一页。
-   * 只发 tail 时用户永远只能看到最近 40 条，更早的对话就永久看不到了。
    */
-  agentMessagesBefore(id: string, before: number, limit: number): Promise<Message[]> {
+  agentMessagesBefore(id: string, before: number, limit: number): Promise<HistoryMessage[]> {
     return call("API.AgentMessagesBefore", id, before, limit);
   },
   /** AgentPermission 返回这个会话的权限模式：ask / auto / full / readonly / plan。 */
@@ -1250,8 +1264,8 @@ export const API = {
     return call("API.PrivacyStatus");
   },
   /**
-   * ProjectInspect 读取 GoLand 导出的检查 HTML，压成检查页用的报告。
-   * path 为空时读 .inspect/goland.html，没有再看当前目录的 index.html。
+   * ProjectInspect 检查一个项目目录。path 为空时检查当前目录。
+   * 传一个 .html 时仍读取 GoLand 导出。
    */
   projectInspect(path: string): Promise<Report> {
     return call("API.ProjectInspect", path);

@@ -46,14 +46,18 @@ async function gatewayUp(): Promise<boolean> {
   }
 }
 
-async function localAgentCount(): Promise<number> {
+async function nativeOwnsGateway(): Promise<boolean> {
   const g = globalThis as { mygo?: { call?: (method: string) => Promise<unknown> } }
-  const list = await g.mygo?.call?.('API.ListAgents')
-  return Array.isArray(list) ? list.length : 0
+  const st = (await g.mygo?.call?.('API.GatewayStatus')) as {
+    gateway?: boolean
+    running?: boolean
+    listenError?: string
+  } | null
+  return !!st && st.gateway === true && st.running !== false && !st.listenError
 }
 
 // 浏览器没有宿主，直接连 8780。
-// 桌面窗口有宿主，但后开的进程自己没有会话；本进程名单是空的、执行端还在时，改用执行端的数据。
+// 桌面窗口后开时，本进程没有会话。只有本进程自己听着网关，才读本地数据。
 async function boot() {
   const host = await withTimeout(waitForHostRuntime(), 1500)
   if (!host) {
@@ -61,11 +65,10 @@ async function boot() {
     await installPreviewRuntime()
     return
   }
-  const remote = await withTimeout(gatewayUp(), 800)
-  const n = await withTimeout(localAgentCount(), 800)
-  const local = typeof n === 'number' ? n : 0
-  if (remote && local === 0) {
-    await withTimeout(installHttpRuntime({ force: true, quiet: true }), 2500)
+  const owns = await withTimeout(nativeOwnsGateway(), 2000)
+  if (owns === true) return
+  if (await withTimeout(gatewayUp(), 2000)) {
+    await withTimeout(installHttpRuntime({ force: true, quiet: true }), 3000)
   }
 }
 

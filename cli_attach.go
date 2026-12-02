@@ -9,9 +9,14 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/mattn/go-isatty"
 
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/llm"
@@ -23,8 +28,10 @@ var cliRemote *remoteRuntime
 // desktopRemote 为真时，后开的桌面窗口只接已有执行端，自己先不占会话库和网关。
 var desktopRemote bool
 
-// reclaimExecutor 在执行端已经退出时，让这个进程接过同一份会话。
-var reclaimExecutor func() bool
+var executorSpawn struct {
+	mu   sync.Mutex
+	last time.Time
+}
 
 func gatewayAddr() string {
 	if v := strings.TrimSpace(os.Getenv("MAD_GATEWAY_ADDR")); v != "" {
@@ -62,6 +69,69 @@ func gatewayAlive(base string) bool {
 		return false
 	}
 	return body.Gateway
+}
+
+// attachableUI 是桌面窗口或交互终端。一次性提问不走这里，它自己跑完就退出。
+func attachableUI(c cliArgs) bool {
+	if c.Executor || os.Getenv("MYGO_GENERATE") != "" {
+		return false
+	}
+	if !c.Headless {
+		return true
+	}
+	if c.oneShot() {
+		return false
+	}
+	if c.taskText() != "" && !isatty.IsTerminal(os.Stdin.Fd()) {
+		return false
+	}
+	return isatty.IsTerminal(os.Stdin.Fd())
+}
+
+// ensureDetachedExecutor 保证有一个不跟窗口、不跟终端一起退出的执行端。
+// 已经在听就什么都不做。拉起来的进程用新会话，父进程退出不会把它带走。
+func ensureDetachedExecutor() error {
+	if gatewayAlive(gatewayBase()) {
+		return nil
+	}
+	executorSpawn.mu.Lock()
+	defer executorSpawn.mu.Unlock()
+	if gatewayAlive(gatewayBase()) {
+		return nil
+	}
+	if !executorSpawn.last.IsZero() && time.Since(executorSpawn.last) < 15*time.Second {
+		return fmt.Errorf("执行端刚拉起过，先等一会儿")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	logPath := filepath.Join(mustDataDir(), "executor.log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	cmd := exec.Command(exe, "-executor")
+	cmd.Stdout = f
+	cmd.Stderr = f
+	detachProcess(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	executorSpawn.last = time.Now()
+	go func() { _ = cmd.Wait() }()
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if gatewayAlive(gatewayBase()) {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+	return fmt.Errorf("执行端没有在 %s 听上", gatewayAddr())
 }
 
 type remoteRuntime struct {
@@ -187,7 +257,7 @@ func (r *remoteRuntime) List(ctx context.Context) ([]AgentView, error) {
 // 就回来了，这个界面也再也接不上，只能退出重开。改一版源码、执行端
 // 重启一次，attach 着的终端就废一个，看着就像「一改就断」。
 //
-// 现在：连上过的一断就发一次 down，之后退避重试；重新连上发一次 up。
+// 连上的那一刻说「回来了」。流结束才说「又断了」，不把这两句叠在同一次返回里。
 func (r *remoteRuntime) stream(ctx context.Context, fn func(event string, data any)) {
 	if r == nil || fn == nil {
 		return
@@ -201,15 +271,7 @@ func (r *remoteRuntime) stream(ctx context.Context, fn func(event string, data a
 	connectedOnce := false // 连上过没有：首次就连不上别立刻报
 	fails := 0
 	for ctx.Err() == nil {
-		ok, err := r.streamOnce(ctx, fn)
-		if ctx.Err() != nil {
-			return
-		}
-		msg := "执行端的事件流断了"
-		if err != nil {
-			msg = err.Error()
-		}
-		if ok {
+		ok, err := r.streamOnce(ctx, fn, func() {
 			fails = 0
 			delay = minDelay
 			connectedOnce = true
@@ -218,7 +280,15 @@ func (r *remoteRuntime) stream(ctx context.Context, fn func(event string, data a
 				down = false
 				fn("runtime.up", map[string]any{})
 			}
-			// 连上过又断了：立刻说，不用等重试次数。
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		msg := "执行端的事件流断了"
+		if err != nil {
+			msg = err.Error()
+		}
+		if ok {
 			if !down {
 				down = true
 				r.down.Store(true)
@@ -226,11 +296,9 @@ func (r *remoteRuntime) stream(ctx context.Context, fn func(event string, data a
 			}
 		} else {
 			fails++
-			if !gatewayAlive(r.base) && reclaimExecutor != nil && reclaimExecutor() {
-				fn("runtime.local", map[string]any{})
-				return
+			if !gatewayAlive(r.base) {
+				_ = ensureDetachedExecutor()
 			}
-			// 连上过一次，或者连续失败三次，才认为真断了。
 			if !down && (connectedOnce || fails >= 3) {
 				down = true
 				r.down.Store(true)
@@ -252,7 +320,7 @@ func (r *remoteRuntime) stream(ctx context.Context, fn func(event string, data a
 }
 
 // streamOnce 接一次事件流。第一个返回值表示这次有没有真的连上（收到 200）。
-func (r *remoteRuntime) streamOnce(ctx context.Context, fn func(event string, data any)) (bool, error) {
+func (r *remoteRuntime) streamOnce(ctx context.Context, fn func(event string, data any), onConnect func()) (bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.base+"/api/events", nil)
 	if err != nil {
 		return false, err
@@ -266,6 +334,9 @@ func (r *remoteRuntime) streamOnce(ctx context.Context, fn func(event string, da
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return false, fmt.Errorf("%s", resp.Status)
+	}
+	if onConnect != nil {
+		onConnect()
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64*1024), 4<<20)

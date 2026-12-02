@@ -252,6 +252,7 @@ func (m *Manager) CompactSession(ctx context.Context, agentID, focus string) (Co
 		return res, errors.New("压缩期间会话有了新消息，这次没有替换历史，请再试一次")
 	}
 	a.Messages = compacted
+	a.HistoryRev++
 	a.CtxSummary, a.CtxCovered = "", 0
 	a.mu.Unlock()
 	if err := m.saveNow(); err != nil {
@@ -334,6 +335,7 @@ func (m *Manager) UndoLastTurn(agentID string) (int, error) {
 	}
 	removed := n - cut
 	a.Messages = append([]llm.Message(nil), a.Messages[:cut]...)
+	a.HistoryRev++
 	// 撤回撤到了摘要覆盖的范围里：摘要讲的事有一部分已经不在历史里了，不能再用。
 	if a.CtxCovered > cut {
 		a.CtxSummary, a.CtxCovered = "", 0

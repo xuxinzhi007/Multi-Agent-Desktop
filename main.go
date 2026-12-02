@@ -46,6 +46,9 @@ import (
 // runtimeAPI 是这次启动造出来的会话入口。终端接飞书时用它，不另做一套。
 var runtimeAPI *API
 
+// executorLock 把独立执行端独占住。界面进程不拿这把锁。
+var executorLock *feishu.Holder
+
 type API struct {
 	mgr        *agent.Manager
 	runner     *pty.Runner
@@ -1837,13 +1840,29 @@ func main() {
 	channels := channel.NewManager()
 	chMgr = channels
 
-	if cli.Headless && gatewayAlive(gatewayBase()) {
-		cliRemote = newRemoteRuntime(gatewayBase())
-		log.Printf("执行端已在 %s，终端只作界面，不再另起一套", gatewayAddr())
+	if cli.Executor {
+		if gatewayAlive(gatewayBase()) {
+			log.Printf("执行端已在 %s", gatewayAddr())
+			os.Exit(0)
+		}
+		holder, err := feishu.AcquireHub(filepath.Join(dataDir, "executor.lock"))
+		if err != nil {
+			log.Printf("执行端已经有了：%v", err)
+			os.Exit(0)
+		}
+		executorLock = holder
+	} else if attachableUI(cli) {
+		if err := ensureDetachedExecutor(); err != nil {
+			log.Printf("独立执行端没起来，这个进程暂时自己承担：%v", err)
+		}
 	}
-	if !cli.Headless && os.Getenv("MYGO_GENERATE") == "" && gatewayAlive(gatewayBase()) {
+	if cli.Headless && !cli.Executor && gatewayAlive(gatewayBase()) {
+		cliRemote = newRemoteRuntime(gatewayBase())
+		log.Printf("执行端在 %s，终端只作界面，退出不会停掉它", gatewayAddr())
+	}
+	if !cli.Headless && !cli.Executor && os.Getenv("MYGO_GENERATE") == "" && gatewayAlive(gatewayBase()) {
 		desktopRemote = true
-		log.Printf("执行端已在 %s，这个窗口只作界面，不再另起一套", gatewayAddr())
+		log.Printf("执行端在 %s，这个窗口只作界面，退出不会停掉它", gatewayAddr())
 	}
 	var img string
 	if cliRemote == nil && !desktopRemote {
@@ -1920,39 +1939,7 @@ func main() {
 	roster := &channelFeed{ch: channels, api: api}
 	mgr.SetChannels(roster)
 	cliSettings = settings
-	if cliRemote != nil || desktopRemote {
-		var bound bool
-		reclaimExecutor = func() bool {
-			if !bound && gatewayAlive(gatewayBase()) {
-				return false
-			}
-			if !bound {
-				if err := listenGateway(api, mgr, dataDir, &gwHost); err != nil {
-					return false
-				}
-				bound = true
-			}
-			if err := os.MkdirAll(dataDir, 0o755); err != nil {
-				return false
-			}
-			imgPath := filepath.Join(dataDir, "images")
-			_ = os.MkdirAll(imgPath, 0o755)
-			mgr.SetImageDir(imgPath)
-			mgr.SetObservDir(filepath.Join(dataDir, "observ"))
-			if err := mgr.SetStore(filepath.Join(dataDir, "agents.json")); err != nil {
-				log.Printf("takeover store: %v", err)
-				return false
-			}
-			mgr.RestorePermissions()
-			holdFeishuHub(api, dataDir, feishu.DefaultLockPath())
-			cliRemote = nil
-			desktopRemote = false
-			return true
-		}
-	}
-
-	// 谁先占住网关谁就是执行端。终端自己当执行端时也听 8780，
-	// 后开的桌面窗口只接这边，不再起第二套。
+	// 界面不接过会话。执行端退出后由 ensureDetachedExecutor 再拉起同一个独立进程。
 	if cli.Headless && cliRemote == nil {
 		_ = listenGateway(api, mgr, dataDir, &gwHost)
 	}
@@ -1975,6 +1962,15 @@ func main() {
 
 	if cli.Headless {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		if cli.Executor {
+			attachFeishuHub(api, dataDir)
+			api.syncFeishu()
+			log.Printf("执行端在 %s。关掉桌面或终端都不会停掉这里", gatewayAddr())
+			<-ctx.Done()
+			stop()
+			shutdownRuntime(api, mgr, gwHost.Load())
+			return
+		}
 		err := runCLI(ctx, settings, mgr, cli)
 		stop()
 		shutdownRuntime(api, mgr, gwHost.Load())
@@ -2039,10 +2035,11 @@ func watchExecutor() {
 		if gatewayAlive(gatewayBase()) {
 			continue
 		}
-		if reclaimExecutor != nil && reclaimExecutor() {
-			log.Printf("执行端已退出，这个窗口接上了同一份会话")
-			return
+		if err := ensureDetachedExecutor(); err != nil {
+			log.Printf("执行端还没回来：%v", err)
+			continue
 		}
+		log.Printf("执行端已重新拉起，这个窗口仍然只是界面")
 	}
 }
 

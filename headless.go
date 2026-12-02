@@ -39,6 +39,8 @@ func continueDesktop(headless bool, api *API) *mygo.Window {
 // 最常规的用法，不需要先"新建会话再选目录"。
 type cliArgs struct {
 	Headless bool
+	// Executor 是独立执行端：只听网关、管会话和飞书，不打开窗口，也不进终端。
+	Executor bool
 	Help     bool
 	AgentID  string
 	Dir      string
@@ -95,6 +97,9 @@ func parseCLIArgs(args []string) cliArgs {
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "-headless", "--headless":
+			c.Headless = true
+		case "-executor", "--executor":
+			c.Executor = true
 			c.Headless = true
 		case "-agent", "--agent":
 			if i+1 < len(args) {

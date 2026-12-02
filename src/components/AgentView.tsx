@@ -12,7 +12,7 @@ import { API, type AgentRuntimeRequest, type AgentView as Agent, type Channel, t
 import { runtimeBadge, runtimeStateOf, splitLines, type RuntimeKind } from '../lib/runtime'
 import { indexIncoming, peerCallsOf, toolTextById, type Caller, type PeerCall } from '../lib/agent-calls'
 import type { SessionError, ShellLog } from '../lib/useBackend'
-import { parseMessage } from '../lib/message'
+import { parseMessage, viewIndexOf } from '../lib/message'
 import { foldAssistantTranscript, groupShellLogs, type ShellGroup } from '../lib/transcriptPresent'
 import {
   agentTone,
@@ -38,6 +38,8 @@ type Props = {
   /** 还有更早的历史没加载。为真时在顶部显示「加载更早」。 */
   hasOlder?: boolean
   onLoadOlder?: () => void
+  /** 打开会话时那一页的起始下标。更早的只在屏幕上，不进窗口条。 */
+  windowStart?: number
   onShell: (command: string) => void
   /** 打开检查器的「改动」页：对话里的改动清单点击后跳到这里看 diff */
   onOpenChanges?: () => void
@@ -563,6 +565,11 @@ export default function AgentView(p: Props) {
   const turnLive = running || agent.status === 'queued' || agent.status === 'blocked' || !!p.streaming
   const hasDraft = !!input.trim() || (mode === 'chat' && images.length > 0)
   const rawMessages = p.agent.messages ?? []
+  const windowMessages = rawMessages.filter((m) => {
+    if (typeof p.windowStart !== 'number') return true
+    const i = viewIndexOf(m as { viewIndex?: number })
+    return i === undefined || i >= p.windowStart
+  })
   const visible = presentTranscript(rawMessages)
   const visibleMsgs = visible.map((row) => row.m)
   // 错误记的是出错时的原始条数。按同一套折叠规则数出可见气泡，红条跟在那一截后面。
@@ -659,7 +666,7 @@ export default function AgentView(p: Props) {
           <WorkDirChip agent={p.agent} onConfig={p.onConfig} />
         </div>
         <ContextMeter
-          messages={rawMessages}
+          messages={windowMessages}
           streaming={p.streaming}
           usage={p.tokenUsage}
           provider={p.agent.llm?.provider || p.connection?.provider || ''}
@@ -702,10 +709,11 @@ export default function AgentView(p: Props) {
         )}
 
         {p.hasOlder && p.onLoadOlder && (
-          <div style={{ display: 'flex', justifyContent: 'center', padding: 'var(--space-2) 0' }}>
-            <button className="c-btn c-btn--ghost c-btn--sm" onClick={p.onLoadOlder}>
-              加载更早的对话
+          <div className="c-history-more">
+            <button type="button" className="c-btn c-btn--ghost c-btn--sm" onClick={p.onLoadOlder}>
+              更早的对话
             </button>
+            <span>只在这里展开，不进入模型窗口</span>
           </div>
         )}
 
@@ -2208,21 +2216,21 @@ function ContextMeter({
   const ratio = meter.limit > 0 ? meter.used / meter.limit : 0
   const level = ratio >= 1 ? 'critical' : ratio >= 0.85 ? 'warning' : ratio >= 0.7 ? 'watch' : 'normal'
   const percent = Math.max(0, Math.round(ratio * 100))
-  const value = `上下文 ${meter.estimated ? '约 ' : ''}${formatTokens(meter.used)} / ${formatTokens(meter.limit)}`
+  const value = `窗口 ${meter.estimated ? '约 ' : ''}${formatTokens(meter.used)} / ${formatTokens(meter.limit)}`
   return (
     <div
       className={`c-context-meter c-context-meter--${level}`}
       data-level={level}
       role="meter"
-      aria-label="上下文占用"
+      aria-label="模型窗口占用"
       aria-valuemin={0}
       aria-valuemax={meter.limit}
       aria-valuenow={Math.min(meter.used, meter.limit)}
       aria-valuetext={`${value}，${percent}%`}
       title={
         meter.estimated
-          ? '模型还没返回用量，这是按文本粗估的上下文。消耗会在接口带回 token 后出现。'
-          : '上下文是最近一次请求装进窗口的量。消耗是累计输入加输出。85% 起提示接近窗口上限。'
+          ? '模型还没返回用量。这个数只估算当前窗口里的最近一页，往上翻出来的旧对话不算。'
+          : '这是最近一次请求装进模型窗口的量，不是屏幕上的全部对话。85% 起提示接近上限。'
       }
     >
       <span className="c-context-meter__value">{value}</span>

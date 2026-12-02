@@ -142,3 +142,19 @@ func TestEnsureCLIAgentFallbackModel(t *testing.T) {
 		t.Fatalf("expected fallback to ready qoder provider with default model, got %+v", eff)
 	}
 }
+
+func TestExecutorFlagStaysOutOfTheWindow(t *testing.T) {
+	got := parseCLI("multi-agent-desktop", []string{"-executor"})
+	if !got.Executor || !got.Headless {
+		t.Fatalf("flags = %+v", got)
+	}
+	if !attachableUI(cliArgs{}) {
+		t.Fatal("desktop should stay a client of the executor")
+	}
+	if attachableUI(got) {
+		t.Fatal("executor process must not attach to itself")
+	}
+	if attachableUI(cliArgs{Headless: true, Prompt: "hi"}) {
+		t.Fatal("one-shot should keep running in place when nothing else is up")
+	}
+}

@@ -85,8 +85,8 @@ export default function InspectPage() {
             <input
               value={path}
               onChange={(e) => setPath(e.target.value)}
-              placeholder=".inspect/goland.html"
-              aria-label="检查导出路径"
+              placeholder="项目目录，空着检查当前目录"
+              aria-label="项目目录"
               style={{
                 width: 220,
                 background: 'var(--bg-base)',
@@ -99,12 +99,12 @@ export default function InspectPage() {
               }}
             />
             <button className="c-btn c-btn--secondary" type="submit">
-              读取
+              检查
             </button>
           </form>
         }
       />
-      {loading && <p style={{ padding: 16, color: 'var(--text-tertiary)' }}>正在整理检查结果…</p>}
+      {loading && <p style={{ padding: 16, color: 'var(--text-tertiary)' }}>正在检查这个项目…</p>}
       {err && !rep && <EmptyState icon="⌕" title="还没有读到检查结果" hint={err} />}
       {rep && (
         <div style={{ flex: 1, minHeight: 0, display: 'grid', gridTemplateColumns: '240px 1fr 280px' }}>

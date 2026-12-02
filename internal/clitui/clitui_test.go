@@ -322,6 +322,24 @@ func TestBannerRenderWideAndNarrow(t *testing.T) {
 	}
 }
 
+func TestEditorClearsPasteAndMovesCursor(t *testing.T) {
+	th := DefaultTheme()
+	ed := NewEditor(40, th)
+	ed = ed.InsertText("第一行角色设定\n第二行\n第三行")
+	if !strings.Contains(ed.View(), "这段有 3 行") || !strings.Contains(ed.View(), "按 Esc 清掉") {
+		t.Fatalf("多行草稿应说明怎么清、怎么改：\n%s", ed.View())
+	}
+	ed = ed.Click(4, 2)
+	line, col := ed.buf.CursorPos()
+	if line != 1 || col < 0 {
+		t.Fatalf("点击应落到第二行，got line=%d col=%d", line, col)
+	}
+	ed, _ = ed.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	if ed.Value() != "" {
+		t.Fatalf("Ctrl+U 应清空整段粘贴，got %q", ed.Value())
+	}
+}
+
 func TestEditorInsertTextAndAtomicImageTagBackspace(t *testing.T) {
 	th := DefaultTheme()
 	ed := NewEditor(80, th)

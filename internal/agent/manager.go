@@ -40,8 +40,10 @@ type Agent struct {
 	Status    Status        `json:"status"`
 	CreatedAt int64         `json:"createdAt"`
 	Messages  []llm.Message `json:"messages"`
-	QueueLen  int           `json:"queueLen"` // 排队中的消息数
-	Backend   string        `json:"backend"`  // loop / mock。旧的 claude / codex 读入后按 loop 跑
+	// HistoryRev 在历史被整段换掉时加一。翻页用的绝对下标只在同一代里有效。
+	HistoryRev int    `json:"historyRev,omitempty"`
+	QueueLen   int    `json:"queueLen"` // 排队中的消息数
+	Backend    string `json:"backend"`  // loop / mock。旧的 claude / codex 读入后按 loop 跑
 	// Runtime 是执行体：""/native/loop 走进程内 loop，acp 走外部 ACP 进程。
 	// 不复用 Backend 表达：Backend 描述模型通道，Runtime 描述执行位置。
 	Runtime string     `json:"runtime,omitempty"`
@@ -1722,6 +1724,7 @@ func (a *Agent) Snapshot() *Agent {
 		Status:         a.Status,
 		CreatedAt:      a.CreatedAt,
 		Messages:       append([]llm.Message(nil), a.Messages...),
+		HistoryRev:     a.HistoryRev,
 		QueueLen:       a.QueueLen,
 		Backend:        a.Backend,
 		Runtime:        normalizeRuntime(a.Runtime),

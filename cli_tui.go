@@ -246,6 +246,7 @@ type cliModel struct {
 	liveWorkAt       int // 本轮思考/工具/流式回复这一簇的起点；插话插在它前面
 	width            int
 	height           int
+	inputTop         int
 	lastRenderW      int
 	busy             bool
 	turnStart        time.Time
@@ -922,7 +923,12 @@ func (m *cliModel) renderCell(c transcriptCell) string {
 		}
 		inner := max(8, m.width-4)
 		body := []string{label}
-		for _, ln := range strings.Split(visibleUserTranscript(c.raw), "\n") {
+		rawLines := strings.Split(visibleUserTranscript(c.raw), "\n")
+		folded := rawLines
+		if len(rawLines) > 10 {
+			folded = append(append([]string{}, rawLines[:4]...), fmt.Sprintf("后面还有 %d 行，先收起来了", len(rawLines)-4))
+		}
+		for _, ln := range folded {
 			for _, seg := range clitui.WrapPlain(ln, inner) {
 				body = append(body, segs(seg))
 			}
@@ -1477,6 +1483,7 @@ func (m *cliModel) layout() {
 		overlayH = max(0, maxBottom-inputH)
 	}
 	vpH := max(1, h-statusH-activityH-tabH-draftImgH-noticeH-inputH-overlayH)
+	m.inputTop = tabH + vpH + activityH + overlayH + draftImgH + noticeH
 	if m.lastRenderW != w || m.vp.ItemCount() != len(m.cells) {
 		m.rebuildViewport(false)
 	}
@@ -1491,6 +1498,18 @@ func (m *cliModel) viewportOriginY() int {
 		return 0
 	}
 	return strings.Count(bar, "\n") + 1
+}
+
+func (m *cliModel) clickInput(msg tea.MouseMsg) bool {
+	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return false
+	}
+	y := msg.Y - m.inputTop
+	if y < 0 || y >= m.input.Height() {
+		return false
+	}
+	m.input = m.input.Click(msg.X, y)
+	return true
 }
 
 func (m *cliModel) mouseInViewport(msg tea.MouseMsg) tea.MouseMsg {
@@ -1606,6 +1625,10 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.handleDraftAttachmentMouse(msg) {
+			return m, nil
+		}
+		if m.clickInput(msg) {
+			m.layout()
 			return m, nil
 		}
 		// 点击顶部会话标签直接切换（不用输命令）。
@@ -1861,11 +1884,7 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		m.phase = ""
 		m.finishLiveCells()
 		m.execDown = true
-		m.pushSystem("执行端断开了，正在自动重连（不另起一套）。")
-	case "runtime.local":
-		m.remote = nil
-		m.execDown = false
-		m.pushSystem("原来的执行端已退出，这台终端接上了同一份会话。")
+		m.pushSystem("执行端暂时连不上，正在重试。这个终端没有接手会话。")
 	case "runtime.up":
 		m.execDown = false
 		m.pushSystem("执行端回来了，接着说。")

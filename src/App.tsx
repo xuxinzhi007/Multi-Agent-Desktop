@@ -334,6 +334,7 @@ export default function App() {
           }}
           onStop={() => activeAgent && s.send('agent.stop', { id: activeAgent.id })}
           hasOlder={activeAgent ? !!s.hasOlder[activeAgent.id] : false}
+          windowStart={activeAgent ? s.windowStart[activeAgent.id] : undefined}
           onLoadOlder={() => activeAgent && s.loadOlder(activeAgent.id)}
           onShell={(command) =>
             s.send('shell.run', { agentId: activeAgent?.id ?? '', command })

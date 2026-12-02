@@ -16,9 +16,24 @@ type InspectSource struct {
 	Lines []string `json:"lines"`
 }
 
-// ProjectInspect 读取 GoLand 导出的检查 HTML，压成检查页用的报告。
-// path 为空时读 .inspect/goland.html，没有再看当前目录的 index.html。
+// ProjectInspect 检查一个项目目录。path 为空时检查当前目录。
+// 传一个 .html 时仍读取 GoLand 导出。
 func (s *API) ProjectInspect(path string) (inspect.Report, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return inspect.Report{}, err
+		}
+		return inspect.Scan(wd)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return inspect.Report{}, fmt.Errorf("没有找到 %s", path)
+	}
+	if st.IsDir() {
+		return inspect.Scan(path)
+	}
 	f, err := openInspectHTML(path)
 	if err != nil {
 		return inspect.Report{}, err

@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +27,61 @@ func TestGatewayAliveReadsStatus(t *testing.T) {
 	if !gatewayAlive(srv.URL) {
 		t.Fatal("status 里 gateway=true 时应视为执行端已在")
 	}
+}
+
+func TestRemoteStreamSaysUpWhileTheStreamIsOpen(t *testing.T) {
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n.Add(1) == 1 {
+			_, _ = io.WriteString(w, ": bye\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, ": stay\n\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	remote := newRemoteRuntime(srv.URL)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	var events []string
+	go remote.stream(ctx, func(event string, _ any) {
+		if event != "runtime.up" && event != "runtime.down" {
+			return
+		}
+		mu.Lock()
+		events = append(events, event)
+		up := 0
+		for _, e := range events {
+			if e == "runtime.up" {
+				up++
+			}
+		}
+		mu.Unlock()
+		if up > 0 {
+			cancel()
+		}
+	})
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		got := append([]string(nil), events...)
+		mu.Unlock()
+		if len(got) >= 2 && got[0] == "runtime.down" && got[1] == "runtime.up" {
+			return
+		}
+		if len(got) > 0 && got[0] == "runtime.up" {
+			t.Fatalf("还没断过就说回来了：%v", got)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("重连提示顺序不对：%v", events)
 }
 
 func TestRemotePromptUsesSameRPC(t *testing.T) {
