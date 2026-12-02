@@ -393,3 +393,25 @@ func TestVerifyRunsGoAndTSGroupsInParallel(t *testing.T) {
 		t.Fatalf("Go 与 TS 应并发，墙钟 %s 过长（串行约两倍）", elapsed)
 	}
 }
+
+func TestVerifyReportNamesTheLightTier(t *testing.T) {
+	text := renderVerifyReport(verifyReport{
+		Scope: "both", Status: "ok",
+		Commands: []verifyCommand{
+			{Kind: "go", Command: "go test -vet=off ./internal/tool/builtin", Status: "ok", DurationMS: 10, Preexisting: []string{"TestOld"}},
+			{Kind: "ts", Command: "npx tsc --noEmit", Status: "ok", DurationMS: 10},
+		},
+	})
+	if strings.Contains(text, "全部检查通过") {
+		t.Fatalf("不应再说全部通过：\n%s", text)
+	}
+	for _, want := range []string{"就这次改动声称完成", "go test -race", "go test ./...", "e2e", "干净的 HEAD", "TestOld"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("报告缺 %q：\n%s", want, text)
+		}
+	}
+	over := renderVerifyReport(verifyReport{Status: "ok", Override: true, Commands: []verifyCommand{{Kind: "go", Command: "go test ./...", Status: "ok"}}})
+	if strings.Contains(over, "没跑：") {
+		t.Fatalf("cmd 覆盖不应再列默认档没跑什么：\n%s", over)
+	}
+}

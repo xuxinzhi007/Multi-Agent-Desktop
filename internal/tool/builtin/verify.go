@@ -63,6 +63,7 @@ func (*Verify) Description() string {
 		"Failures are attributed: vet warnings in files you did not touch, and tests that also fail on a clean HEAD baseline " +
 		"(re-run in a temporary worktree), are reported as pre-existing and do not fail the verify; " +
 		"tests green on HEAD but red now are flagged as introduced by your change and must be fixed. " +
+		"A pass only covers the commands listed in the report. The report names what this tier did not run; do not call that a full-suite green. " +
 		"cmd: optional single build/test command overriding the default (go/npm/npx/pnpm/yarn/cargo/mvn/gradle/pytest/make prefixes only), restricted to the working directory; " +
 		"when set, only that command runs and the result states that the default suite was skipped. " +
 		"timeoutSec: default 180, upper bound 600."
@@ -92,7 +93,7 @@ type verifyInput struct {
 
 // verifyStep 是一条待执行的检查。Direct 非空时直 exec（不经 shell）；
 // 为空时 Command 是一段交给解释器的脚本。Check 标记 Go 默认步骤的种类
-//（build / vet / test），失败归因只对 vet 和 test 生效。
+// （build / vet / test），失败归因只对 vet 和 test 生效。
 type verifyStep struct {
 	Kind    string
 	Check   string
@@ -624,7 +625,11 @@ func renderVerifyReport(rep verifyReport) string {
 		switch vc.Status {
 		case "ok":
 			if len(vc.Preexisting) > 0 {
-				b.WriteString(fmt.Sprintf("exit %d，%dms — 仅存量问题（有证据与本次改动无关），不计失败：", vc.ExitCode, vc.DurationMS))
+				why := "告警都在这次没改的文件里"
+				if strings.HasPrefix(vc.Command, "go test") {
+					why = "基线复跑：这些测试在干净的 HEAD 上同样失败"
+				}
+				b.WriteString(fmt.Sprintf("exit %d，%dms — 仅存量问题，不计失败。%s：", vc.ExitCode, vc.DurationMS, why))
 				for _, l := range vc.Preexisting {
 					b.WriteString("\n  存量: " + l)
 				}
@@ -667,7 +672,10 @@ func renderVerifyReport(rep verifyReport) string {
 	}
 
 	if rep.Status == "ok" {
-		b.WriteString("\n全部检查通过，可以声称任务完成。")
+		b.WriteString("\n上面列出的检查通过，可以就这次改动声称完成。")
+		if note := defaultTierNote(rep); note != "" {
+			b.WriteString("\n" + note)
+		}
 		for _, vc := range rep.Commands {
 			if len(vc.Preexisting) > 0 {
 				b.WriteString("标注的存量问题与本次改动无关，不要顺手去修。")
@@ -678,6 +686,38 @@ func renderVerifyReport(rep verifyReport) string {
 		b.WriteString("\n检查未通过：修复上面的失败后重新调用 verify，通过前不要声称完成。")
 	}
 	return b.String()
+}
+
+// defaultTierNote 说明这次默认档没跑什么。cmd 覆盖已经另有一句，这里不再叠。
+func defaultTierNote(rep verifyReport) string {
+	if rep.Override {
+		return ""
+	}
+	var goTest, fullGoTest, ts bool
+	for _, c := range rep.Commands {
+		switch c.Kind {
+		case "go":
+			if strings.HasPrefix(c.Command, "go test") {
+				goTest = true
+				if strings.Contains(c.Command, "./...") {
+					fullGoTest = true
+				}
+			}
+		case "ts":
+			ts = true
+		}
+	}
+	var skip []string
+	if goTest && !fullGoTest {
+		skip = append(skip, "go test -race", "go test ./...")
+	}
+	if ts {
+		skip = append(skip, "带 -race 或 e2e 的 npm run verify")
+	}
+	if len(skip) == 0 {
+		return ""
+	}
+	return "没跑：" + strings.Join(skip, "、") + "。要这些用 npm run verify，或 verify 的 cmd。"
 }
 
 func verifyCommands(cmds []verifyCommand) []string {

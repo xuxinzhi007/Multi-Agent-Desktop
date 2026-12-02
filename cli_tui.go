@@ -777,6 +777,7 @@ func (m *cliModel) noteRemoteUser(content string) {
 	if content == "" {
 		return
 	}
+	m.finishLiveCells()
 	m.busy = true
 	if m.turnStart.IsZero() {
 		m.turnStart = time.Now()
@@ -784,7 +785,10 @@ func (m *cliModel) noteRemoteUser(content string) {
 	if m.phase == "" {
 		m.phase = "waiting"
 	}
-	m.insertConversationCells(transcriptCell{kind: cellUser, role: "你", raw: content, done: true})
+	// 网页上发来的一句是新的一轮，接在已经画出来的内容后面。
+	// 插到当前工具块前面的话，视口停在底部，这句就看不见。
+	m.appendWorkCell(transcriptCell{kind: cellUser, role: "你", raw: content, done: true})
+	m.liveWorkAt = len(m.cells)
 	m.rebuildViewport(true)
 }
 
@@ -3079,8 +3083,18 @@ func runTermUI(ctx context.Context, h *headlessIO, mgr *agent.Manager, agentID, 
 	m := newCLIModel(ctx, mgr, agentID, cwd, resume, wantModel...)
 	m.starter = starter
 	m.remote = cliRemote
-	if m.remote != nil {
-		m.pushSystem("已接到正在运行的执行端。输入进它的这一轮，这边不再另起一套。")
+	if m.remote != nil && m.agentID != "" {
+		m.pullRemoteTranscript(m.agentID)
+		if a, ok := m.mgr.Get(m.agentID); ok {
+			m.cells = nil
+			m.tools = nil
+			m.liveIdx = -1
+			m.thinkIdx = -1
+			m.lastAssistantIdx = -1
+			m.liveWorkAt = -1
+			m.syncAgentState(a, true)
+		}
+		m.pushSystem("已接到正在运行的执行端。这边看的是同一份会话。")
 	}
 	m.feishuSrc = h.feishu
 	m.feishuOffWhy = h.feishuOff
