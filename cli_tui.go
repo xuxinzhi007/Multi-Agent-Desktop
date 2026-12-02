@@ -745,6 +745,47 @@ func (m *cliModel) syncWorkCellView(idx int) {
 	m.vp = m.vp.AppendItem(m.renderCellCached(idx))
 }
 
+// echoesOpenUser 判断这条用户消息是不是界面上还没结束的那一句。
+// 同一句已经在末尾、后面还没有写完的回复，就是本地提交的回声，不能再加一行。
+func (m *cliModel) echoesOpenUser(content string) bool {
+	want := strings.TrimSpace(content)
+	if want == "" {
+		return true
+	}
+	for i := len(m.cells) - 1; i >= 0; i-- {
+		if m.cells[i].kind != cellUser {
+			continue
+		}
+		if strings.TrimSpace(m.cells[i].raw) != want {
+			return false
+		}
+		for j := i + 1; j < len(m.cells); j++ {
+			c := m.cells[j]
+			if c.kind == cellAssistant && c.done && strings.TrimSpace(c.raw) != "" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func (m *cliModel) noteRemoteUser(content string) {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return
+	}
+	m.busy = true
+	if m.turnStart.IsZero() {
+		m.turnStart = time.Now()
+	}
+	if m.phase == "" {
+		m.phase = "waiting"
+	}
+	m.insertConversationCells(transcriptCell{kind: cellUser, role: "你", raw: content, done: true})
+	m.rebuildViewport(true)
+}
+
 func (m *cliModel) acceptQueuedUser(content string) bool {
 	want := strings.TrimSpace(content)
 	if want == "" {
@@ -1852,11 +1893,21 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		case agent.Status:
 			st = string(v)
 		}
-		if st == string(agent.StatusIdle) || st == string(agent.StatusDone) || st == string(agent.StatusError) {
+		switch st {
+		case string(agent.StatusIdle), string(agent.StatusDone), string(agent.StatusError):
 			m.busy = false
 			m.phase = ""
 			m.prepHint = ""
 			m.finishLiveCells()
+		case string(agent.StatusRunning), string(agent.StatusQueued):
+			// 飞书进线不经过本地提交，不在这里记 busy 的话，
+			// 思考计时和转圈只在下一段正文到来时跳一下，看起来像卡住。
+			if !m.busy {
+				m.busy = true
+				if m.turnStart.IsZero() {
+					m.turnStart = time.Now()
+				}
+			}
 		}
 	case "agent.loop":
 		if mp, ok := msg.data.(map[string]any); ok {
@@ -1973,7 +2024,14 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		if v.Message.Role == "user" {
 			if m.acceptQueuedUser(v.Message.Content) {
 				m.rebuildViewport(false)
+				return
 			}
+			// 本地提交时界面已经画过这一行，事件只是回声。
+			// 飞书进线没有那一行，不补上的话这一轮的工具和回复会悬在半空。
+			if m.echoesOpenUser(v.Message.Content) {
+				return
+			}
+			m.noteRemoteUser(v.Message.Content)
 			return
 		}
 		if v.Message.Role != "assistant" {

@@ -169,3 +169,55 @@ func TestTrimCellsKeepsRunningCell(t *testing.T) {
 	}
 	_ = lastIdx
 }
+
+func userCells(m *cliModel, text string) int {
+	n := 0
+	for _, c := range m.cells {
+		if c.kind == cellUser && strings.TrimSpace(c.raw) == text {
+			n++
+		}
+	}
+	return n
+}
+
+// 飞书进线的原话不经过本地输入框。事件到了就要画进行，不能只写进磁盘。
+func TestFeishuUserLineShowsWhileWatching(t *testing.T) {
+	m := newFeishuTestModel(t)
+	text := "工具上没有进行提升吗"
+	m.onEvent(cliMsg{
+		event: "agent.message",
+		data: map[string]any{
+			"id":      m.agentID,
+			"message": llm.Message{Role: "user", Content: text},
+		},
+	})
+	if userCells(m, text) != 1 {
+		t.Fatalf("飞书原话应出现一次，实际 %d", userCells(m, text))
+	}
+	if !m.busy {
+		t.Fatal("飞书进线后这一轮应算在进行中")
+	}
+
+	m.onEvent(cliMsg{
+		event: "agent.message",
+		data: map[string]any{
+			"id":      m.agentID,
+			"message": llm.Message{Role: "user", Content: text},
+		},
+	})
+	if userCells(m, text) != 1 {
+		t.Fatalf("同一轮的回声不能再加一行，实际 %d", userCells(m, text))
+	}
+
+	m.cells = append(m.cells, transcriptCell{kind: cellAssistant, raw: "测完了", done: true})
+	m.onEvent(cliMsg{
+		event: "agent.message",
+		data: map[string]any{
+			"id":      m.agentID,
+			"message": llm.Message{Role: "user", Content: text},
+		},
+	})
+	if userCells(m, text) != 2 {
+		t.Fatalf("上一轮已经答完，同样的话应再记一行，实际 %d", userCells(m, text))
+	}
+}
