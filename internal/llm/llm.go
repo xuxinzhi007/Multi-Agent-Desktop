@@ -102,23 +102,64 @@ const StreamTimeout = 120 * time.Second
 // 它的协议是 /api/v3/chat/completions，不是 /v1，所以路径单独拼。
 const DefaultDoubaoBaseURL = "https://ark.cn-beijing.volces.com/api/v3"
 
-// dropStaleReasoning 去掉上一轮用户消息之前的思考全文。
+// reasoningLive 标出每条消息的 reasoning 会不会真的发往上游。
 //
-// 同一轮里「助手发起工具调用 → 工具结果」仍要带回 reasoning_content，
-// 否则思考模型会拒收。更早轮次的思考只增加预填充，不参与这一轮。
-func dropStaleReasoning(msgs []Message) []Message {
-	lastUser := -1
+// 这是「历史思考链算不算上下文」的唯一一份规矩：发请求时按它清空
+// （dropStaleReasoning），压缩算预算时也按它计数（estLive）。两处必须用
+// 同一个判断，否则窗口占用率就是虚的——把根本不上行的思考链计进预算，
+// 压缩会提前触发，而压缩一次就把服务端的会话前缀缓存整段打掉，那一轮
+// 按 miss 全额计费。占位是假的大，钱是真花的。
+//
+// 只留最后一条 assistant：
+//
+// 一次 run 里用户只说一句，后面是几十次「助手→工具」的循环。按「上一条
+// user 之后全留」的口径，这几十轮的思考都会被当成「还在这一轮」而每轮
+// 重发一遍，实测能占到整个窗口的三成。它们对应的文件早就读完了、命令
+// 早跑完了，tool_calls 和工具结果都还在消息里，事实链没断，缺的只是
+// 「当时怎么想的」。
+//
+// DeepSeek 文档（Thinking Mode）说带 tools 时历史 reasoning [should] 回传，
+// 用词是 should 不是 must，不回传不会 400；不带 tools 时则明确会被忽略。
+// 而它拼进上下文就意味着每轮按输入计费——这里省的是真钱。
+func reasoningLive(msgs []Message) []bool {
+	lastUser, lastAssistant := -1, -1
 	for i := range msgs {
-		if msgs[i].Role == "user" {
+		switch msgs[i].Role {
+		case "user":
 			lastUser = i
+		case "assistant":
+			lastAssistant = i
 		}
 	}
-	if lastUser < 0 {
+	live := make([]bool, len(msgs))
+	// 只保留「最后一条 user 之后」的那一条 assistant：那才是这次请求在接着的
+	// 那一轮。若它反而在最后一条 user 之前，说明新问题已经提出来了，
+	// 上一轮的思考就是纯历史，不该再发。
+	if lastAssistant > lastUser {
+		live[lastAssistant] = true
+	}
+	return live
+}
+
+// dropStaleReasoning 去掉除最后一条之外所有 assistant 的思考全文。
+//
+// 留下的那一条是这次请求要接续的：它若带 tool_calls，紧跟着的 tool 结果
+// 需要 reasoning_content 才接得上。
+func dropStaleReasoning(msgs []Message) []Message {
+	live := reasoningLive(msgs)
+	changed := false
+	for i := range msgs {
+		if !live[i] && msgs[i].Reasoning != "" {
+			changed = true
+			break
+		}
+	}
+	if !changed {
 		return msgs
 	}
 	out := append([]Message(nil), msgs...)
-	for i := 0; i < lastUser; i++ {
-		if out[i].Role == "assistant" {
+	for i := range out {
+		if !live[i] {
 			out[i].Reasoning = ""
 		}
 	}

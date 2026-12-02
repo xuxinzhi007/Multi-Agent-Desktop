@@ -112,10 +112,15 @@ func Compact(msgs []Message, budget int) []Message {
 // CompactWith 同 Compact，但允许用真摘要替代本地截断。
 // previous 是上一轮的摘要，交给 summarizer 做迭代上下文。
 func CompactWith(msgs []Message, budget int, summarize Summarizer, previous string) []Message {
-	if budget <= 0 || estMessages(msgs) <= budget {
+	live := reasoningLive(msgs)
+	if budget <= 0 || estLive(msgs, live) <= budget {
 		return msgs
 	}
 	systems, rest := splitLeadingSystem(msgs)
+	off := len(msgs) - len(rest)
+	if off < 0 || off > len(live) {
+		off = 0
+	}
 	sysCost := estMessages(systems)
 	reserve := 128
 	if sysCost > budget-reserve {
@@ -132,16 +137,17 @@ func CompactWith(msgs []Message, budget int, summarize Summarizer, previous stri
 	}
 	tailBudget := remain - summaryBudget
 	groups := groupTurns(rest)
+	masks := groupMasks(groups, live[off:])
 	start := len(groups)
 	used := 0
 	for i := len(groups) - 1; i >= 0; i-- {
-		cost := estMessages(groups[i])
+		cost := estLive(groups[i], masks[i])
 		if used+cost > tailBudget && start != len(groups) {
 			break
 		}
 		if used+cost > tailBudget {
-			groups[i] = fitMessages(groups[i], tailBudget)
-			used += estMessages(groups[i])
+			groups[i] = fitMessagesLive(groups[i], masks[i], tailBudget)
+			used += estLive(groups[i], masks[i])
 			start = i
 			break
 		}
@@ -179,10 +185,11 @@ func TailStart(msgs []Message, tailBudget int) int {
 	if len(groups) <= 1 {
 		return 0
 	}
+	masks := groupMasks(groups, reasoningLive(msgs))
 	start := len(groups)
 	used := 0
 	for i := len(groups) - 1; i >= 0; i-- {
-		cost := estMessages(groups[i])
+		cost := estLive(groups[i], masks[i])
 		if start != len(groups) && used+cost > tailBudget {
 			break
 		}
@@ -273,7 +280,14 @@ func groupTurns(msgs []Message) [][]Message {
 }
 
 func fitMessages(msgs []Message, max int) []Message {
-	if max <= 0 || estMessages(msgs) <= max {
+	return fitMessagesLive(msgs, reasoningLive(msgs), max)
+}
+
+// fitMessagesLive 同上，但按调用方给的掩码决定 reasoning 要不要裁。
+// 不上行的 reasoning 一律不动：裁它一个 token 也省不下来，只會把界面上
+// 还能翻到的历史思考弄丢。
+func fitMessagesLive(msgs []Message, live []bool, max int) []Message {
+	if max <= 0 || estLive(msgs, live) <= max {
 		return msgs
 	}
 	out := append([]Message{}, msgs...)
@@ -283,7 +297,24 @@ func fitMessages(msgs []Message, max int) []Message {
 	}
 	for i := range out {
 		out[i].Content = clipToTokens(out[i].Content, each)
-		out[i].Reasoning = clipToTokens(out[i].Reasoning, each/4)
+		if i < len(live) && live[i] {
+			out[i].Reasoning = clipToTokens(out[i].Reasoning, each/4)
+		}
+	}
+	return out
+}
+
+// groupMasks 把整段历史的 reasoning 掩码按 groupTurns 的分组切开。
+// 切片不够长时对应位置留 nil，estLive 会退回「不计 reasoning」：
+// 宁可少算一点，也不能凭空多算出一批不存在的占用。
+func groupMasks(groups [][]Message, live []bool) [][]bool {
+	out := make([][]bool, len(groups))
+	k := 0
+	for i, g := range groups {
+		if k+len(g) <= len(live) {
+			out[i] = live[k : k+len(g)]
+		}
+		k += len(g)
 	}
 	return out
 }
@@ -347,9 +378,21 @@ func clipToTokens(s string, max int) string {
 }
 
 func estMessages(msgs []Message) int {
+	return estLive(msgs, reasoningLive(msgs))
+}
+
+// estLive 同 estMessages，但由调用方给出 reasoning 存活掩码。
+//
+// 为什么需要掩码而不是每段自己重算：CompactWith 是分组估算的，一组切出来
+// 常常没有 user 消息，自己算出来的掩码会是「全部保留」，和整段历史的真实
+// 口径对不上。整段算一次、按组切片，才是同一个数。
+func estLive(msgs []Message, live []bool) int {
 	n := 0
-	for _, m := range msgs {
-		n += 4 + EstTokens(m.Content) + EstTokens(m.Reasoning)
+	for i, m := range msgs {
+		n += 4 + EstTokens(m.Content)
+		if i < len(live) && live[i] {
+			n += EstTokens(m.Reasoning)
+		}
 		for _, b := range m.Blocks {
 			if b.ID != "" || len(b.Data) > 0 {
 				n += 800
