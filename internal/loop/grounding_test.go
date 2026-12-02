@@ -81,6 +81,26 @@ func TestZeroToolEmpiricalHallucinationIsIntercepted(t *testing.T) {
 	}
 }
 
+func TestCitedLineMustAppearInToolOutput(t *testing.T) {
+	readTool := &stubReadTool{}
+	reg := tool.NewRegistry()
+	reg.Register(readTool)
+	m := &scriptedModel{turns: []llm.Turn{
+		{Text: "证据在 grep.go 第 203 行。"},
+		{Text: "读过之后，这里没有那一行。"},
+	}}
+	r, _ := newRunner(m, reg)
+	st := r.Run(context.Background(), &State{
+		Messages: []llm.Message{{Role: "user", Content: "这一行在哪"}},
+	})
+	if st.Phase != PhaseDone {
+		t.Fatalf("phase = %s, reason = %s", st.Phase, st.StopReason)
+	}
+	if strings.Contains(st.FinalText, "第 203 行") {
+		t.Fatalf("对不上的行号不该成为最终回答：%q", st.FinalText)
+	}
+}
+
 func TestDirtyCodeEditRequiresVerifyBeforeDone(t *testing.T) {
 	v := &scriptedVerify{red: 0}
 	reg := tool.NewRegistry()

@@ -167,6 +167,28 @@ func TestCLIOpeningShowsSavedModelWithoutSession(t *testing.T) {
 	}
 }
 
+func TestCLIStatusUsesTheSessionModel(t *testing.T) {
+	cwd := testWorkDir(t)
+	saved := llm.Config{Provider: "qoder", APIKey: "sk-test", Model: "DeepSeek-V4-Flash"}
+	mgr := agent.NewManager(saved, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	mgr.SetProviders([]llm.Config{saved})
+	a := mgr.Create("critic", "The Critic", "r")
+	if err := mgr.SetAgentLLM(a.ID, llm.Config{Provider: "qoder", Model: "GLM-5.3-Flash"}); err != nil {
+		t.Fatal(err)
+	}
+	m := newCLIModel(context.Background(), mgr, a.ID, cwd, false)
+	if got := m.sessionView().ModelLabel; got != "qoder/GLM-5.3-Flash" {
+		t.Fatalf("状态栏数据应是这个会话的模型，got %q", got)
+	}
+
+	blank := mgr.Create("empty", "空的", "r")
+	m.agentID = blank.ID
+	if got := m.sessionView().ModelLabel; got != "未选模型" {
+		t.Fatalf("会话没选模型时不该拿全局默认顶上，got %q", got)
+	}
+}
+
 func TestCLIOpeningWithoutProvidersShowsNoModel(t *testing.T) {
 	cwd := testWorkDir(t)
 	mgr := agent.NewManager(llm.Config{}, func(string, any) {})

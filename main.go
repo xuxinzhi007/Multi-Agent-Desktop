@@ -2203,6 +2203,59 @@ func (k *knowledgeProvider) SaveNote(title, body string, tags []string) (map[str
 	return noteToMap(saved), nil
 }
 
+func (k *knowledgeProvider) UpdateNote(edit agent.NoteEdit) (map[string]any, error) {
+	if k == nil || k.store == nil {
+		return nil, fmt.Errorf("知识库未初始化")
+	}
+	id := strings.TrimSpace(edit.ID)
+	if id == "" {
+		return nil, fmt.Errorf("缺少笔记 id")
+	}
+	var found knowledge.Note
+	ok := false
+	for _, n := range k.store.Query(knowledge.Query{}) {
+		if n.ID == id {
+			found = n
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		return nil, fmt.Errorf("没有这条笔记")
+	}
+	if edit.SetTitle {
+		found.Title = strings.TrimSpace(edit.Title)
+	}
+	if edit.SetBody {
+		found.Body = strings.TrimSpace(edit.Body)
+	}
+	if edit.SetTags {
+		found.Tags = edit.Tags
+	}
+	if strings.TrimSpace(found.Title) == "" || strings.TrimSpace(found.Body) == "" {
+		return nil, fmt.Errorf("标题和正文不能空")
+	}
+	saved, err := k.store.Upsert(found)
+	if err != nil {
+		return nil, err
+	}
+	return noteToMap(saved), nil
+}
+
+func (k *knowledgeProvider) DeleteNote(id string) error {
+	if k == nil || k.store == nil {
+		return fmt.Errorf("知识库未初始化")
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("缺少笔记 id")
+	}
+	if !k.store.Delete(id) {
+		return fmt.Errorf("没有这条笔记")
+	}
+	return nil
+}
+
 func (k *knowledgeProvider) ListNotes() []map[string]any {
 	if k == nil || k.store == nil {
 		return nil

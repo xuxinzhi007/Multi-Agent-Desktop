@@ -237,6 +237,9 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 	}
 	reg.Register(&listNotesTool{m: m, agentID: a.ID})
 	reg.Register(&saveNoteTool{m: m, agentID: a.ID})
+	reg.Register(&updateNoteTool{m: m, agentID: a.ID})
+	reg.Register(&deleteNoteTool{m: m, agentID: a.ID})
+	reg.Register(&attachNoteTool{m: m, agentID: a.ID})
 	reg.Register(&setProfileTool{m: m, id: a.ID})
 	reg.Register(&deleteAgentTool{m: m, id: a.ID})
 	if mem := m.Memory(); mem != nil {
@@ -742,7 +745,7 @@ func loopSystemPromptStatic(who identity) string {
 		"只有真试过并拿到错误（DNS 失败、连接被拒、超时）才能说访问不了。不要说环境离线。",
 		"bash / 写文件可能要等用户批准。等不到批准不等于没这个能力，说「这一步需要你点允许」就行。",
 		"这一轮上下文有限。更早的对话已被压缩成摘要；细节在摘要、仍保留的原文和工作区文件里。不要把知识库或会话日志当成被压缩掉的对话。",
-		"只有用户挂到本会话上的笔记才会出现在提示里。需要已挂笔记的正文时再用 list_notes，不要把知识库当作以前的结论或恢复的聊天记录。",
+		"笔记不会自动进入提示。save_note 只入库；要下一轮带上，用 attach_note。改一条用 update_note，删一条用 delete_note。list_notes 的结果里有 id。不要把知识库当作以前的结论或恢复的聊天记录。",
 		"memory_search 检索的是会话日志，不是长期记忆或以前的结论；默认只查当前会话，要查其它会话需显式指定。命中只是当时的记录，不要用它还原被压缩掉的对话。",
 	}
 	return strings.Join(lines, "\n")

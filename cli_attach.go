@@ -429,6 +429,31 @@ func (m *cliModel) absorbRemote(event string, data any) {
 	case "agent.status":
 		st, _ := mp["status"].(string)
 		m.mgr.NoteRemoteStatus(id, st)
+	case "agent.config":
+		raw, err := json.Marshal(mp)
+		if err != nil || id == "" {
+			return
+		}
+		var parsed struct {
+			Name     string      `json:"name"`
+			Role     string      `json:"role"`
+			Status   string      `json:"status"`
+			WorkDir  string      `json:"workDir"`
+			ParentID string      `json:"parentId"`
+			LLM      *llm.Config `json:"llm"`
+			LLMCfg   *llm.Config `json:"llmCfg"`
+		}
+		if json.Unmarshal(raw, &parsed) != nil {
+			return
+		}
+		cfg := parsed.LLM
+		if cfg == nil {
+			cfg = parsed.LLMCfg
+		}
+		m.mgr.AdoptRemote(agent.RemoteSession{
+			ID: id, Name: parsed.Name, Role: parsed.Role, Status: agent.Status(parsed.Status),
+			WorkDir: parsed.WorkDir, ParentID: parsed.ParentID, LLM: cfg,
+		})
 	case "agent.message":
 		msg, ok := mp["message"].(map[string]any)
 		if !ok || id == "" {

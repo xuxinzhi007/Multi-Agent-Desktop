@@ -118,6 +118,37 @@ type spawnReport struct {
 
 // clipWithSpill 超出上限时把全文写进观察目录，并在截断处给出路径。
 // 落盘失败就退回单纯截断——少一个路径，不能因为写文件失败把回传也弄丢。
+func withToolExcerpts(msgs []llm.Message, final string) string {
+	var b strings.Builder
+	n := 0
+	for _, msg := range msgs {
+		if msg.Role != "tool" {
+			continue
+		}
+		body := strings.TrimSpace(msg.Content)
+		if body == "" {
+			continue
+		}
+		if n == 4 {
+			break
+		}
+		n++
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(clipResult(body, 400))
+	}
+	text := strings.TrimSpace(final)
+	if n == 0 {
+		return text
+	}
+	ex := "工具原文：\n" + b.String()
+	if text == "" {
+		return ex
+	}
+	return ex + "\n" + text
+}
+
 func clipWithSpill(observDir, childID, body string, limit int) string {
 	if len([]rune(body)) <= limit {
 		return body
@@ -1342,15 +1373,15 @@ func (m *Manager) runTransientLoop(ctx context.Context, parent *Agent, batchID s
 	})
 	switch out.Phase {
 	case loop.PhaseDone:
-		return strings.TrimSpace(out.FinalText), nil
+		return withToolExcerpts(out.Messages, out.FinalText), nil
 	case loop.PhaseStopped:
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		return strings.TrimSpace(out.FinalText), errors.New(out.StopReason)
+		return withToolExcerpts(out.Messages, out.FinalText), errors.New(out.StopReason)
 	case loop.PhaseBudget:
-		return strings.TrimSpace(out.FinalText), fmt.Errorf("预算用尽：%s", out.StopReason)
+		return withToolExcerpts(out.Messages, out.FinalText), fmt.Errorf("预算用尽：%s", out.StopReason)
 	default:
-		return strings.TrimSpace(out.FinalText), fmt.Errorf("%s", out.StopReason)
+		return withToolExcerpts(out.Messages, out.FinalText), fmt.Errorf("%s", out.StopReason)
 	}
 }

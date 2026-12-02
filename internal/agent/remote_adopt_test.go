@@ -32,6 +32,14 @@ func TestAdoptRemoteDoesNotStartASecondBrain(t *testing.T) {
 	if a.Snapshot().Status != StatusIdle {
 		t.Fatalf("状态应跟着执行端走：%s", a.Snapshot().Status)
 	}
+	m.AdoptRemote(RemoteSession{
+		ID:   "agent-remote",
+		Name: "小新",
+		LLM:  &llm.Config{Provider: "qoder", Model: "GLM-5.3-Flash"},
+	})
+	if got := a.EffectiveLLM(m); got.Provider != "qoder" || got.Model != "GLM-5.3-Flash" {
+		t.Fatalf("后到的模型应写进已有快照：%+v", got)
+	}
 	m.AppendRemoteMessage("agent-remote", llm.Message{Role: "assistant", Content: "答完了"})
 	msgs := a.Snapshot().Messages
 	if len(msgs) != 2 || msgs[1].Content != "答完了" {

@@ -37,10 +37,10 @@ type Agent struct {
 	Name string `json:"name"`
 	// Role 是给人看的简介（侧栏里那一行）。Persona 单独存模型指令后，
 	// 系统提示不再把 Role 当职责注入；Persona 空时回落 Role，旧存档语义不变。
-	Role    string `json:"role"`
+	Role string `json:"role"`
 	// Persona 是给模型的系统指令（"你是X，职责Y"）。空表示没单独设过。
 	// 由 set_profile / create_agent 的 persona 参数写入，与 Role 解耦。
-	Persona string `json:"persona,omitempty"`
+	Persona   string        `json:"persona,omitempty"`
 	Color     string        `json:"color"`
 	Status    Status        `json:"status"`
 	CreatedAt int64         `json:"createdAt"`
@@ -141,8 +141,20 @@ type KnowledgeProvider interface {
 
 // NoteBook 是可选的知识库写入面。实现它的存储会让 save_note 写进正在运行的进程，
 // 界面才能收到更新。直接改 JSONL 文件只会落在磁盘上，页面仍是旧的。
+type NoteEdit struct {
+	ID       string
+	Title    string
+	Body     string
+	Tags     []string
+	SetTitle bool
+	SetBody  bool
+	SetTags  bool
+}
+
 type NoteBook interface {
 	SaveNote(title, body string, tags []string) (map[string]any, error)
+	UpdateNote(edit NoteEdit) (map[string]any, error)
+	DeleteNote(id string) error
 	ListNotes() []map[string]any
 }
 
@@ -577,7 +589,28 @@ func (m *Manager) AdoptRemote(s RemoteSession) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.agents[s.ID]; ok {
+	if a, ok := m.agents[s.ID]; ok {
+		a.mu.Lock()
+		if s.Name != "" {
+			a.Name = s.Name
+		}
+		if s.Role != "" {
+			a.Role = s.Role
+		}
+		if s.Status != "" {
+			a.Status = s.Status
+		}
+		if s.WorkDir != "" {
+			a.WorkDir = s.WorkDir
+		}
+		if s.ParentID != "" {
+			a.ParentID = s.ParentID
+		}
+		if s.LLM != nil && s.LLM.Provider != "" {
+			cfg := *s.LLM
+			a.LLMCfg = &cfg
+		}
+		a.mu.Unlock()
 		return
 	}
 	a := &Agent{

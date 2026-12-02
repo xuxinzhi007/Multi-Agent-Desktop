@@ -313,6 +313,8 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 	toolsInvokedThisRun := 0
 	dirtyCodeEdit := false
 	nudgedUngrounded := false
+	nudgedCite := false
+	var evidence strings.Builder
 	// 输出截断连续重试次数（对齐 pi 的 length 恢复）：超上限才停。
 	truncRetries := 0
 
@@ -489,6 +491,22 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 				r.checkpoint(runCtx, st)
 				continue
 			}
+			if !nudgedCite {
+				if miss := ungroundedCitations(turn.Text, evidence.String()); len(miss) > 0 {
+					nudgedCite = true
+					if n := len(st.Messages); n > 0 && st.Messages[n-1].Role == "assistant" {
+						st.Messages[n-1].Content = "（引用对不上本轮读到的原文，先改完再回答。）"
+					}
+					st.Messages = append(st.Messages, llm.Message{
+						Role: "system",
+						Content: "[引用对不上] 下面这些不在本轮工具输出里，不能当成代码或报错写进回答：" + strings.Join(miss, "；") +
+							"。请再 read_file / grep 那几行，按读到的原文改；或者删掉这句引用。没有读到的行号和函数体不要写。",
+						Timestamp: time.Now().Unix(),
+					})
+					r.checkpoint(runCtx, st)
+					continue
+				}
+			}
 			if dirtyCodeEdit && r.Tools != nil && r.Tools.Has("verify") {
 				missingVerifyNudge++
 				st.Messages = append(st.Messages, llm.Message{
@@ -564,6 +582,10 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			}
 			res := outcomes[i].res
 			toolsInvokedThisRun++
+			evidence.Write(c.Input)
+			evidence.WriteByte('\n')
+			evidence.WriteString(res.Content)
+			evidence.WriteByte('\n')
 			if res.Status == tool.StatusOK || res.Status == tool.StatusTruncated {
 				anySuccess = true
 				if isCodeWriteCall(c, res) || res.Meta.WroteCode {
