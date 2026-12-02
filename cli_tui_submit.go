@@ -3,7 +3,6 @@ package main
 // cli_tui_submit.go 处理任务提交和运行中插入说明。
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
@@ -92,13 +91,11 @@ func (m *cliModel) submitPrompt(display, line string) (tea.Model, tea.Cmd) {
 	mgr := m.mgr
 	ctx := m.ctx
 	if m.remote != nil {
-		if len(blocks) > 0 {
-			return m, func() tea.Msg {
-				return cliTurnDone{err: fmt.Errorf("执行端在另一边，图片请在那一边发")}
-			}
-		}
+		// 图和字走同一条 RPC：图编成 ImageIn 塞进 PromptRequest.Images。
+		// 尺寸/格式不对时由执行端的 llm.Accept 报原文，不在终端自己编。
+		imgs := imageInputs(blocks)
 		return m, func() tea.Msg {
-			if err := m.remote.Prompt(ctx, id, promptText); err != nil {
+			if err := m.remote.Prompt(ctx, id, promptText, imgs); err != nil {
 				return cliTurnDone{err: err}
 			}
 			return nil
@@ -136,11 +133,7 @@ func (m *cliModel) steerTurn(line string) (tea.Model, tea.Cmd) {
 	m.rebuildViewport(true)
 	var err error
 	if m.remote != nil {
-		if len(blocks) > 0 {
-			err = fmt.Errorf("执行端在另一边，图片请在那一边发")
-		} else {
-			err = m.remote.Prompt(m.ctx, m.agentID, promptText)
-		}
+		err = m.remote.Prompt(m.ctx, m.agentID, promptText, imageInputs(blocks))
 	} else {
 		err = m.mgr.Prompt(m.ctx, agent.PromptRequest{AgentID: m.agentID, Text: promptText, Blocks: blocks, Ctx: m.ctx})
 	}

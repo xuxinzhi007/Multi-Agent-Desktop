@@ -94,11 +94,54 @@ func TestRemotePromptUsesSameRPC(t *testing.T) {
 	}))
 	defer srv.Close()
 	remote := newRemoteRuntime(srv.URL)
-	if err := remote.Prompt(context.Background(), "agent-1", "接着说"); err != nil {
+	if err := remote.Prompt(context.Background(), "agent-1", "接着说", nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(body, "API.PromptAgent") || !strings.Contains(body, "agent-1") || !strings.Contains(body, "接着说") {
 		t.Fatalf("应走现成的 PromptAgent：%s", body)
+	}
+}
+
+// 带图的一轮必须能过 RPC。以前终端直接把带图的提交拒成
+// 「执行端在另一边，图片请在那一边发」：同一命令文字能过、图片不能过，
+// 而执行端的 PromptRequest.Images 早就准备好了。
+func TestRemotePromptCarriesImages(t *testing.T) {
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		buf, _ := io.ReadAll(r.Body)
+		body = string(buf)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"result":null}`)
+	}))
+	defer srv.Close()
+	remote := newRemoteRuntime(srv.URL)
+	// 两个字节的假 png 头就够：这一层只验字节有没有进请求，
+	// 尺寸和格式由执行端的 llm.Accept 把关。
+	imgs := imageInputs([]llm.Block{{ID: "a", MIME: "image/png", Data: []byte{0x89, 'P', 'N', 'G'}}})
+	if len(imgs) != 1 {
+		t.Fatalf("图块没译成 ImageIn：%d", len(imgs))
+	}
+	if err := remote.Prompt(context.Background(), "agent-1", "看看这张", imgs); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, `"images"`) {
+		t.Fatalf("带图提交丢了 images 字段：%s", body)
+	}
+	if !strings.Contains(body, `"mime":"image/png"`) {
+		t.Fatalf("mime 没跟着过去：%s", body)
+	}
+	if strings.Contains(body, "执行端在另一边") {
+		t.Fatalf("不该再出现「执行端在另一边」：%s", body)
+	}
+}
+
+// 没有像素的图块不能凭空变成一张空图。
+func TestImageInputsSkipsEmptyBlocks(t *testing.T) {
+	if got := imageInputs([]llm.Block{{ID: "x", MIME: "image/png"}}); len(got) != 0 {
+		t.Fatalf("没字节的图块不该译进来：%+v", got)
+	}
+	if got := imageInputs(nil); len(got) != 0 {
+		t.Fatalf("nil 应该返回空：%+v", got)
 	}
 }
 

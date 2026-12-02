@@ -2437,6 +2437,11 @@ func (m *cliModel) View() string {
 	parts = append(parts, m.vp.View())
 	if m.busy {
 		parts = append(parts, m.activityLine())
+	} else if bg := m.backgroundLine(); bg != "" {
+		// 主循环收尾了、子任务还在跑。这时候不画一行的话，界面和真的
+		// 停下来一模一样：转圈没了、计时没了、输入框也能打字，而子任务
+		// 还在烧 token。给一行静态交代，别让“还在跑”长成一片空白。
+		parts = append(parts, bg)
 	}
 	if m.approvals.Active() {
 		if av := m.approvals.View(); av != "" {
@@ -2576,6 +2581,32 @@ func (m *cliModel) activeSubAgentCount() int {
 		}
 	}
 	return n
+}
+
+// runningSubAgents 收集「还没结束」的子任务，并给出最早一个的开工时间。
+//
+// 与 activeSubAgentCount 同一个口径（外层 cell 未 done、内层状态是
+// running 或空），只是把条目本身也带出来：主循环收尾后界面还得能说出
+// 「是谁在跑」而不只是一个数字。
+func (m *cliModel) runningSubAgents() ([]subAgentItem, time.Time) {
+	var out []subAgentItem
+	var since time.Time
+	for i := len(m.cells) - 1; i >= 0; i-- {
+		c := &m.cells[i]
+		if c.kind != cellSubAgent || c.done {
+			continue
+		}
+		for _, it := range c.subAgents {
+			if it.Status != "" && it.Status != "running" {
+				continue
+			}
+			out = append(out, it)
+			if !c.started.IsZero() && (since.IsZero() || c.started.Before(since)) {
+				since = c.started
+			}
+		}
+	}
+	return out, since
 }
 
 func (m *cliModel) enqueueApproval(v ApprovalView) {

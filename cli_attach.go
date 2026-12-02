@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -211,9 +212,32 @@ func (r *remoteRuntime) call(ctx context.Context, method string, args ...any) (j
 	return wrapped.Result, nil
 }
 
-func (r *remoteRuntime) Prompt(ctx context.Context, agentID, text string) error {
-	_, err := r.call(ctx, "API.PromptAgent", agent.PromptRequest{AgentID: agentID, Text: text})
+func (r *remoteRuntime) Prompt(ctx context.Context, agentID, text string, images []llm.ImageIn) error {
+	_, err := r.call(ctx, "API.PromptAgent", agent.PromptRequest{AgentID: agentID, Text: text, Images: images})
 	return err
+}
+
+// imageInputs 把本地已落盘的图块译成能过 RPC 的 ImageIn。
+//
+// Blocks 标了 json:"-"，字节过不了这条 RPC；Images 才是跳进程的那条路。
+// 执行端收到后会用自己的 llm.Accept 重新落盘到执行端的图片目录——所以
+// 终端这边先存进临时目录没有用，那边读不到，只能把字节本身送过去。
+//
+// 以前这里直接把带图的一轮拒成「执行端在另一边，图片请在那一边发」：
+// 那句错把「本进程没有贴图的地方」说成了操作建议，用户去不了所谓的那一边。
+// 同一个命令的文字能过、图片不能过，原因只在这里少传了一个字段。
+func imageInputs(blocks []llm.Block) []llm.ImageIn {
+	var out []llm.ImageIn
+	for _, b := range blocks {
+		if len(b.Data) == 0 || b.MIME == "" {
+			continue
+		}
+		out = append(out, llm.ImageIn{
+			MIME: b.MIME,
+			Data: base64.StdEncoding.EncodeToString(b.Data),
+		})
+	}
+	return out
 }
 
 func (r *remoteRuntime) Stop(ctx context.Context, agentID string) error {

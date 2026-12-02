@@ -94,6 +94,41 @@ func (m *cliModel) activityLine() string {
 		m.theme.Muted.Render(right)
 }
 
+func (m *cliModel) backgroundLine() string {
+	items, since := m.runningSubAgents()
+	if len(items) == 0 {
+		return ""
+	}
+	first := strings.TrimSpace(items[0].Name)
+	if first == "" {
+		first = "子任务"
+	}
+	desc := fmt.Sprintf("后台还有 %d 个子任务在跑（%s", len(items), first)
+	if act := strings.TrimSpace(items[0].Activity); act != "" {
+		desc += " · " + act
+	}
+	desc += "）…"
+
+	right := " ^O 看详情 "
+	hasScroll := m.vp.CanScroll()
+	if hasScroll {
+		right = " PgUp/PgDn 翻页 ·" + right
+	}
+	if !since.IsZero() {
+		right = " " + humanDuration(time.Since(since)) + " ·" + strings.TrimSuffix(right, " ")
+		right += " "
+	}
+	maxDesc := max(10, m.width-lipgloss.Width(right)-6)
+	desc = clitui.FitWidth(desc, maxDesc)
+	const mark = "◌"
+	leftPlain := "  " + mark + " " + desc
+	gap := max(1, m.width-lipgloss.Width(leftPlain)-lipgloss.Width(right))
+	return m.theme.Muted.Render("  "+mark+" ") +
+		m.theme.Text.Render(desc) +
+		strings.Repeat(" ", gap) +
+		m.theme.Muted.Render(right)
+}
+
 func (m *cliModel) sessionView() cliView {
 	return resolveCLIView(m.mgr, m.agentID, m.cwd, m.wantModel)
 }
