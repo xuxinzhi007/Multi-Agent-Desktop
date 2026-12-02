@@ -49,6 +49,12 @@ type prefixProfile struct {
 	toolNames []string
 	// total 是整个可缓存前缀（system + 摘要 + 历史）的指纹，仅作摘要比对。
 	total string
+	// fullKey 是整个可缓存前缀的完整 sha256 hex（64 字符）。
+	//
+	// total 只有 16 字符，够区分「同一会话相邻两轮」，但拿它去跨日志/账单
+	// 反查容易撞。fullKey 是完整摘要，可以对上外部记录里的 key，
+	// 也可以用来确认「两轮到底是不是同一个前缀」。见 Runner.PrefixCacheKey。
+	fullKey string
 }
 
 // fingerprintHex 把若干段拼起来算 sha256，取前 8 字节的 hex。
@@ -62,6 +68,20 @@ func fingerprintHex(parts ...string) string {
 	}
 	sum := h.Sum(nil)
 	return hex.EncodeToString(sum[:8])
+}
+
+// fingerprintFull 与 fingerprintHex 同源，但返回完整的 64 字符 hex。
+//
+// 各段用 hash.Hash 流式 Write 进去，不做 strings.Join —— 这里每轮都会算一次
+// system + 全部历史，先拼成一个大字符串会白复制一遍可能几十 KB 的内容。
+func fingerprintFull(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		// 分隔符与 fingerprintHex 保持一致，两边的语义才是同一件事。
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // messageFingerprint 算一条消息的指纹。
@@ -113,7 +133,10 @@ func newPrefixProfile(in prefixInput, specs []tool.Spec) prefixProfile {
 		p.history[i] = messageFingerprint(m)
 		parts = append(parts, "msg", p.history[i])
 	}
-	p.total = fingerprintHex(parts...)
+	// fullKey 是完整的 64 字符 cache key；total 只是它的前 16 字符，
+	// 用来判断「有没有变」足够了，省掉第二次哈希。
+	p.fullKey = fingerprintFull(parts...)
+	p.total = shortFP(p.fullKey)
 	p.tools, p.toolNames = toolSetFingerprint(specs)
 	return p
 }
@@ -236,12 +259,18 @@ func (prev prefixProfile) diff(cur prefixProfile) string {
 		}
 		return ""
 	}
-	return strings.Join(out, "；") + fmt.Sprintf("（总指纹 %s → %s）", shortFP(prev.total), shortFP(cur.total))
+	// 末尾带上前后两轮的 cache key 前缀：拿到这两个值就能去上游日志/账单里
+	// 反查到底是不是同一个前缀。16 字符而不是 8 —— 8 字符在同一会话内
+	// 反查容易撞，64 字符又糊屏。
+	return strings.Join(out, "；") + fmt.Sprintf("（cache key %s → %s）", shortFP(prev.fullKey), shortFP(cur.fullKey))
 }
 
+// shortFPKeyLen 是展示用的 cache key 前缀长度。
+const shortFPKeyLen = 16
+
 func shortFP(fp string) string {
-	if len(fp) > 8 {
-		return fp[:8]
+	if len(fp) > shortFPKeyLen {
+		return fp[:shortFPKeyLen]
 	}
 	return fp
 }
@@ -270,7 +299,24 @@ func (r *Runner) notePrefix(st *State, in prefixInput) {
 		Kind: "prefix.change", Phase: st.Phase, Iter: st.Iteration,
 		Reason:       "请求前缀变了，服务端前缀缓存从变化处开始失效",
 		PrefixChange: change,
+		PrefixKey:    cur.fullKey,
 	})
+}
+
+// PrefixCacheKey 返回上一轮请求前缀的完整 cache key（64 字符 hex），
+// 还没有算过任何一轮时返回空串。
+//
+// 它刻意不进事件流：正常情况下没人需要它，只有怀疑某一轮没命中前缀缓存时，
+// 才把它和上游账单/日志里记的 cache key 对照（上游有给的话），
+// 或者连着取两次看「这两轮到底是不是同一个前缀」。
+// 只读，不影响请求内容。
+func (r *Runner) PrefixCacheKey() string {
+	r.prefixMu.Lock()
+	defer r.prefixMu.Unlock()
+	if r.prefixPrev == nil {
+		return ""
+	}
+	return r.prefixPrev.fullKey
 }
 
 // resetPrefixProfile 在每次运行开始时清掉快照：

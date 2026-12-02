@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,20 +17,29 @@ var authHost = "https://accounts.feishu.cn"
 
 // UserScopes 是读群消息要拿的用户权限。
 //
+// 格式固定为「冒号分段、空格分隔多项」（官方《获取授权码》文档：
+// "scope 参数为空格分隔，区分大小写的字符串"）。点号只能出现在段内部，
+// 也就是 im:chat.members:read 这种 resource 带子项的形式；把点号当段分隔符
+// 用（im.message:readonly）实测被设备授权接口以 invalid_scope 拒绝。
+//
+// 每一项还必须是应用已在开发者后台开通的权限。设备授权接口本身只校验
+// 名字是否合法，不校验应用有没有开通；没开通的项要到用户点确认时才报
+// 20027，那时整个授权已经走不下去了。所以这里只放 application/v6/scopes
+// 里该应用真实带着 user 类型授权的项。
+//
 // 读历史只需要 im:message:readonly；im:chat:read 用来列出这个人所在的群，
 // im:chat.members:read 用来把发送人 open_id 换成名字，
 // offline_access 换 refresh_token，之后令牌过期能自己续，不用每次重新授权。
 var UserScopes = []string{
 	"offline_access",
 	"im:message",
-	"im:message.send_as_user",
 	"im:message:readonly",
+	// 以用户身份读历史消息时，单聊和群聊各要一条补充权限，见《获取会话历史消息》。
+	"im:message.p2p_msg:get_as_user",
+	"im:message.group_msg:get_as_user",
 	"im:chat:read",
 	"im:chat.members:read",
-	"docx:document",
-	"docx:document:readonly",
 	"wiki:wiki:readonly",
-	"drive:drive:readonly",
 }
 
 var userScopesFallback = []string{
@@ -37,6 +47,22 @@ var userScopesFallback = []string{
 	"im:message:readonly",
 	"im:chat:read",
 	"im:chat.members:read",
+}
+
+// deviceError 是飞书 OAuth 端点返回的错误正文。
+type deviceError struct {
+	Code string
+	Desc string
+}
+
+func (e *deviceError) Error() string {
+	return fmt.Sprintf("feishu device: %s %s", e.Code, e.Desc)
+}
+
+// invalidScope 报告这次失败是不是 scope 本身被拒。
+func invalidScope(err error) bool {
+	var de *deviceError
+	return errors.As(err, &de) && de.Code == "invalid_scope"
 }
 
 // DeviceAuth 是一次设备授权流程。
@@ -63,10 +89,16 @@ func StartDeviceAuth(ctx context.Context, appID, secret string) (DeviceAuth, err
 	if err == nil {
 		return d, nil
 	}
-	if !strings.Contains(strings.ToLower(err.Error()), "scope") {
+	// 只有 scope 本身被拒（invalid_scope）才值得退回最小集。
+	// 凭据错、网络错降级也修不好，原样返回，别把真实原因盖掉。
+	if !invalidScope(err) {
 		return DeviceAuth{}, err
 	}
-	return startDeviceAuth(ctx, appID, secret, userScopesFallback)
+	fb, fbErr := startDeviceAuth(ctx, appID, secret, userScopesFallback)
+	if fbErr != nil {
+		return DeviceAuth{}, fmt.Errorf("%w（退回最小权限集后仍然失败：%v）", err, fbErr)
+	}
+	return fb, nil
 }
 
 func startDeviceAuth(ctx context.Context, appID, secret string, scopes []string) (DeviceAuth, error) {
@@ -100,7 +132,7 @@ func startDeviceAuth(ctx context.Context, appID, secret string, scopes []string)
 		return DeviceAuth{}, fmt.Errorf("feishu device: %s", strings.TrimSpace(string(raw)))
 	}
 	if out.Error != "" {
-		return DeviceAuth{}, fmt.Errorf("feishu device: %s %s", out.Error, out.Desc)
+		return DeviceAuth{}, &deviceError{Code: out.Error, Desc: out.Desc}
 	}
 	if out.DeviceCode == "" || out.UserCode == "" {
 		return DeviceAuth{}, fmt.Errorf("feishu device: 没有拿到授权码")

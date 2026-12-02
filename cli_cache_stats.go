@@ -35,23 +35,36 @@ type cacheStats struct {
 	samples [cacheSampleCap]cacheTurnSample
 	n       int // 累计写入轮数（既定位环形下标，也是总请求数）
 
+	prevPromptTok int           // 上一轮的 PromptTok（本轮前缀的参照量）
 	missCount     int           // 意外失效次数
 	expectedCount int           // 预期重建次数（压缩）
 	lastMissAt    time.Time     // 最近一次意外失效
-	lastMissTok   int           // 最近一次意外失效重算了多少 token
+	// lastMissTok 是最近一次意外失效「白重算了多少 token」，口径为
+	// prevPromptTok - CachedTok（不小于 0）：本轮本该命中的上轮前缀里，
+	// 实际没命中而被重算的部分。不是 PromptTok - CachedTok——后者把本轮
+	// 新增内容也算成白重算，会虚高。
+	lastMissTok int
 	lastMissGap   time.Duration // 最近一次意外失效距上一次意外失效多久（首次为 0）
 	prevMissAt    time.Time     // 上一次意外失效（算间隔用）
 	lastExpAt     time.Time     // 最近一次预期重建
 	lastExpTok    int           // 最近一次预期重建时没命中的 token 量
 }
 
-// cacheUnexpectedMissRatio 是「算意外失效」的门槛：一轮里没命中的部分
-// 占到 prompt 的一半以上，才认为前缀基本被重写了。
+// cachePrefixMissRatio 是「上轮前缀没接上」的门槛，单位是百分比。
 //
-// 为什么不用「只要有未命中就记」：每轮新增的用户消息、工具结果本来就不在
-// 缓存里，命中率天然到不了 100%。按字面记的话每轮都是意外，状态栏永远写着
-// 「意外 200 次」，等于没信息。真正的意外是「整段前缀对不上了」。
-const cacheUnexpectedMissRatio = 50
+// 前缀缓存的语义是：上一轮的整个 prompt 就是这一轮的字节前缀（除非发生
+// 压缩/工具集变化）。所以参照量是 prevPromptTok，而不是本轮 prompt：
+//
+//   - 旧规则比的是「本轮未命中 / 本轮 prompt」。本轮 prompt=31 万、命中 20 万、
+//     本该命中 30 万时，未命中 11 万只占 35%，判不出来——可前缀其实已经被
+//     打掉，几十万 token 白重算了。缺的正是「本该命中多少」这个参照量。
+//   - 新规则比的是「本轮命中 / 上轮 prompt」：命中 20 万 < 上轮 30 万 × 70%，
+//     立刻就能认出前缀没接上。
+//
+// 70 是初始保守值，不是实测结论：先让它偏灵敏（宁可多报，人工一眼能排除），
+// 跑几个小时后用 /usage 的「命中分布」直方图看真实分布落在哪，再决定往 80 收
+// 还是往 60 放。调之前必须有数据，别凭感觉改。
+const cachePrefixMissRatio = 70
 
 // classifyCacheTurn 决定这一轮算预期失效还是意外失效。
 //
@@ -71,12 +84,67 @@ func classifyCacheTurn(promptTok, cachedTok int, compacted bool) (expected bool,
 	return compacted, promptTok - cachedTok
 }
 
-// isUnexpectedMiss 判断这一轮未命中是否够格算意外。
-func isUnexpectedMiss(promptTok, missTok int) bool {
-	if missTok <= 0 || promptTok <= 0 {
+// isUnexpectedMiss 判断这一轮是否属于「上轮前缀没接上」的意外失效。
+//
+// 判定完全以 prevPromptTok（上一轮的整个 prompt）为参照：
+//
+//	prevPromptTok <= 0            → false（第一轮没有参照物，无从判断）
+//	curPromptTok  < prevPromptTok → false（压缩/裁剪会让 prompt 变小，前缀不成立；
+//	                                      而且这种轮本来就记 expected）
+//	否则                           → curCachedTok*100 < prevPromptTok*cachePrefixMissRatio
+//
+// 也就是说：本轮本该命中上轮 prompt 的绝大多数 token，实际命中太少就说明前缀断了。
+func isUnexpectedMiss(curPromptTok, curCachedTok, prevPromptTok int) bool {
+	if prevPromptTok <= 0 {
 		return false
 	}
-	return missTok*100 >= promptTok*cacheUnexpectedMissRatio
+	if curPromptTok < prevPromptTok {
+		return false
+	}
+	if curCachedTok < 0 {
+		curCachedTok = 0
+	}
+	return curCachedTok*100 < prevPromptTok*cachePrefixMissRatio
+}
+
+// cacheHitBuckets 是命中率直方图的固定档位边界（上界，单位 %）与标签。
+// 固定档位是为了能跨会话对比、也便于目测 cachePrefixMissRatio 落在哪。
+var cacheHitBuckets = []struct {
+	upper int
+	label string
+}{
+	{10, "0-10%"},
+	{50, "10-50%"},
+	{90, "50-90%"},
+	{99, "90-99%"},
+	{101, "99%+"}, // 101 作为哨兵，保证 99~100 都落进最后一档
+}
+
+// bucketCacheHit 返回命中率 pct(0~100) 所属档位下标。
+func bucketCacheHit(pct int) int {
+	for i, b := range cacheHitBuckets {
+		if pct < b.upper {
+			return i
+		}
+	}
+	return len(cacheHitBuckets) - 1
+}
+
+// hitHistogram 统计最近样本的命中率分布，每档计数。
+// 用途：跑几个小时后能看出 cachePrefixMissRatio=70 该往哪调。
+func (c *cacheStats) hitHistogram() []int {
+	out := make([]int, len(cacheHitBuckets))
+	for _, s := range c.recent() {
+		pct := 100
+		if s.PromptTok > 0 {
+			pct = s.CachedTok * 100 / s.PromptTok
+			if pct > 100 {
+				pct = 100
+			}
+		}
+		out[bucketCacheHit(pct)]++
+	}
+	return out
 }
 
 // record 收一轮样本：写进环形缓冲，并更新预期/意外计数。
@@ -88,12 +156,14 @@ func (c *cacheStats) record(s cacheTurnSample) {
 	}
 	c.samples[c.n%cacheSampleCap] = s
 	c.n++
+	// 参照量取「写入这一轮之前」的 prevPromptTok，必须在末尾更新它之前读。
+	prevPrompt := c.prevPromptTok
 	switch {
 	case expected:
 		c.expectedCount++
 		c.lastExpAt = s.At
 		c.lastExpTok = miss
-	case isUnexpectedMiss(s.PromptTok, miss):
+	case isUnexpectedMiss(s.PromptTok, s.CachedTok, prevPrompt):
 		c.missCount++
 		if !c.prevMissAt.IsZero() {
 			c.lastMissGap = s.At.Sub(c.prevMissAt)
@@ -101,9 +171,15 @@ func (c *cacheStats) record(s cacheTurnSample) {
 			c.lastMissGap = 0
 		}
 		c.lastMissAt = s.At
-		c.lastMissTok = miss
+		// 白重算量 = 上轮本该能命中的前缀里实际没命中的部分。
+		recomputed := prevPrompt - s.CachedTok
+		if recomputed < 0 {
+			recomputed = 0
+		}
+		c.lastMissTok = recomputed
 		c.prevMissAt = s.At
 	}
+	c.prevPromptTok = s.PromptTok
 }
 
 // recent 按时间顺序返回目前缓存着的样本（最旧在前）。
@@ -261,6 +337,16 @@ func (m *cliModel) cmdUsage() string {
 	if changed > 0 {
 		fmt.Fprintf(&b, "  工具集变化 最近 %d 轮里有 %d 轮工具集变了（新装插件、MCP 起停都会重建前缀）\n",
 			len(m.cache.recent()), changed)
+	}
+
+	// 命中率直方图：为 cachePrefixMissRatio（当前 70）的调参留数据。
+	// 单看一个累计百分比永远不知道该收还是该放，得看分布形状。
+	if recent := m.cache.recent(); len(recent) > 0 {
+		hist := m.cache.hitHistogram()
+		fmt.Fprintf(&b, "  命中分布   最近 %d 轮\n", len(recent))
+		for i, bucket := range cacheHitBuckets {
+			fmt.Fprintf(&b, "    %-8s %d 轮\n", bucket.label, hist[i])
+		}
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

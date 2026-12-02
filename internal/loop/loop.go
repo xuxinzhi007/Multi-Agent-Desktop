@@ -197,6 +197,11 @@ type Event struct {
 	// 第几条 SystemTail 变了、工具集变了，都会在这里点名。
 	// 历史只是末尾多了几条属于正常增长，不填。前端不读也不会报错。
 	PrefixChange string `json:"prefixChange,omitempty"`
+
+	// PrefixKey 是这一轮请求前缀的完整 cache key（64 字符 sha256 hex），
+	// 同样只在 prefix.change 上填：拿它可以把这次变化对到上游账单/日志里的 key，
+	// 确认「变的是不是同一段前缀」。
+	PrefixKey string `json:"prefixKey,omitempty"`
 }
 
 // StatusCancelled 是 loop 内部的结局标记：调用被用户插话打断、没有完成结果。
