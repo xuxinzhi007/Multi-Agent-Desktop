@@ -82,7 +82,7 @@ func (m *cliModel) submitPrompt(display, line string) (tea.Model, tea.Cmd) {
 	m.thinkIdx = -1
 	m.lastAssistantIdx = -1
 	m.lastErr = ""
-	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, done: true})
+	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, sent: promptText, done: true})
 	m.liveWorkAt = len(m.cells)
 	m.rebuildViewport(true)
 	m.layout()
@@ -129,7 +129,7 @@ func (m *cliModel) steerTurn(line string) (tea.Model, tea.Cmd) {
 	}
 	intent := agent.ClassifySteer(promptText)
 	stopNow := intent == agent.SteerStop || intent == agent.SteerStopAll
-	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, done: true, queued: !stopNow})
+	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, sent: promptText, done: true, queued: !stopNow})
 	m.rebuildViewport(true)
 	var err error
 	if m.remote != nil {

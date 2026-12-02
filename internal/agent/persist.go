@@ -57,6 +57,18 @@ func (m *Manager) closeSQLStore() {
 	}
 }
 
+// CloseStore 关掉当前的会话库句柄，不再写盘，也不改 store 路径。
+//
+// 用途是有人要拿掉 / 删掉数据库所在目录时先松手：Windows 上开着 WAL 的
+// sqlite 文件不能被删，不放句柄就只会看到「The process cannot access the file」。
+// 正常退出走 Shutdown，它会顺手把内容刷完。
+func (m *Manager) CloseStore() {
+	m.waitSaves()
+	m.saveMu.Lock()
+	m.closeSQLStore()
+	m.saveMu.Unlock()
+}
+
 // Save 把所有 agent 序列化到磁盘。
 //
 // 同步语义：返回时，本次调用之前触发的所有异步落盘（goSave）都已落定，

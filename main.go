@@ -2138,6 +2138,20 @@ func mustHome() string {
 	return home
 }
 
+// mcpBinRunnable 报告 bin 目录里的 -mcp 文件能不能当入口程序用。
+//
+// Unix 上看执行位；Windows 没有执行位这个概念，os.Stat 对普通 .exe/.bat
+// 一律返回 0，按位判会把所有本机 MCP 全部当成不可执行而默默跳过。
+func mcpBinRunnable(fi os.FileInfo) bool {
+	if fi == nil || fi.IsDir() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return fi.Mode()&0o111 != 0
+}
+
 // mustDataDir 返回用户数据目录（跨平台）。
 func mustDataDir() string {
 	home := mustHome()
@@ -2514,7 +2528,7 @@ func discoverEcosystemMCPServers(cwd string, base []mcp.ServerConfig, includeFor
 			}
 			full := filepath.Join(binDir, e.Name())
 			fi, serr := os.Stat(full)
-			if serr != nil || fi.IsDir() || (fi.Mode()&0o111) == 0 {
+			if serr != nil || fi.IsDir() || !mcpBinRunnable(fi) {
 				continue
 			}
 			shortName := strings.TrimSuffix(e.Name(), "-mcp")

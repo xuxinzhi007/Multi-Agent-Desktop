@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mattn/go-runewidth"
+
 	"multi-agent-desktop/internal/clitui"
 )
 
@@ -35,6 +37,47 @@ func displayPath(p string) string {
 		p = "~" + strings.TrimPrefix(p, home)
 	}
 	return p
+}
+
+// elidePath 从左边省略路径，只在前面加一个「…」。
+//
+// 跟 shortPath 那边从右边切正好相反：路径的尾部（项目名、子目录）才是人
+// 认路靠的东西，头部往往是 D:\Users\...\tmp 这类完全一样的前缀。切尾巴
+// 等于把唯一有信息量的那段切掉，屏幕上剩下几十个字符全在说“这是 D 盘”。
+func elidePath(p string, maxCols int) string {
+	return elideLeft(displayPath(p), maxCols)
+}
+
+// elideLeft 保留尾部、丢掉头部，用「…」开头。
+//
+// 给路径这类「越靠后越具体」的字符串用。跟 FitWidth（切尾巴）相反：
+// 命令行、工具参数这种一行几十字的输入，用户要看的是最后那段。
+func elideLeft(s string, maxCols int) string {
+	if maxCols <= 0 {
+		return ""
+	}
+	if runewidth.StringWidth(s) <= maxCols {
+		return s
+	}
+	if maxCols <= 1 {
+		return "…"
+	}
+	budget := maxCols - 1 // 给开头的「…」留一格
+	runes := []rune(s)
+	tail := make([]rune, 0, len(runes))
+	used := 0
+	for i := len(runes) - 1; i >= 0; i-- {
+		w := runewidth.RuneWidth(runes[i])
+		if used+w > budget {
+			break
+		}
+		used += w
+		tail = append(tail, runes[i])
+	}
+	for l, r := 0, len(tail)-1; l < r; l, r = l+1, r-1 {
+		tail[l], tail[r] = tail[r], tail[l]
+	}
+	return "…" + string(tail)
 }
 
 func fitWidth(s string, maxCols int) string {

@@ -209,6 +209,10 @@ type transcriptCell struct {
 	started    time.Time
 	done       bool
 	queued     bool // 中途排队、尚未并进当前轮的用户消息，先灰显
+	// sent 是这一句真正发出去的正文。带图时 raw 里多了「🖼 附图 ×1」那行横幅，
+	// 回传的 user 消息只有正文：拿 raw 去比对永远不相等，同一句就会被画两次
+	// （本地那条删不掉，回声又补一条没附图的）。显示用 raw，比对用 sent。
+	sent       string
 	cacheWidth int
 	cachedView string
 }
@@ -267,6 +271,11 @@ type cliModel struct {
 	copyNotice       string
 	copyNoticeUntil  time.Time
 	ctxStats         agent.ContextStats
+	// 循环这一轮自己报的上下文占用（与自动压缩同一个数）。
+	// loopCtxAgent 记它是哪个会话报的：切走后自然失效，不用手清。
+	loopCtxAgent     string
+	loopCtxUsed      int
+	loopCtxLimit     int
 	remote           *remoteRuntime
 	quotaText        string
 	quotaAt          time.Time
@@ -762,7 +771,7 @@ func (m *cliModel) echoesOpenUser(content string) bool {
 		if m.cells[i].kind != cellUser {
 			continue
 		}
-		if strings.TrimSpace(m.cells[i].raw) != want {
+		if strings.TrimSpace(m.userEchoText(m.cells[i])) != want {
 			return false
 		}
 		for j := i + 1; j < len(m.cells); j++ {
@@ -796,6 +805,14 @@ func (m *cliModel) noteRemoteUser(content string) {
 	m.rebuildViewport(true)
 }
 
+// userEchoText 是这句用户消息真正发出去的正文，回声比对只能用它。
+func (m *cliModel) userEchoText(c transcriptCell) string {
+	if s := strings.TrimSpace(c.sent); s != "" {
+		return s
+	}
+	return c.raw
+}
+
 func (m *cliModel) acceptQueuedUser(content string) bool {
 	want := strings.TrimSpace(content)
 	if want == "" {
@@ -805,7 +822,7 @@ func (m *cliModel) acceptQueuedUser(content string) bool {
 		if m.cells[i].kind != cellUser || !m.cells[i].queued {
 			continue
 		}
-		if strings.TrimSpace(m.cells[i].raw) != want {
+		if strings.TrimSpace(m.userEchoText(m.cells[i])) != want {
 			continue
 		}
 		m.cells[i].queued = false
@@ -1053,21 +1070,19 @@ func (m *cliModel) renderSubAgentCell(c transcriptCell, w int) string {
 			}
 			durItem += fmt.Sprintf(" · %d轮 ↑%s%s", it.Turns, formatCompactTokens(it.PromptTokens), cache)
 		}
-		namePart := m.theme.AgentRole.Render(it.Name) + m.theme.Muted.Render(meta)
+		namePart := m.theme.AgentRole.Render(clitui.FitWidth(it.Name, 22)) + m.theme.Muted.Render(meta)
 		detailStyle := m.theme.Muted
 		if it.Status == "error" {
 			detailStyle = m.theme.Err
 		} else if it.Status == "running" || it.Status == "" {
 			detailStyle = m.theme.Text
 		}
-		maxDetail := max(14, w-28)
-		rows = append(rows, fmt.Sprintf("    %s %s %s  %s%s",
-			m.theme.Border.Render(branch),
-			stIcon,
-			namePart,
-			detailStyle.Render(clitui.FitWidth(detail, maxDetail)),
-			m.theme.Muted.Render(durItem),
-		))
+		// 宽度按实际前缀算，不再拍一个 w-28：名字一长（子智能体名字经常很长），
+		// 估计值就不够用，活动描述和轮数会被挤成一堆甚至顶出去。
+		durPart := m.theme.Muted.Render(durItem)
+		prefix := "    " + m.theme.Border.Render(branch) + " " + stIcon + " " + namePart + "  "
+		maxDetail := max(10, w-lipgloss.Width(prefix)-lipgloss.Width(durPart)-1)
+		rows = append(rows, prefix+detailStyle.Render(clitui.FitWidth(detail, maxDetail))+durPart)
 	}
 	return strings.Join(rows, "\n")
 }
@@ -1145,24 +1160,50 @@ func (m *cliModel) renderToolCell(c transcriptCell, w int) string {
 		}
 	}
 	verb, target := semanticToolCall(c.tool, c.path, c.title, c.input)
-	line := "  " + icon + " " + m.theme.ToolName.Render(verb)
-	if target != "" {
-		line += " " + m.theme.Text.Render(clitui.FitWidth(target, max(12, w-len(verb)-16)))
-	}
+	// 先把行尾的固定段拼出来：时长、子任务署名。它们短、含义确定，
+	// 不该为了迁就中间那串参数被挤掉。
+	tail := ""
 	if !c.done && !c.started.IsZero() {
 		if el := time.Since(c.started); el >= 200*time.Millisecond {
-			line += "  " + m.theme.Muted.Render(humanDuration(el))
+			tail += "  " + m.theme.Muted.Render(humanDuration(el))
 		}
 	} else if c.done && c.duration > 0 {
-		line += "  " + m.theme.Muted.Render(humanDuration(c.duration))
+		tail += "  " + m.theme.Muted.Render(humanDuration(c.duration))
 	}
 	if c.via != "" {
-		line += "  " + m.theme.Muted.Render("· 子任务 "+c.via)
+		tail += "  " + m.theme.Muted.Render("· 子任务 " + c.via)
 	}
+
+	hend := "  " + icon + " " + m.theme.ToolName.Render(verb)
+
+	// 结果摘要的宽度先留出来。以前这里是 target 先贪完，摘要只剩两三个
+	// 字符——屏幕上就是「886ms Id …」这种看不懂的半截尾巴。倒过来算：
+	// 摘要能放进一行就给它整块位置，放不进才退化成省略号，而不是被切剩。
+	var outcome string
 	if c.done {
-		if outcome := summarizeToolOutcome(c); outcome != "" {
-			remain := max(8, w-lipgloss.Width(line)-2)
-			line += "  " + m.theme.Muted.Render(clitui.FitWidth(outcome, remain))
+		outcome = summarizeToolOutcome(c)
+	}
+	reserve := 0
+	if outcome != "" {
+		reserve = min(lipgloss.Width(outcome), 36) + 3 // " · " + 摘要
+	}
+	targetBudget := w - lipgloss.Width(hend) - lipgloss.Width(tail) - reserve - 1
+
+	line := hend
+	if target != "" {
+		switch {
+		case targetBudget >= 8:
+			line += " " + m.theme.Text.Render(clitui.FitWidth(target, targetBudget))
+		case targetBudget >= 3 && lipgloss.Width(target) > targetBudget:
+			// 只剩几格时宁可写一个省略号，也不要两个字的碎片：
+			// 「…」至少说明“还有东西被省了”，碎片只会让人以为是原文。
+			line += " " + m.theme.Text.Render("…")
+		}
+	}
+	line += tail
+	if outcome != "" {
+		if remain := w - lipgloss.Width(line) - 5; remain >= 6 {
+			line += " · " + m.theme.Muted.Render(clitui.FitWidth(outcome, remain))
 		}
 	}
 	// 行内 diff 预览只留很短一截：内容靠行号和 +/- 表达（已经不挂竖条、
@@ -1459,7 +1500,14 @@ func (m *cliModel) layout() {
 	m.picker = m.picker.SetWidth(w)
 	m.approvals = m.approvals.SetWidth(w)
 
-	statusH := 1
+	// 状态栏现在可能不止一行（宽度不够就折行，而不是把段丢掉），
+	// 所以高度必须实算。写死 1 的话，折成两行时会多占一行，
+	// finishFrame 从顶部裁——用户看到的就是对话被凭空吃掉一行。
+	statusH := m.statusHeight()
+	hintH := 0
+	if m.hintVisible() {
+		hintH = 1
+	}
 	if m.toolModal.Open() {
 		modalH := max(4, h-statusH)
 		m.toolModal = m.toolModal.Sync(m.tools, w, modalH)
@@ -1472,8 +1520,10 @@ func (m *cliModel) layout() {
 	}
 
 	activityH := 0
-	if m.busy {
-		activityH = 1
+	if m.busy || m.backgroundLine() != "" {
+		// 活动行 / 背景行各占 1 行，上面再留 1 行空；两行都要从视口里扣。
+		// 不扣的话整屏会多出一行，finishFrame 从顶部裁，用户看到的是内容被凭空吃掉。
+		activityH = 2
 	}
 	tabH := m.sessionTabBarHeight()
 	draftImgH := m.draftImagesHeight()
@@ -1486,11 +1536,11 @@ func (m *cliModel) layout() {
 	} else if m.picker.Active() {
 		overlayH = m.picker.Height()
 	}
-	maxBottom := h - statusH - activityH - tabH - draftImgH - noticeH - 2
+	maxBottom := h - statusH - hintH - activityH - tabH - draftImgH - noticeH - 2
 	if inputH+overlayH > maxBottom {
 		overlayH = max(0, maxBottom-inputH)
 	}
-	vpH := max(1, h-statusH-activityH-tabH-draftImgH-noticeH-inputH-overlayH)
+	vpH := max(1, h-statusH-hintH-activityH-tabH-draftImgH-noticeH-inputH-overlayH)
 	m.inputTop = tabH + vpH + activityH + overlayH + draftImgH + noticeH
 	if m.lastRenderW != w || m.vp.ItemCount() != len(m.cells) {
 		m.rebuildViewport(false)
@@ -1896,6 +1946,16 @@ func (m *cliModel) onEvent(msg cliMsg) {
 	case "runtime.up":
 		m.execDown = false
 		m.pushSystem("执行端回来了，接着说。")
+	case "runtime.resync":
+		// 重连时发现的缺口补不回来了：补发缓冲只有 256 条，执行端重启还会把
+		// 事件号归零。丢的是对话本身，而屏幕上看不出任何异常，只是少了几轮。
+		// 所以发现缺口就拿执行端上的记录重建当前会话。
+		reason, _ := msg.data.(map[string]any)
+		why, _ := reason["reason"].(string)
+		if why == "" {
+			why = "与执行端的事件流对不上了"
+		}
+		m.resyncFromExecutor(why)
 	case "feishu.inbound":
 		// 飞书来了消息：只更新面板和未读标记，不动主会话。
 		line, ok := msg.data.(clitui.FeishuLine)
@@ -1997,6 +2057,18 @@ func (m *cliModel) onEvent(msg cliMsg) {
 				// 用来分辨「预期失效（压缩）」和「意外失效」。
 				if pt > 0 {
 					m.recordCacheTurn(pt, ct, time.Now())
+				}
+			}
+			// 循环开工前报的上下文占用。自动压缩就是按这个数判的，所以
+			// 状态栏也只能用它：本地拿 Messages 估出来的数不含这一轮循环里
+			// 堆起来的工具记录，压缩已经触发时它可能还停在两成。
+			if kind, _ := mp["kind"].(string); kind == "ctx" {
+				used := anyToInt(mp["ctxUsed"])
+				limit := anyToInt(mp["ctxLimit"])
+				if used > 0 && limit > 0 {
+					m.loopCtxAgent = m.agentID
+					m.loopCtxUsed = used
+					m.loopCtxLimit = limit
 				}
 			}
 		}
@@ -2421,7 +2493,10 @@ func (m *cliModel) upsertToolRecord(key string, v AgentToolEvent, input, output 
 }
 
 func (m *cliModel) View() string {
-	status := m.theme.StatusBg.Render(m.statusLine())
+	// 状态栏每段自己带色，这里不再整体套一层前景色：
+	// 外层样式会在段与段之间插 reset，把外层的颜色冲掉，
+	// 反而是「套了却没用、还顺手吃掉中间留白」的写法。
+	status := m.statusLine()
 	if m.toolModal.Open() {
 		modalH := max(1, m.height-1)
 		return m.finishFrame(m.toolModal.View(modalH) + "\n" + status)
@@ -2435,13 +2510,15 @@ func (m *cliModel) View() string {
 		parts = append(parts, bar)
 	}
 	parts = append(parts, m.vp.View())
+	// 正文和底部之间留一空行。紧贴着写，活动行像是正文的最后一行，
+	// 整屏字看下来就是一大片挤在一起；空一行才看得出“这是另一块”。
 	if m.busy {
-		parts = append(parts, m.activityLine())
+		parts = append(parts, "", m.activityLine())
 	} else if bg := m.backgroundLine(); bg != "" {
 		// 主循环收尾了、子任务还在跑。这时候不画一行的话，界面和真的
 		// 停下来一模一样：转圈没了、计时没了、输入框也能打字，而子任务
 		// 还在烧 token。给一行静态交代，别让“还在跑”长成一片空白。
-		parts = append(parts, bg)
+		parts = append(parts, "", bg)
 	}
 	if m.approvals.Active() {
 		if av := m.approvals.View(); av != "" {
@@ -2462,7 +2539,13 @@ func (m *cliModel) View() string {
 	if nv := m.prominentNoticeView(); nv != "" {
 		parts = append(parts, nv)
 	}
-	parts = append(parts, m.input.View(), status)
+	// 快捷键放输入框上方、状态放下方：两者是「能干什么」和「现在什么样」，
+	// 本来就该分开。以前硬塞在同一行左右两端，宽度一紧就互相挤。
+	if hl := m.hintLine(); hl != "" {
+		parts = append(parts, hl)
+	}
+	parts = append(parts, m.input.View())
+	parts = append(parts, m.statusLines()...)
 	out := strings.Join(parts, "\n")
 	return m.finishFrame(out)
 }

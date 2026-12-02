@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -395,8 +396,12 @@ func runPluginProcess(parentCtx context.Context, pluginDir, runTarget, cwd strin
 			bin = cand
 		}
 	}
+	bin, args, err := pluginEntry(bin, fields[1:])
+	if err != nil {
+		return nil, nil, err
+	}
 
-	cmd := exec.CommandContext(ctx, bin, fields[1:]...)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	if cwd != "" {
 		cmd.Dir = cwd
 	} else {
@@ -414,6 +419,60 @@ func runPluginProcess(parentCtx context.Context, pluginDir, runTarget, cwd strin
 	cmd.Stderr = &stderr
 	err = cmd.Run()
 	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+// pluginEntry 把清单里的 run 入口变成真正能 exec 的命令。
+//
+// 插件用 shell 脚本写是常规做法（零语言绑定），但 Windows 不认 shebang：
+// 直接 exec 一个 .sh 只会得到「%1 is not a valid Win32 application」。
+// 这里在 Windows 上把 shell 脚本交给现成的 sh / bash 解释器跑，
+// 其它后缀（.exe / .bat / .cmd / 裸二进制）保持原样。
+func pluginEntry(bin string, args []string) (string, []string, error) {
+	if runtime.GOOS != "windows" || !isShellScript(bin) {
+		return bin, args, nil
+	}
+	sh, err := findShell()
+	if err != nil {
+		return "", nil, err
+	}
+	return sh, append([]string{bin}, args...), nil
+}
+
+func isShellScript(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".sh", ".bash", ".zsh":
+		return true
+	}
+	return false
+}
+
+// findShell 找一个能跑 sh 脚本的解释器。先看 PATH，再看 Git for Windows
+// 的常见安装位置——在 Windows 上装 Git 基本等于装了 bash。
+func findShell() (string, error) {
+	for _, name := range []string{"sh", "bash"} {
+		if p, err := exec.LookPath(name); err == nil {
+			// WindowsApps 里的 bash.exe 是 WSL 入口，跨系统路径传不过去；
+			// 宁可继续找 Git 的 bash，也不把脚本递进 WSL。
+			if !strings.Contains(strings.ToLower(p), "windowsapps") {
+				return p, nil
+			}
+		}
+	}
+	candidates := []string{
+		filepath.Join(os.Getenv("ProgramFiles"), "Git", "bin", "sh.exe"),
+		filepath.Join(os.Getenv("ProgramFiles"), "Git", "bin", "bash.exe"),
+		filepath.Join(os.Getenv("ProgramFiles(x86)"), "Git", "bin", "sh.exe"),
+		filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs", "Git", "bin", "sh.exe"),
+	}
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if _, err := os.Stat(c); err == nil {
+			return c, nil
+		}
+	}
+	return "", fmt.Errorf("插件入口是 shell 脚本，但在 Windows 上找不到 sh/bash（装个 Git for Windows，或把入口换成 .bat/.exe）")
 }
 
 func normalizeCmdName(s string) string {

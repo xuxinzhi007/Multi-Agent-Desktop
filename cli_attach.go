@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -294,8 +295,11 @@ func (r *remoteRuntime) stream(ctx context.Context, fn func(event string, data a
 	down := false          // 已经发过 down，等一次 up
 	connectedOnce := false // 连上过没有：首次就连不上别立刻报
 	fails := 0
+	// lastSeq 是这条流上见过的最大的事件号。重连时带回去，执行端就只补发
+	// 这之后的部分。不带的话每次重连都被当成新连接，断线期间的事件一条不补。
+	var lastSeq uint64
 	for ctx.Err() == nil {
-		ok, err := r.streamOnce(ctx, fn, func() {
+		ok, seq, err := r.streamOnce(ctx, fn, func() {
 			fails = 0
 			delay = minDelay
 			connectedOnce = true
@@ -304,7 +308,10 @@ func (r *remoteRuntime) stream(ctx context.Context, fn func(event string, data a
 				down = false
 				fn("runtime.up", map[string]any{})
 			}
-		})
+		}, lastSeq)
+		if seq > lastSeq {
+			lastSeq = seq
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -343,21 +350,29 @@ func (r *remoteRuntime) stream(ctx context.Context, fn func(event string, data a
 	}
 }
 
-// streamOnce 接一次事件流。第一个返回值表示这次有没有真的连上（收到 200）。
-func (r *remoteRuntime) streamOnce(ctx context.Context, fn func(event string, data any), onConnect func()) (bool, error) {
+// streamOnce 接一次事件流。第一个返回值表示这次有没有真的连上（收到 200），
+// 第二个是这条流上见过的最大事件号，带给下一次重连。
+//
+// since 非 0 时会带 Last-Event-ID。浏览器 EventSource 自己会带这个头，
+// 手写的客户端不会——以前这里就不带，于是每次断线重连都被执行端当成全新
+// 连接处理，断线期间的事件一条都不补发，界面就一直缺那一段，看不出少了什么。
+func (r *remoteRuntime) streamOnce(ctx context.Context, fn func(event string, data any), onConnect func(), since uint64) (bool, uint64, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.base+"/api/events", nil)
 	if err != nil {
-		return false, err
+		return false, 0, err
+	}
+	if since > 0 {
+		req.Header.Set("Last-Event-ID", strconv.FormatUint(since, 10))
 	}
 	r.auth(req)
 	// 事件流跟着 ctx 结束，不能用带 30 秒超时的短客户端。
 	resp, err := (&http.Client{}).Do(req)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("%s", resp.Status)
+		return false, 0, fmt.Errorf("%s", resp.Status)
 	}
 	if onConnect != nil {
 		onConnect()
@@ -366,6 +381,9 @@ func (r *remoteRuntime) streamOnce(ctx context.Context, fn func(event string, da
 	sc.Buffer(make([]byte, 64*1024), 4<<20)
 	var event string
 	var data strings.Builder
+	var seen uint64
+	// 同一次连接里只对一次账：补发不够就整体重建，没必要每条事件都说一遍。
+	resynced := false
 	flush := func() {
 		if event == "" || data.Len() == 0 {
 			event = ""
@@ -375,6 +393,33 @@ func (r *remoteRuntime) streamOnce(ctx context.Context, fn func(event string, da
 		var payload any
 		if err := json.Unmarshal([]byte(data.String()), &payload); err != nil {
 			payload = map[string]any{}
+		}
+		if event == "gateway.connected" {
+			// 握手帧说的是对方现在到几号、真的补发了几条。两者一减就是缺口：
+			// 缺口一出现，本地看到的东西就和执行端不一致了，而且这种缺是
+			// 静默的——少一截对话，屏幕上看着完全正常。
+			if since > 0 && !resynced {
+				if mp, ok := payload.(map[string]any); ok {
+					last := uint64(anyToInt(mp["last"]))
+					replayed := uint64(anyToInt(mp["replayed"]))
+					switch {
+					case last < since:
+						// 序号比我还小：执行端重启过（或换了库），补发天然对不上。
+						resynced = true
+						if last > seen {
+							seen = last
+						}
+						fn("runtime.resync", map[string]any{"reason": "执行端重启过，事件号从头开始了"})
+					case last-since > replayed:
+						resynced = true
+						fn("runtime.resync", map[string]any{"reason": fmt.Sprintf(
+							"断线期间漏了 %d 条，只补回 %d 条", last-since, replayed)})
+					}
+				}
+			}
+			event = ""
+			data.Reset()
+			return
 		}
 		fn(event, payload)
 		event = ""
@@ -389,6 +434,12 @@ func (r *remoteRuntime) streamOnce(ctx context.Context, fn func(event string, da
 		if strings.HasPrefix(line, ":") {
 			continue
 		}
+		if strings.HasPrefix(line, "id:") {
+			if n, err := strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, "id:")), 10, 64); err == nil && n > seen {
+				seen = n
+			}
+			continue
+		}
 		if strings.HasPrefix(line, "event:") {
 			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
 			continue
@@ -399,9 +450,9 @@ func (r *remoteRuntime) streamOnce(ctx context.Context, fn func(event string, da
 	}
 	flush()
 	if err := sc.Err(); err != nil {
-		return true, err
+		return true, seen, err
 	}
-	return true, fmt.Errorf("执行端的事件流断了")
+	return true, seen, fmt.Errorf("执行端的事件流断了")
 }
 
 func adoptRemoteSessions(ctx context.Context, mgr *agent.Manager, remote *remoteRuntime) error {
@@ -523,9 +574,12 @@ func (m *cliModel) syncRemoteCatalog() {
 	}
 }
 
-func (m *cliModel) pullRemoteTranscript(id string) {
+// pullRemoteTranscript 把执行端上的最近一页拉到本地快照。返回条数。
+// 返回 0 意味着没换（没接执行端 / 执行端上没有 / 读失败），调用方据此
+// 决定能不能拿它当“重建”的依据。
+func (m *cliModel) pullRemoteTranscript(id string) (int, error) {
 	if m == nil || m.remote == nil || m.mgr == nil || id == "" {
-		return
+		return 0, nil
 	}
 	ctx := m.ctx
 	if ctx == nil {
@@ -534,10 +588,57 @@ func (m *cliModel) pullRemoteTranscript(id string) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	msgs, err := m.remote.RecentMessages(ctx, id)
-	if err != nil || len(msgs) == 0 {
-		return
+	if err != nil {
+		return 0, err
+	}
+	if len(msgs) == 0 {
+		return 0, nil
 	}
 	m.mgr.ReplaceRemoteMessages(id, msgs)
+	return len(msgs), nil
+}
+
+// resyncFromExecutor 拿执行端上的记录重建当前会话的显示。
+//
+// 事件流有补发缓冲，但缓冲会満（256 条），执行端重启还会把序号归零——
+// 这两种情况下漏掉的那一段永远补不回来了。而丢掉的是对话本身，屏幕上
+// 看着一点异常也没有，只是少了几轮。所以一旦发现缺口就整体对账：
+// 本地快照、cells、工具列表全按执行端上的真相重建。
+//
+// 还没发出去的那几条（queued）执行端上没有，重建会抹掉，得先拎出来。
+func (m *cliModel) resyncFromExecutor(reason string) {
+	if m == nil || m.remote == nil || m.agentID == "" {
+		return
+	}
+	var pending []transcriptCell
+	for _, c := range m.cells {
+		if c.kind == cellUser && c.queued {
+			pending = append(pending, c)
+		}
+	}
+	n, err := m.pullRemoteTranscript(m.agentID)
+	if err != nil {
+		m.pushSystem("执行端回来了，但没对上账：" + err.Error())
+		return
+	}
+	if n == 0 {
+		// 执行端说它没有这个会话的记录。宁可不改，也不能把眼前的东西抹成白。
+		m.pushSystem("执行端回来了，但那边没有这个会话的记录，本地保持原样。")
+		return
+	}
+	a, ok := m.mgr.Get(m.agentID)
+	if !ok {
+		return
+	}
+	m.cells = nil
+	m.tools = nil
+	m.liveIdx = -1
+	m.thinkIdx = -1
+	m.lastAssistantIdx = -1
+	m.liveWorkAt = -1
+	m.syncAgentState(a, true)
+	m.cells = append(m.cells, pending...)
+	m.pushSystem(reason)
 }
 
 func (m *cliModel) stopCurrent() bool {

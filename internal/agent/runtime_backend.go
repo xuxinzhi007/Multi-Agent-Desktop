@@ -109,6 +109,19 @@ func consumeRuntimeEvents(m *Manager, a *Agent, sess rt.Session, channelID strin
 			auditRuntimeTool(m, a, ev)
 		case rt.KindPermission:
 			handleRuntimePermission(m, a, sess, runCtx, ev.Permission)
+		case rt.KindUsage:
+			// 循环每一轮开工前报「这一轮真要发多少 token」。以前这个数到这里
+			// 就断了：界面只能拿本地估算顶，于是这一轮工具记录早过压缩线、
+			// 状态栏还停在两万多。压缩就是按这个数判的，展示必须同源。
+			// 不新增事件名，挤在 agent.loop 里用 kind=ctx 带过去——
+			// 前端订阅表只认已有的那十几种，多一种就多一处要同步的。
+			if ev.Usage != nil && ev.Usage.Size > 0 {
+				m.emit("agent.loop", map[string]any{
+					"id": a.ID, "kind": "ctx",
+					"ctxUsed": ev.Usage.Used, "ctxLimit": ev.Usage.Size,
+					"ctxBudget": ev.Meta["ctxBudget"],
+				})
+			}
 		case rt.KindNotice:
 			if ev.Meta["steer"] == "partial" {
 				// 只把已流出的文本落成一条助手消息，清掉流式缓冲；不结束这一轮。

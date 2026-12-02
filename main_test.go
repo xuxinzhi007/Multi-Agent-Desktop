@@ -37,6 +37,9 @@ func newTestAPI(t *testing.T) *API {
 		// 排干在飞的异步落盘：后台写盘协程必须在 TempDir 清理前退出，
 		// 否则 .tmp/rename 会落在目录被 RemoveAll 之后，报 directory not empty。
 		mgr.WaitSaves()
+		// 还要把 sessions.db 的句柄放了：Windows 上 WAL 文件被打开时删不掉，
+		// TempDir 的 RemoveAll 会报 “The process cannot access the file”。
+		mgr.CloseStore()
 	})
 	return &API{
 		mgr:      mgr,
@@ -61,6 +64,7 @@ func newWiredTestAPI(t *testing.T) *API {
 			mgr.Delete(a.ID)
 		}
 		mgr.WaitSaves()
+		mgr.CloseStore()
 	})
 	dir := t.TempDir()
 	mgr.SetImageDir(dir)
@@ -82,6 +86,7 @@ func stopAll(t *testing.T, s *API) {
 	}
 	s.mgr.WaitWorkers()
 	s.mgr.WaitSaves()
+	s.mgr.CloseStore()
 }
 
 // ListModelsFor 必须用【已保存的凭据】，不接受前端草稿。
@@ -1192,6 +1197,20 @@ func TestLastSentenceStripsInternalMarks(t *testing.T) {
 	}
 }
 
+// mustJSON 拼工具参数。
+//
+// 手写 {"path":"…"} 在 Windows 上会碎：路径里的反斜杠是非法 JSON 转义，
+// 解析失败后参数为空，审批中心拿不到路径就当越界，永不放行。
+// 路径要靠 json.Marshal 才能正确转义。
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return b
+}
+
 // waitPendingCard 等一张审批卡真正挂上；挂不上直接失败。
 func waitPendingCard(t *testing.T, c *approval.Center) {
 	t.Helper()
@@ -1220,11 +1239,12 @@ func TestSetAgentPermissionResolvesPendingCards(t *testing.T) {
 
 	// (a) 先在 ask 下挂卡，再切 auto：根内编辑立刻放行（越界的不会静默放掉）。
 	{
+		cp := mustJSON(t, map[string]string{"path": inRoot})
 		done := make(chan bool, 1)
 		go func() {
 			ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
 				Name:  "edit_file",
-				Input: []byte(`{"path":"` + inRoot + `"}`),
+				Input: cp,
 			})
 			done <- ok
 		}()
@@ -1327,7 +1347,7 @@ func TestSetAgentPermissionAutoKeepsOutOfRootWrite(t *testing.T) {
 	go func() {
 		ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
 			Name:  "edit_file",
-			Input: []byte(`{"path":"` + outside + `"}`),
+			Input: mustJSON(t, map[string]string{"path": outside}),
 		})
 		done <- ok
 	}()

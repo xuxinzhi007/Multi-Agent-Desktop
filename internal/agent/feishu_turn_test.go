@@ -190,9 +190,12 @@ func TestLocalTurnOmitsFeishuPromptWhenHubOn(t *testing.T) {
 			t.Fatalf("feishu room text injected as Role=system: %+v", msg)
 		}
 	}
+	// 落进会话记录里的只能是他本人那一句话和助手回复：房间原文、
+	// 不信任围栏都不能进。飞书轮本身是要记的（终端要能回看），
+	// 所以这里查的是围栏和房间上下文，而不是用户原话。
 	for _, msg := range a.Snapshot().Messages {
-		if strings.Contains(msg.Content, "飞书来的任务") || strings.Contains(msg.Content, "untrusted_context") {
-			t.Fatalf("feishu turn persisted into Messages: %+v", msg)
+		if strings.Contains(msg.Content, "untrusted_context") || strings.Contains(msg.Content, "来自飞书「设计群」") {
+			t.Fatalf("feishu room context persisting into Messages: %+v", msg)
 		}
 	}
 	m.drainTest()

@@ -154,20 +154,27 @@ func (m *cliModel) applyResolvedContextWindow() {
 }
 
 func (m *cliModel) formatContextStatusBadge() string {
-	st := m.ctxStats
-	if st.WindowLimitTok <= 0 {
-		m.refreshContextStats()
-		st = m.ctxStats
-	}
-	if st.WindowLimitTok <= 0 {
-		return "ctx 0%"
+	used, limit := 0, 0
+	if u, l, ok := m.loopContext(); ok {
+		// 与自动压缩同源：循环报多少就显示多少。
+		used, limit = u, l
+	} else {
+		st := m.ctxStats
+		if st.WindowLimitTok <= 0 {
+			m.refreshContextStats()
+			st = m.ctxStats
+		}
+		if st.WindowLimitTok <= 0 {
+			return "ctx 0%"
+		}
+		used, limit = st.EstimatedTok, st.WindowLimitTok
 	}
 	pct := 0
-	if st.WindowLimitTok > 0 {
-		pct = (st.EstimatedTok * 100) / st.WindowLimitTok
+	if limit > 0 {
+		pct = (used * 100) / limit
 	}
 	prefix := "ctx"
-	if st.EstimatedTok > st.WindowLimitTok {
+	if used > limit {
 		prefix = "⚠ ctx 超出"
 	} else if pct >= 85 {
 		prefix = "⚠ ctx"
@@ -175,8 +182,8 @@ func (m *cliModel) formatContextStatusBadge() string {
 	return fmt.Sprintf("%s %d%% (%s/%s)",
 		prefix,
 		pct,
-		formatCompactTokens(st.EstimatedTok),
-		formatCompactTokens(st.WindowLimitTok),
+		formatCompactTokens(used),
+		formatCompactTokens(limit),
 	)
 }
 

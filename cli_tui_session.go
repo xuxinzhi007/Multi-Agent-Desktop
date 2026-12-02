@@ -356,11 +356,19 @@ func (m *cliModel) openResumePicker() bool {
 	}
 	var items []clitui.PickerItem
 	for _, a := range list {
+		// 当前会话不进切换名单：选了也是原地不动，只会把数字键的第一格
+		// 占掉，按「1」想切到另一个会话时反而没反应。
+		if a.Snapshot().ID == m.agentID {
+			continue
+		}
 		state := ""
 		if sessionBusy(a.Snapshot().Status) {
 			state = "正在跑"
 		}
 		items = append(items, m.sessionPickerItem(a, state))
+	}
+	if len(items) == 0 {
+		return false
 	}
 	m.suggest = m.suggest.Close()
 	m.picker = m.picker.Open("resume", "切换会话", items)
