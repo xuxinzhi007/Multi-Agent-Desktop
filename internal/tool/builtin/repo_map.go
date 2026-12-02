@@ -39,7 +39,7 @@ func (*RepoMap) ConcurrencySafe() bool { return true }
 
 func (*RepoMap) Description() string {
 	return "List declarations (functions, types, consts) of Go/TS files under a directory with their line numbers, " +
-		"so you can navigate without reading whole files and pass the line to read_file as offset. " +
+		"so you can navigate without reading whole files. Line numbers are 1-based; read_file offset is the 0-based line index, so pass line-1 as offset. " +
 		"Files and declarations named in the current request, or edited earlier in this session, come first. " +
 		"Capped at ~200 lines."
 }
