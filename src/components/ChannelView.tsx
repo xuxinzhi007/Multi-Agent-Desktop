@@ -381,7 +381,7 @@ export default function ChannelView({ channel, agents, streaming, trail, pace, r
             const showRail = steps.length > 0 || !!p || !!r
             return (
               <Fragment key={`streaming-${id}`}>
-                {showRail && <Thinking steps={steps} pace={p} reasoning={r} />}
+                {showRail && <Thinking steps={steps} />}
                 <MessageRow
                   side="agent"
                   name={a?.name ?? id}

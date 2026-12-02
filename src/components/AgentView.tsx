@@ -606,10 +606,8 @@ export default function AgentView(p: Props) {
   }
   const background = (p.steps ?? []).filter((s) => s.status === 'running' && isBackgroundTool(s.tool))
   const foregroundSteps = (p.steps ?? []).filter((s) => !isBackgroundTool(s.tool))
-  const thinkRail =
-    !p.agent.busy &&
-    background.length === 0 &&
-    ((running && !p.streaming) || (!!p.streaming && (foregroundSteps.length > 0 || !!p.reasoning)))
+  const toolRunning = foregroundSteps.some((s) => s.status === 'running')
+  const thinkRail = !p.agent.busy && background.length === 0 && (toolRunning || (running && !p.streaming))
   const renderMsg = (m: Message, idx: number, calls: PeerCall[]) => (
     <Bubble
       key={idx}
@@ -774,7 +772,7 @@ export default function AgentView(p: Props) {
           />
         )}
 
-        {thinkRail && <Thinking steps={foregroundSteps} reasoning={p.reasoning} pace={p.pace} />}
+        {thinkRail && <Thinking steps={foregroundSteps} />}
         {background.map((s) => (
           <BackgroundWait key={`${s.tool}-${s.target}`} tool={s.tool} target={s.target} since={s.at || p.pace?.since || Date.now()} />
         ))}
