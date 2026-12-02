@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,16 @@ type ContextStats struct {
 	InjectedNoteCount int
 	// InjectedSkills 是这一轮系统提示技能清单里实际列出的技能名（最多与 Catalog 上限相同）。
 	InjectedSkills []string
+	// RawEstimatedTok 是校准前的原始估算 token。
+	// EstimatedTok 是它乘上 CalibrationFactor 之后的展示值。
+	RawEstimatedTok int
+	// CalibrationFactor 是用上游实测 prompt_tokens 算出的滚动校准系数；
+	// 样本不足时恒为 1.0（此时 EstimatedTok == RawEstimatedTok）。
+	CalibrationFactor float64
+	// CalibrationSamples 是参与校准的样本对数；不足 3 对时不展示校准文案。
+	CalibrationSamples int
+	// UpstreamPromptTok 是校准窗口内上游实测 prompt_tokens 的均值；0 表示还没有样本。
+	UpstreamPromptTok int
 }
 
 // guideCacheEntry 是按单个文件缓存的规范文档结果；命中条件 = 路径 + mtime + 大小。
@@ -63,7 +74,7 @@ func LoadWorkspaceGuide(workDir string) (fileName, content string) {
 //   - 豆包 CLI 的会话不走我们的循环，发出去的是一段拼好的提示词，就按那段算。
 func (m *Manager) EstimateContextUsage(agentID, workDir string) ContextStats {
 	if m == nil {
-		return ContextStats{WindowLimitTok: 128000}
+		return ContextStats{WindowLimitTok: 128000, CalibrationFactor: 1}
 	}
 	cfg := llm.ApplyDefaults(m.LLMConfigFor(agentID))
 	limit := llm.ContextLimit(cfg)
@@ -141,8 +152,20 @@ func (m *Manager) EstimateContextUsage(agentID, workDir string) ContextStats {
 			stats.InjectedNoteCount = len(stats.InjectedNotes)
 		}
 	}
-	stats.EstimatedTok = total
-	stats.Percent = (total * 100) / max(1, limit)
+	// 原始估算照旧留给调用方（RecordContextUsage 的样本、以及「估算 x」的展示），
+	// 展示值再用上游实测样本算出的系数修正。校准只动这两个数字，
+	// 不碰任何上报给上游或写盘的真实用量。
+	stats.RawEstimatedTok = total
+	factor, samples, avgActual := m.ContextCalibration(agentID)
+	stats.CalibrationFactor = factor
+	stats.CalibrationSamples = samples
+	stats.UpstreamPromptTok = avgActual
+	calibrated := total
+	if factor != 1.0 {
+		calibrated = int(math.Round(float64(total) * factor))
+	}
+	stats.EstimatedTok = calibrated
+	stats.Percent = (calibrated * 100) / max(1, limit)
 	if stats.Percent > 100 {
 		stats.Percent = 100
 	}

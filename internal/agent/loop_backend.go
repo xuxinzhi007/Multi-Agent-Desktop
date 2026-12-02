@@ -324,6 +324,11 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 	if m.testModel != nil {
 		model = m.testModel
 	}
+	// 旁路观察上游真实 prompt_tokens，用来校准状态栏的估算占用率。
+	// 群/飞书回合不发 a.Messages（它们的上文来自渠道记录），口径不同，不校准。
+	if !in.ephemeral() {
+		model = newCtxCalibModel(m, a.ID, workDir, model)
+	}
 
 	runner := &loop.Runner{
 		Model:        model,

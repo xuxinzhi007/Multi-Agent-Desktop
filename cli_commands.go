@@ -471,6 +471,10 @@ func (m *cliModel) cmdContext() string {
 	// 分两条指令只会让人少看一半。
 	fmt.Fprintf(&b, "  估算       窗口约 %s / %s tokens（%d%% · %d 条消息）\n",
 		formatCompactTokens(st.EstimatedTok), formatCompactTokens(st.WindowLimitTok), st.Percent, st.Messages)
+	// 缓存明细也挂在这里（/cost 已并进本指令）：命中率背后到底是
+	// 「压缩导致的预期重建」还是「意外失效」，只有分段才看得出。
+	b.WriteString(m.cmdUsage())
+	b.WriteString("\n")
 	return strings.TrimRight(b.String(), "\n")
 }
 

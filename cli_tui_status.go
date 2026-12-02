@@ -180,8 +180,10 @@ func (m *cliModel) statusLine() string {
 	// 只要开了会就能显示命中率：没命中时也写 0%。
 	// 以前要求 cachedTok > 0 才显示，结果是「缓存完全没命中的时候它直接消失」，
 	// 而这正是最需要知道出问题的时刻。
-	if m.promptTok > 0 {
-		parts = append(parts, fmt.Sprintf("缓存命中 %d%%", m.cachedTok*100/m.promptTok))
+	// 命中率之后接意外失效次数：0 次时只留命中率，状态栏不加噪音。
+	// 明细（最近一次意外失效重算了多少 token、预期重建几次）在 /usage。
+	if s := m.cacheStatusSuffix(); s != "" {
+		parts = append(parts, s)
 	}
 	if m.vp.HasSelection() {
 		selTxt := m.vp.SelectedText()

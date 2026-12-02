@@ -19,7 +19,8 @@ func TestCLIStatusShowsCacheHitRate(t *testing.T) {
 	if m.cachedTok != 800 || m.promptTok != 1000 {
 		t.Fatalf("用量应被累计：cached=%d prompt=%d", m.cachedTok, m.promptTok)
 	}
-	if !strings.Contains(m.statusLine(), "缓存命中 80%") {
+	// 文案改成「命中 80%」（有意外失效时后面再挂「· 意外 N 次」）。
+	if !strings.Contains(m.statusLine(), "命中 80%") {
 		t.Fatalf("状态栏应显示缓存命中率：\n%s", m.statusLine())
 	}
 }

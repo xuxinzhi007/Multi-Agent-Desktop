@@ -287,6 +287,10 @@ type cliModel struct {
 	promptTok         int    // 累计输入 token（上游真实用量）
 	cachedTok         int    // 累计命中前缀缓存的输入 token
 	execDown          bool   // attach 的执行端断了，正在自动重连
+	// 逐轮缓存样本（区分预期/意外失效），见 cli_cache_stats.go。
+	cache               cacheStats
+	cacheCompactPending bool // 本轮发生过压缩：下一次 done 记预期重建
+	lastToolsetSig      string
 }
 
 func newCLIModel(ctx context.Context, mgr *agent.Manager, agentID, cwd string, resume bool, wantModel ...string) *cliModel {
@@ -1920,6 +1924,10 @@ func (m *cliModel) onEvent(msg cliMsg) {
 			m.prepHint = ""
 			m.pushSystem(text)
 			m.refreshContextStats()
+			// 压缩成功/退回裁剪都意味着前缀被重写：下一轮 done 记「预期失效」。
+			if st, _ := mp["status"].(string); st != "error" {
+				m.cacheCompactPending = true
+			}
 		}
 
 	case "agent.status":
@@ -1981,8 +1989,15 @@ func (m *cliModel) onEvent(msg cliMsg) {
 				m.prepHint = ""
 			}
 			if kind, _ := mp["kind"].(string); kind == "done" {
-				m.promptTok += anyToInt(mp["promptTokens"])
-				m.cachedTok += anyToInt(mp["cachedReadTokens"])
+				pt := anyToInt(mp["promptTokens"])
+				ct := anyToInt(mp["cachedReadTokens"])
+				m.promptTok += pt
+				m.cachedTok += ct
+				// 累计值照旧（子代理那行还在用），这里再叠一份逐轮样本，
+				// 用来分辨「预期失效（压缩）」和「意外失效」。
+				if pt > 0 {
+					m.recordCacheTurn(pt, ct, time.Now())
+				}
 			}
 		}
 

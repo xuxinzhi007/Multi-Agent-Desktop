@@ -224,6 +224,10 @@ type Manager struct {
 	// loadedCanon 是本进程上次从磁盘读到、或自己成功写入的会话规范快照哈希。
 	// 落盘时只覆盖哈希变了的会话，其它进程新增或改过的会话保持磁盘原样。
 	loadedCanon map[string]string
+	// ctxCalib 按 agentID 保存「本地估算 vs 上游实测 prompt_tokens」的配对样本，
+	// 用来校准状态栏 / /context 的上下文占用率。只影响展示，不影响任何真实用量。
+	// 懒初始化；字段本身用指针，读路径上不需要额外加锁。
+	ctxCalib *ctxCalibrator
 	// cps 是文件工具写入前的检查点（在数据目录语义下由 Manager 持有，不进仓库）。
 	cps      map[string]*agentCheckpoints
 	cpsMu    sync.Mutex

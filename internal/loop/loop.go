@@ -191,6 +191,12 @@ type Event struct {
 	CtxUsed   int `json:"ctxUsed,omitempty"`
 	CtxBudget int `json:"ctxBudget,omitempty"`
 	CtxLimit  int `json:"ctxLimit,omitempty"`
+
+	// PrefixChange 只在请求前缀指纹变了的那一轮填（Kind = "prefix.change"）。
+	// 它回答的是「这轮为什么没命中服务端前缀缓存」：静态 system 变了、
+	// 第几条 SystemTail 变了、工具集变了，都会在这里点名。
+	// 历史只是末尾多了几条属于正常增长，不填。前端不读也不会报错。
+	PrefixChange string `json:"prefixChange,omitempty"`
 }
 
 // StatusCancelled 是 loop 内部的结局标记：调用被用户插话打断、没有完成结果。
@@ -242,6 +248,12 @@ type Runner struct {
 	// ObservDir 是观察原文目录（会话数据目录）。非空时，较早的工具输出会被
 	// 折叠成带 call_id 的占位符，原文留在磁盘上供 restore_observation 取回。
 	ObservDir string
+
+	// prefixPrev 是上一轮请求前缀的指纹快照，只用于观测：每轮比对一次，
+	// 变了就发一条 prefix.change 事件（见 prefix_fingerprint.go）。
+	// 它不参与请求组装，改了也不影响发出去的内容。
+	prefixMu   sync.Mutex
+	prefixPrev *prefixProfile
 
 	mu         sync.Mutex
 	cancel     context.CancelFunc
@@ -301,6 +313,8 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 	if r.Tools != nil {
 		r.Tools.Reset()
 	}
+	// 上一轮运行的前缀指纹不能拿来比这一次的第一轮，否则会报一条假的变化。
+	r.resetPrefixProfile()
 
 	noProgress := 0
 	badArgs := 0
@@ -832,13 +846,18 @@ func (r *Runner) context(st *State) []llm.Message {
 	if r.System != "" {
 		out = append(out, llm.Message{Role: "system", Content: r.System})
 	}
+	summaryMsg := ""
 	if covered > 0 {
-		out = append(out, llm.Message{Role: "system", Content: summaryNote + st.Summary})
+		summaryMsg = summaryNote + st.Summary
+		out = append(out, llm.Message{Role: "system", Content: summaryMsg})
 	}
-	out = append(out, llm.WithoutRuntimeErrors(r.foldLive(st, covered, live))...)
+	hist := llm.WithoutRuntimeErrors(r.foldLive(st, covered, live))
+	out = append(out, hist...)
 	// 动态段放在历史之后，而不是拼进 message 0：这样历史前缀（system + 摘要 +
 	// 更早的对话）跨轮稳定，只有最后的用户消息和这段动态注入会变。
 	out = append(out, r.SystemTail...)
+	// 按刚组装出来的这几段算指纹并跟上一轮比：只观测，不改变请求内容。
+	r.notePrefix(st, prefixInput{system: r.System, summary: summaryMsg, history: hist, tail: r.SystemTail})
 	return llm.RepairToolAdjacency(out)
 }
 
