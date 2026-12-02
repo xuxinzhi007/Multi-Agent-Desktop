@@ -196,6 +196,56 @@ func TailStart(msgs []Message, tailBudget int) int {
 	return n
 }
 
+// RepairToolAdjacency 去掉发不出去的工具消息。
+// 压缩后 tool 结果可能落在没有 tool_calls 的位置，上游会直接 400。
+// 调用和紧跟着的结果必须成组：对不上的调用和结果一起拿掉。
+func RepairToolAdjacency(msgs []Message) []Message {
+	out := make([]Message, 0, len(msgs))
+	for i := 0; i < len(msgs); {
+		m := msgs[i]
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 {
+			j := i + 1
+			for j < len(msgs) && msgs[j].Role == "tool" {
+				j++
+			}
+			got := map[string]bool{}
+			for _, t := range msgs[i+1 : j] {
+				got[t.ToolID] = true
+			}
+			var calls []ToolCall
+			for _, c := range m.ToolCalls {
+				if got[c.ID] {
+					calls = append(calls, c)
+				}
+			}
+			if len(calls) > 0 {
+				m.ToolCalls = calls
+				out = append(out, m)
+				for _, t := range msgs[i+1 : j] {
+					for _, c := range calls {
+						if c.ID == t.ToolID {
+							out = append(out, t)
+							break
+						}
+					}
+				}
+			} else if strings.TrimSpace(m.Content) != "" || strings.TrimSpace(m.Reasoning) != "" {
+				m.ToolCalls = nil
+				out = append(out, m)
+			}
+			i = j
+			continue
+		}
+		if m.Role == "tool" {
+			i++
+			continue
+		}
+		out = append(out, m)
+		i++
+	}
+	return out
+}
+
 func splitLeadingSystem(msgs []Message) (systems, rest []Message) {
 	i := 0
 	for i < len(msgs) && msgs[i].Role == "system" {

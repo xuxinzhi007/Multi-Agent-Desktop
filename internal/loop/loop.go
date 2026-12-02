@@ -817,7 +817,7 @@ func (r *Runner) context(st *State) []llm.Message {
 	// 动态段放在历史之后，而不是拼进 message 0：这样历史前缀（system + 摘要 +
 	// 更早的对话）跨轮稳定，只有最后的用户消息和这段动态注入会变。
 	out = append(out, r.SystemTail...)
-	return out
+	return llm.RepairToolAdjacency(out)
 }
 
 // fit 给出这一轮真正发出去的消息，保证不超过 budget。
@@ -883,11 +883,20 @@ func (r *Runner) advanceSummary(st *State, budget, used int) (tried, ok bool) {
 
 	covered := st.covered()
 	live := st.Messages[covered:]
-	// 按「真正会发出去的样子」量尾巴：较早的工具输出发出去时是折叠过的，
-	// 拿原文量会把尾巴算得过大、收走太多。折叠不改条数，下标仍然对得上。
-	cut := llm.TailStart(llm.WithoutRuntimeErrors(r.foldLive(st, covered, live)), tailKeepBudget(room))
-	if cut <= 0 {
+	// 分界点按发出去的样子算（运行错误不进模型），再映射回原历史的下标。
+	// 直接拿过滤后的下标去切原历史，会把 tool 结果留在分界点上。
+	folded := r.foldLive(st, covered, live)
+	cutVisible := llm.TailStart(llm.WithoutRuntimeErrors(folded), tailKeepBudget(room))
+	if cutVisible <= 0 {
 		return false, false
+	}
+	cut := 0
+	seen := 0
+	for cut < len(folded) && seen < cutVisible {
+		if !llm.IsRuntimeError(folded[cut]) {
+			seen++
+		}
+		cut++
 	}
 	r.emit(Event{
 		Kind: "compact.start", Phase: st.Phase, Iter: st.Iteration,

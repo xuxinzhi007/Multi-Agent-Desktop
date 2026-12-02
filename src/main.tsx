@@ -19,17 +19,54 @@ function mount(node: ReactNode) {
   )
 }
 
-// 只有一套页面。宿主按三级判定，顺序不能调换：
-//   1) 原生窗口：等宿主注入 globalThis.mygo（注入比 React 启动慢，必须等）；
-//   2) 浏览器 + 桌面进程在跑：连它内嵌的网关，装上同签名的 HTTP runtime。
-//
-//      于是浏览器里跑的就是**桌面这一套界面**，数据、交互、审批全部一致，
-//      不再维护第二套网页（旧的 /remote 只读工作台已删除）；
-//   3) 两者都没有：才装预览替身（假数据，写操作会显式说"未真正执行"）。
-async function boot() {
-  if (await waitForHostRuntime()) return
-  if (await installHttpRuntime()) return
-  await installPreviewRuntime()
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | false> {
+  return new Promise((resolve) => {
+    const t = window.setTimeout(() => resolve(false), ms)
+    p.then(
+      (v) => {
+        window.clearTimeout(t)
+        resolve(v)
+      },
+      () => {
+        window.clearTimeout(t)
+        resolve(false)
+      },
+    )
+  })
 }
 
-void boot().then(() => mount(<App />))
+async function gatewayUp(): Promise<boolean> {
+  try {
+    const res = await fetch('http://127.0.0.1:8780/api/status', { cache: 'no-store' })
+    if (!res.ok) return false
+    const body = (await res.json()) as { gateway?: boolean }
+    return body.gateway === true
+  } catch {
+    return false
+  }
+}
+
+async function localAgentCount(): Promise<number> {
+  const g = globalThis as { mygo?: { call?: (method: string) => Promise<unknown> } }
+  const list = await g.mygo?.call?.('API.ListAgents')
+  return Array.isArray(list) ? list.length : 0
+}
+
+// 浏览器没有宿主，直接连 8780。
+// 桌面窗口有宿主，但后开的进程自己没有会话；本进程名单是空的、执行端还在时，改用执行端的数据。
+async function boot() {
+  const host = await withTimeout(waitForHostRuntime(), 1500)
+  if (!host) {
+    if (await withTimeout(installHttpRuntime(), 2000)) return
+    await installPreviewRuntime()
+    return
+  }
+  const remote = await withTimeout(gatewayUp(), 800)
+  const n = await withTimeout(localAgentCount(), 800)
+  const local = typeof n === 'number' ? n : 0
+  if (remote && local === 0) {
+    await withTimeout(installHttpRuntime({ force: true, quiet: true }), 2500)
+  }
+}
+
+void boot().finally(() => mount(<App />))

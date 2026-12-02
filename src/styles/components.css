@@ -328,13 +328,10 @@
   --card-accent: var(--accent-primary);
   /* 少 agent 时铺满可用宽度，多 agent 时保持可读的最小宽度并横向滚动。
      basis 0 + min-width 是让它「能伸能缩但不塌」的标准写法。 */
-  flex: 1 1 0;
-  min-width: 288px;
-  max-width: 460px;
-  /* 高度跟着内容：之前卡片被拉成整列高，空闲 agent 的卡片中间
-     是一大片空白，四个并排时看起来像四个空箱子。 */
+  flex: 1 1 280px;
+  min-width: 260px;
+  max-width: 420px;
   align-self: flex-start;
-  max-height: 100%;
   display: flex;
   flex-direction: column;
   position: relative;
@@ -1121,7 +1118,7 @@
   gap: var(--space-2);
 }
 .c-settings__grid--3 {
-  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
 }
 .c-settings__option--tile {
   flex-direction: column;
@@ -1131,6 +1128,7 @@
 }
 .c-settings__option--tile .c-settings__option-desc {
   margin-top: 0;
+  min-width: 0;
 }
 
 /* 复选标记 */

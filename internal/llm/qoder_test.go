@@ -15,19 +15,19 @@ import (
 
 func TestThinkingEnabledSplitsQoderModels(t *testing.T) {
 	on := Config{Provider: "qoder", Model: "Qwen3.8-Max"}
-	if !ThinkingEnabled(on) || thinkingLabel(on) != "中" || chatBudget(on) != 180*time.Second || wireEffort(on) != "medium" {
-		t.Fatalf("empty thinking: on=%v label=%s budget=%s effort=%s", ThinkingEnabled(on), thinkingLabel(on), chatBudget(on), wireEffort(on))
+	if !ThinkingEnabled(on) || thinkingLabel(on) != "中" || wireEffort(on) != "medium" {
+		t.Fatalf("empty thinking: on=%v label=%s effort=%s", ThinkingEnabled(on), thinkingLabel(on), wireEffort(on))
 	}
 	high := Config{Provider: "qoder", Model: "Qwen3.8-Max", Thinking: "high"}
-	if wireEffort(high) != "high" || chatBudget(high) != 5*time.Minute {
-		t.Fatalf("high effort budget=%s wire=%s", chatBudget(high), wireEffort(high))
+	if wireEffort(high) != "high" {
+		t.Fatalf("high effort wire=%s", wireEffort(high))
 	}
 	off := Config{Provider: "qoder", Model: "Qwen3.8-Max", Thinking: "off"}
-	if ThinkingEnabled(off) || thinkingLabel(off) != "思考关" || chatBudget(off) != 180*time.Second {
-		t.Fatalf("explicit off: on=%v label=%s budget=%s", ThinkingEnabled(off), thinkingLabel(off), chatBudget(off))
+	if ThinkingEnabled(off) || thinkingLabel(off) != "思考关" {
+		t.Fatalf("explicit off: on=%v label=%s", ThinkingEnabled(off), thinkingLabel(off))
 	}
 	plain := Config{Provider: "qoder", Model: "Efficient"}
-	if ThinkingEnabled(plain) || chatBudget(plain) != 180*time.Second {
+	if ThinkingEnabled(plain) {
 		t.Fatal("non-reasoning model should stay off")
 	}
 	if !ThinkingEnabled(Config{Provider: "deepseek", Model: "deepseek-chat"}) {
@@ -189,8 +189,10 @@ func TestQoderIdentityUsesSavedLoginWhenKeyIsStale(t *testing.T) {
 	if err != nil || id.Access != "dt-new" || id.UserID != "user-new" {
 		t.Fatalf("identity = %+v err=%v", id, err)
 	}
-	if _, err := qoderIdentity("pt-other"); err == nil || !strings.Contains(err.Error(), "需要先在设置里保存") {
-		t.Fatalf("pat err = %v", err)
+	// 已经有一份有效登录时，调用方手里的 pt- 不再当成另一套账号。
+	id, err = qoderIdentity("pt-other")
+	if err != nil || id.Access != "dt-new" {
+		t.Fatalf("saved login should serve a pt- caller: %+v err=%v", id, err)
 	}
 	quotaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("authorization") != "Bearer dt-new" {
@@ -214,6 +216,88 @@ func TestQoderIdentityUsesSavedLoginWhenKeyIsStale(t *testing.T) {
 	}
 	if _, err := QoderAccountStatus(context.Background(), "dt-old"); err != nil {
 		t.Fatalf("连接检查比执行更严，会把能用的账号报成未生效：%v", err)
+	}
+}
+
+func TestQoderImportCopiesLocalLoginAndDoesNotWriteItBack(t *testing.T) {
+	dir := t.TempDir()
+	pi := filepath.Join(dir, "pi", "auth.json")
+	own := filepath.Join(dir, "app", "qoder-auth.json")
+	if err := os.MkdirAll(filepath.Dir(pi), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const original = `{
+  "qoder": {"type":"oauth","access":"jt-from-pi","refresh":"pat|pt-saved|rt|user-pi|machine-pi","expires":1893456000000,"userID":"user-pi","machineID":"machine-pi"}
+}`
+	if err := os.WriteFile(pi, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prevAuth, prevStore, prevImport := qoderAuthPath, qoderStorePath, qoderImportPath
+	qoderAuthPath = ""
+	qoderStorePath = own
+	qoderImportPath = pi
+	t.Cleanup(func() {
+		qoderAuthPath, qoderStorePath, qoderImportPath = prevAuth, prevStore, prevImport
+	})
+
+	c, ok := readQoderCreds()
+	if !ok || c.Access != "jt-from-pi" || c.UserID != "user-pi" {
+		t.Fatalf("import = %+v ok=%v", c, ok)
+	}
+	ownBytes, err := os.ReadFile(own)
+	if err != nil || !strings.Contains(string(ownBytes), "jt-from-pi") {
+		t.Fatalf("own store = %s err=%v", ownBytes, err)
+	}
+	piBytes, err := os.ReadFile(pi)
+	if err != nil || string(piBytes) != original {
+		t.Fatalf("pi file was rewritten: %s err=%v", piBytes, err)
+	}
+}
+
+func TestQoderExpiredPATLoginIsRenewedFromSavedKey(t *testing.T) {
+	dir := t.TempDir()
+	prevAuth := qoderAuthPath
+	qoderAuthPath = filepath.Join(dir, "qoder-auth.json")
+	t.Cleanup(func() { qoderAuthPath = prevAuth })
+	if err := writeQoderCreds(qoderCreds{
+		Access:    "jt-old",
+		Refresh:   "pat|pt-saved|rt-old|user-pat|machine-1",
+		Expires:   time.Now().Add(-time.Hour),
+		UserID:    "user-pat",
+		MachineID: "machine-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/jobToken/exchange":
+			var body struct {
+				PersonalToken string `json:"personal_token"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.PersonalToken != "pt-saved" {
+				http.Error(w, "bad pat", http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"token":"jt-new","refresh_token":"rt-new","expires_in":3600}`))
+		case "/api/v1/userinfo":
+			_, _ = w.Write([]byte(`{"id":"user-pat","name":"Ada"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	prevAPI := qoderOpenAPI
+	qoderOpenAPI = srv.URL
+	t.Cleanup(func() { qoderOpenAPI = prevAPI })
+
+	id, err := qoderIdentity("jt-session-copy")
+	if err != nil || id.Access != "jt-new" || id.UserID != "user-pat" {
+		t.Fatalf("identity = %+v err=%v", id, err)
+	}
+	saved, ok := readQoderCreds()
+	if !ok || saved.Access != "jt-new" || !strings.HasPrefix(saved.Refresh, "pat|pt-saved|") {
+		t.Fatalf("own store = %+v ok=%v", saved, ok)
 	}
 }
 

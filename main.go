@@ -1661,19 +1661,6 @@ func main() {
 		fmt.Print(cliUsage)
 		return
 	}
-	if !cli.Headless && gatewayAlive(gatewayBase()) {
-		log.Printf("执行端已在 %s，这个窗口只作界面，不再另起一套", gatewayAddr())
-		var attached *mygo.Window
-		mygo.App.WhenReady(func() {
-			attached = continueDesktop(false, nil)
-			_ = attached
-		})
-		if err := mygo.App.Run(); err != nil {
-			log.Fatal(err)
-		}
-		return
-	}
-
 	cfg := llm.Config{}
 	var mgr *agent.Manager
 	var win *mygo.Window
@@ -1750,6 +1737,7 @@ func main() {
 	// 持久化到用户数据目录
 	dataDir := mustDataDir()
 	_ = os.MkdirAll(dataDir, 0o755)
+	llm.UseQoderStore(filepath.Join(dataDir, "qoder-auth.json"))
 
 	// 会话事件日志：单文件 SQLite，生命周期跟随桌面。打不开只降级，不阻断启动。
 	if ms, memErr := memory.Open(filepath.Join(dataDir, "memory.db")); memErr != nil {
@@ -1853,8 +1841,12 @@ func main() {
 		cliRemote = newRemoteRuntime(gatewayBase())
 		log.Printf("执行端已在 %s，终端只作界面，不再另起一套", gatewayAddr())
 	}
+	if !cli.Headless && os.Getenv("MYGO_GENERATE") == "" && gatewayAlive(gatewayBase()) {
+		desktopRemote = true
+		log.Printf("执行端已在 %s，这个窗口只作界面，不再另起一套", gatewayAddr())
+	}
 	var img string
-	if cliRemote == nil {
+	if cliRemote == nil && !desktopRemote {
 		if err := os.MkdirAll(dataDir, 0755); err == nil {
 			img = filepath.Join(dataDir, "images")
 			_ = os.MkdirAll(img, 0o755)
@@ -1928,19 +1920,52 @@ func main() {
 	roster := &channelFeed{ch: channels, api: api}
 	mgr.SetChannels(roster)
 	cliSettings = settings
+	if cliRemote != nil || desktopRemote {
+		var bound bool
+		reclaimExecutor = func() bool {
+			if !bound && gatewayAlive(gatewayBase()) {
+				return false
+			}
+			if !bound {
+				if err := listenGateway(api, mgr, dataDir, &gwHost); err != nil {
+					return false
+				}
+				bound = true
+			}
+			if err := os.MkdirAll(dataDir, 0o755); err != nil {
+				return false
+			}
+			imgPath := filepath.Join(dataDir, "images")
+			_ = os.MkdirAll(imgPath, 0o755)
+			mgr.SetImageDir(imgPath)
+			mgr.SetObservDir(filepath.Join(dataDir, "observ"))
+			if err := mgr.SetStore(filepath.Join(dataDir, "agents.json")); err != nil {
+				log.Printf("takeover store: %v", err)
+				return false
+			}
+			mgr.RestorePermissions()
+			holdFeishuHub(api, dataDir, feishu.DefaultLockPath())
+			cliRemote = nil
+			desktopRemote = false
+			return true
+		}
+	}
 
 	// 谁先占住网关谁就是执行端。终端自己当执行端时也听 8780，
 	// 后开的桌面窗口只接这边，不再起第二套。
 	if cli.Headless && cliRemote == nil {
-		listenGateway(api, mgr, dataDir, &gwHost)
+		_ = listenGateway(api, mgr, dataDir, &gwHost)
 	}
-	if !cli.Headless {
+	if !cli.Headless && desktopRemote {
+		go watchExecutor()
+	}
+	if !cli.Headless && !desktopRemote {
 		attachFeishuHub(api, dataDir)
 		api.syncFeishu()
 
 		// 内嵌网关：桌面进程直接挂 HTTP/SSE。初始化或监听失败只记日志，
 		// 绝不能阻断桌面启动；失败时网关指针为 nil，前端显示「未启用」。
-		listenGateway(api, mgr, dataDir, &gwHost)
+		_ = listenGateway(api, mgr, dataDir, &gwHost)
 
 		// 心跳在窗口创建前启动；任务只入队 Prompt，仍走现有审批与队列。
 		if planSvc != nil {
@@ -1982,9 +2007,9 @@ func main() {
 }
 
 // listenGateway 让本进程成为执行端。地址已被占用就保持界面，不再绑第二次。
-func listenGateway(api *API, mgr *agent.Manager, dataDir string, gwHost *atomic.Pointer[gwhost.Host]) {
+func listenGateway(api *API, mgr *agent.Manager, dataDir string, gwHost *atomic.Pointer[gwhost.Host]) error {
 	if api == nil || mgr == nil || gwHost == nil {
-		return
+		return errors.New("gateway: missing deps")
 	}
 	host, gwErr := gwhost.New(gwhost.Deps{
 		Manager:   mgr,
@@ -1994,15 +2019,31 @@ func listenGateway(api *API, mgr *agent.Manager, dataDir string, gwHost *atomic.
 	})
 	if gwErr != nil {
 		log.Printf("gateway: init failed: %v", gwErr)
-		return
+		return gwErr
 	}
-	if err := host.Start(gatewayAddr(), os.Getenv("MAD_GATEWAY_TOKEN")); err != nil {
+	err := host.Start(gatewayAddr(), os.Getenv("MAD_GATEWAY_TOKEN"))
+	if err != nil {
 		log.Printf("gateway: listen %s failed: %v", gatewayAddr(), err)
 	} else {
 		log.Printf("gateway: listening on %s", gatewayAddr())
 	}
 	gwHost.Store(host)
 	api.gw = gwHost.Load()
+	return err
+}
+
+func watchExecutor() {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for range t.C {
+		if gatewayAlive(gatewayBase()) {
+			continue
+		}
+		if reclaimExecutor != nil && reclaimExecutor() {
+			log.Printf("执行端已退出，这个窗口接上了同一份会话")
+			return
+		}
+	}
 }
 
 // attachFeishuHub 只在执行端调用。已经有执行端时，这边不拨飞书。
@@ -2027,6 +2068,13 @@ func holdFeishuHub(api *API, dataDir, lockPath string) {
 }
 
 func openDesktopWindow(api *API) *mygo.Window {
+	return openDesktopWindowAt(api, "/")
+}
+
+func openDesktopWindowAt(api *API, url string) *mygo.Window {
+	if url == "" {
+		url = "/"
+	}
 	w := mygo.NewWindow(mygo.WindowOptions{
 		Title:           "Multi-Agent Desktop",
 		Width:           1200,
@@ -2035,7 +2083,7 @@ func openDesktopWindow(api *API) *mygo.Window {
 		MinHeight:       600,
 		BackgroundColor: "#0a0c10",
 		StateKey:        "main",
-		URL:             "/",
+		URL:             url,
 	})
 	if api != nil {
 		api.win = w
@@ -2043,6 +2091,9 @@ func openDesktopWindow(api *API) *mygo.Window {
 	// 页面用不到摄像头、麦克风和定位。不挂这个回调时，
 	// WebView 对应用自己的页面默认放行，安装后就会弹这些权限。
 	denyPagePermissions(w)
+	w.Page().OnDidFailLoad(func(e *mygo.LoadError) {
+		log.Printf("页面没有打开：%s (%d) %s", e.URL, e.Code, e.Description)
+	})
 	return w
 }
 

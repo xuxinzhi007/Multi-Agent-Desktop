@@ -82,6 +82,24 @@ func TestCompactKeepsTailAndDropsBulk(t *testing.T) {
 	}
 }
 
+func TestRepairDropsToolResultLeftAfterSummary(t *testing.T) {
+	out := RepairToolAdjacency([]Message{
+		{Role: "system", Content: "更早的对话已经压缩成摘要"},
+		{Role: "tool", ToolID: "gone", Content: "被切下来的结果"},
+		{Role: "user", Content: "继续"},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "c1", Name: "read_file", Input: []byte(`{}`)}}},
+		{Role: "tool", ToolID: "c1", Content: "还在"},
+	})
+	for _, m := range out {
+		if m.Role == "tool" && m.ToolID == "gone" {
+			t.Fatal("孤立的 tool 结果还在")
+		}
+	}
+	if len(out) != 4 {
+		t.Fatalf("len=%d %#v", len(out), out)
+	}
+}
+
 func TestCompactKeepsLatestUserWhole(t *testing.T) {
 	latest := "当前问题" + strings.Repeat("甲", 3000)
 	system := "系统约束保持完整" + strings.Repeat("规", 40)

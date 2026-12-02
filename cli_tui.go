@@ -1862,6 +1862,10 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		m.finishLiveCells()
 		m.execDown = true
 		m.pushSystem("执行端断开了，正在自动重连（不另起一套）。")
+	case "runtime.local":
+		m.remote = nil
+		m.execDown = false
+		m.pushSystem("原来的执行端已退出，这台终端接上了同一份会话。")
 	case "runtime.up":
 		m.execDown = false
 		m.pushSystem("执行端回来了，接着说。")

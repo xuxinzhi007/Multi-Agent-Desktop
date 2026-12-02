@@ -124,12 +124,7 @@ func (c *qoderClient) Stream(ctx context.Context, msgs []Message) (<-chan Chunk,
 	if c.cfg.APIKey == "" {
 		return nil, fmt.Errorf("%w（当前 provider: qoder）", ErrMissingAPIKey)
 	}
-	var cancel context.CancelFunc
-	if _, ok := ctx.Deadline(); !ok {
-		ctx, cancel = context.WithTimeout(ctx, chatBudget(c.cfg))
-	} else {
-		cancel = func() {}
-	}
+	ctx, cancel := boundChat(ctx)
 	resp, err := qoderPost(ctx, c.client, c.cfg, msgs, nil)
 	if err != nil {
 		cancel()
@@ -257,6 +252,9 @@ func qoderTurnStream(ctx context.Context, client *http.Client, cfg Config, msgs 
 		return !d.done
 	})
 	turn.Usage = lastUsage
+	if stopped := streamStop(ctx); stopped != nil {
+		return Turn{}, stopped
+	}
 	if ctx.Err() != nil {
 		return Turn{}, ctx.Err()
 	}
@@ -387,11 +385,15 @@ func qoderPost(ctx context.Context, client *http.Client, cfg Config, msgs []Mess
 	}
 	resp, err := do(client, req)
 	if err != nil {
+		if stopped := streamStop(ctx); stopped != nil {
+			return nil, stopped
+		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, fmt.Errorf("模型这次没有在时限内回答")
 		}
 		return nil, fmt.Errorf("qoder: %s: %w", thinkingLabel(cfg), err)
 	}
+	noteStream(ctx)
 	if resp.StatusCode != http.StatusOK {
 		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
 		resp.Body.Close()
@@ -536,7 +538,11 @@ func qoderRead(ctx context.Context, r io.Reader, emit func(qoderDelta) bool) err
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
 	for sc.Scan() {
+		noteStream(ctx)
 		if ctx.Err() != nil {
+			if stopped := streamStop(ctx); stopped != nil {
+				return stopped
+			}
 			return ctx.Err()
 		}
 		line := strings.TrimSpace(sc.Text())
@@ -611,6 +617,9 @@ func qoderRead(ctx context.Context, r io.Reader, emit func(qoderDelta) bool) err
 		}
 	}
 	if err := sc.Err(); err != nil {
+		if stopped := streamStop(ctx); stopped != nil {
+			return stopped
+		}
 		return err
 	}
 	emit(qoderDelta{done: true})

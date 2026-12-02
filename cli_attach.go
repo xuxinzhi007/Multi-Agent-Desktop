@@ -20,6 +20,12 @@ import (
 // cliRemote 非空时，本进程只是界面。会话、模型和飞书都在已经占住网关的那边。
 var cliRemote *remoteRuntime
 
+// desktopRemote 为真时，后开的桌面窗口只接已有执行端，自己先不占会话库和网关。
+var desktopRemote bool
+
+// reclaimExecutor 在执行端已经退出时，让这个进程接过同一份会话。
+var reclaimExecutor func() bool
+
 func gatewayAddr() string {
 	if v := strings.TrimSpace(os.Getenv("MAD_GATEWAY_ADDR")); v != "" {
 		return v
@@ -220,6 +226,10 @@ func (r *remoteRuntime) stream(ctx context.Context, fn func(event string, data a
 			}
 		} else {
 			fails++
+			if !gatewayAlive(r.base) && reclaimExecutor != nil && reclaimExecutor() {
+				fn("runtime.local", map[string]any{})
+				return
+			}
 			// 连上过一次，或者连续失败三次，才认为真断了。
 			if !down && (connectedOnce || fails >= 3) {
 				down = true

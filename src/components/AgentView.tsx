@@ -88,10 +88,13 @@ type TranscriptRow = { kind: 'msg'; m: Message; calls: PeerCall[]; idx: number }
 
 function transcriptRows(visible: Shown[], errorAt: number, error?: string): TranscriptRow[] {
   const rows: TranscriptRow[] = []
+  const already =
+    !!error &&
+    visible.some((row) => row.m.role === 'system' && (row.m.content || '') === `运行错误：${error}`)
   for (let i = 0; i < errorAt && i < visible.length; i++) {
     rows.push({ kind: 'msg', m: visible[i].m, calls: visible[i].calls, idx: i })
   }
-  if (error) rows.push({ kind: 'err', text: error })
+  if (error && !already) rows.push({ kind: 'err', text: error })
   for (let i = errorAt; i < visible.length; i++) {
     rows.push({ kind: 'msg', m: visible[i].m, calls: visible[i].calls, idx: i })
   }

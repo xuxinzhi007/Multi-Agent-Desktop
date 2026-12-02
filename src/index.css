@@ -46,6 +46,8 @@
 
   /* --- 强调色（品牌蓝）--- */
   --accent-primary: #4d8cf0;
+  --tone: var(--accent-primary);
+  --avatar-color: #5b9dff;
   --accent-secondary: #3d74cc;
   --accent-hover: #5f9bf5;
   --accent-active: #3a6fc4;
@@ -124,6 +126,8 @@
 
   /* --- 强调色（品牌蓝，亮主题下更深保证对比度）--- */
   --accent-primary: #3b7de0;
+  --tone: var(--accent-primary);
+  --avatar-color: #5b9dff;
   --accent-secondary: #2f68c0;
   --accent-hover: #4d8cf0;
   --accent-active: #2a5eb0;

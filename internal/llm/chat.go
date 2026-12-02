@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"multi-agent-desktop/internal/tool"
@@ -58,25 +60,50 @@ func NewChatModel(cfg Config) *ChatModel {
 	return &ChatModel{cfg: cfg, client: httpClient}
 }
 
-func boundChat(ctx context.Context, cfg Config) (context.Context, context.CancelFunc) {
+// streamIdle 只在上游完全没有新字节时停下。
+// 思考和长任务可以一直继续；中间只要还在出字，时限就重新计算。
+var streamIdle = 15 * time.Minute
+
+var errStreamIdle = errors.New("上游一段时间没有新输出，这次调用停了")
+
+type idleTouch struct{}
+
+func boundChat(ctx context.Context) (context.Context, context.CancelFunc) {
 	if _, ok := ctx.Deadline(); ok {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, chatBudget(cfg))
+	ctx, cancel := context.WithCancelCause(ctx)
+	var mu sync.Mutex
+	stopped := false
+	timer := time.AfterFunc(streamIdle, func() { cancel(errStreamIdle) })
+	ctx = context.WithValue(ctx, idleTouch{}, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if !stopped {
+			timer.Reset(streamIdle)
+		}
+	})
+	return ctx, func() {
+		mu.Lock()
+		stopped = true
+		timer.Stop()
+		mu.Unlock()
+		cancel(context.Canceled)
+	}
 }
 
-// chatBudget 是这一轮等上游的上限。
-// 高和更高才放宽到 5 分钟。中等及以下保持 180 秒，避免普通问题空等。
-func chatBudget(cfg Config) time.Duration {
-	if !ThinkingEnabled(cfg) {
-		return 180 * time.Second
+func noteStream(ctx context.Context) {
+	fn, _ := ctx.Value(idleTouch{}).(func())
+	if fn != nil {
+		fn()
 	}
-	switch wireEffort(cfg) {
-	case "high", "xhigh", "max":
-		return 5 * time.Minute
-	default:
-		return 180 * time.Second
+}
+
+func streamStop(ctx context.Context) error {
+	if errors.Is(context.Cause(ctx), errStreamIdle) {
+		return errStreamIdle
 	}
+	return nil
 }
 
 // Effort 是这一轮的推理强度。空值和 on 都是 medium。
@@ -198,7 +225,7 @@ type wireToolCall struct {
 // 这里把 OpenAI 的 tool_calls 归一化成结构化的 Call，
 // 模型层的格式差异到此为止 —— 循环和工具层不需要知道协议细节。
 func (c *ChatModel) Turn(ctx context.Context, msgs []Message, tools []tool.Spec) (Turn, error) {
-	ctx, cancel := boundChat(ctx, c.cfg)
+	ctx, cancel := boundChat(ctx)
 	defer cancel()
 	return AnswerDespiteImages(msgs, func(msgs []Message) (Turn, error) {
 		return c.turnNow(ctx, msgs, tools)
@@ -269,7 +296,7 @@ func (c *ChatModel) turnNow(ctx context.Context, msgs []Message, tools []tool.Sp
 // 文本和推理增量通过 onDelta 立刻送出。tool_calls 按 index 拼完，
 // arguments 必须是完整 JSON，才放进返回的 Turn。拼不齐、上游报错或 ctx 取消都返回 error，不带半截参数。
 func (c *ChatModel) TurnStream(ctx context.Context, msgs []Message, tools []tool.Spec, onDelta func(Delta)) (Turn, error) {
-	ctx, cancel := boundChat(ctx, c.cfg)
+	ctx, cancel := boundChat(ctx)
 	defer cancel()
 	if onDelta == nil {
 		onDelta = func(Delta) {}
@@ -357,8 +384,12 @@ func (c *ChatModel) postChat(ctx context.Context, msgs []Message, tools []tool.S
 
 	resp, err := do(c.client, httpReq)
 	if err != nil {
+		if stopped := streamStop(ctx); stopped != nil {
+			return nil, stopped
+		}
 		return nil, fmt.Errorf("llm: do: %w", err)
 	}
+	noteStream(ctx)
 	return resp, nil
 }
 
@@ -424,7 +455,11 @@ func readToolStream(ctx context.Context, r io.Reader, onDelta func(Delta)) (Turn
 	var lastUsage json.RawMessage
 	saw := false
 	for sc.Scan() {
+		noteStream(ctx)
 		if ctx.Err() != nil {
+			if stopped := streamStop(ctx); stopped != nil {
+				return Turn{}, stopped
+			}
 			return Turn{}, ctx.Err()
 		}
 		line := strings.TrimSpace(sc.Text())
@@ -488,12 +523,18 @@ func readToolStream(ctx context.Context, r io.Reader, onDelta func(Delta)) (Turn
 		}
 	}
 	if err := sc.Err(); err != nil {
+		if stopped := streamStop(ctx); stopped != nil {
+			return Turn{}, stopped
+		}
 		if ctx.Err() != nil {
 			return Turn{}, ctx.Err()
 		}
 		return Turn{}, fmt.Errorf("llm: read stream: %w", err)
 	}
 	if ctx.Err() != nil {
+		if stopped := streamStop(ctx); stopped != nil {
+			return Turn{}, stopped
+		}
 		return Turn{}, ctx.Err()
 	}
 	calls, truncated, err := callsFromAcc(acc)

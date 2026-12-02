@@ -264,6 +264,43 @@ func TestFitNeverSplitsToolCallFromResult(t *testing.T) {
 	}
 }
 
+// 会话里夹着「运行错误」时，分界点是按删掉这些消息之后算的。
+// 这个下标不能直接拿去切原历史，否则 tool 结果会落在分界点上。
+func TestFitCutSkipsRuntimeErrorWithoutSplittingTool(t *testing.T) {
+	sum := &countingSummarizer{}
+	r := &Runner{Summarize: sum.fn()}
+	var msgs []llm.Message
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("c%d", i)
+		msgs = append(msgs,
+			llm.Message{Role: "user", Content: strings.Repeat("问", 50)},
+			llm.Message{Role: "system", Content: llm.RuntimeErrorPrefix + "上一次失败"},
+			llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: id, Name: "read_file", Input: json.RawMessage(`{"path":"a.go"}`)}}},
+			llm.Message{Role: "tool", ToolID: id, Content: strings.Repeat("文", 90)},
+		)
+	}
+	st := &State{Messages: msgs}
+	out := r.fit(st, 800)
+	if st.SummaryCovered == 0 {
+		t.Fatal("应该压缩")
+	}
+	if st.Messages[st.SummaryCovered].Role == "tool" {
+		t.Fatal("分界点落在 tool 结果上")
+	}
+	open := map[string]bool{}
+	for _, m := range out {
+		if m.Role == "system" && strings.HasPrefix(m.Content, llm.RuntimeErrorPrefix) {
+			t.Fatal("运行错误不该发给模型")
+		}
+		for _, c := range m.ToolCalls {
+			open[c.ID] = true
+		}
+		if m.Role == "tool" && !open[m.ToolID] {
+			t.Fatalf("上下文里有一条没有调用的工具结果：%s", m.ToolID)
+		}
+	}
+}
+
 // 旧检查点只有摘要、没有分界点：摘要不能丢，第一次压缩时当作「已有摘要」带上。
 func TestLegacyCheckpointSummaryIsCarriedForward(t *testing.T) {
 	raw := `{"id":"legacy","messages":[{"role":"user","content":"老会话"}],"summary":"老摘要","summaryAtIter":3,"summaryDroppedTokens":900}`

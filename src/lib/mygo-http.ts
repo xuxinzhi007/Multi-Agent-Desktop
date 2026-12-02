@@ -131,7 +131,7 @@ function parse(raw: string): unknown {
 /**
  * 装上 HTTP 版 runtime。返回 false 表示网关不可达（调用方应退到预览）。
  */
-export async function installHttpRuntime(): Promise<boolean> {
+export async function installHttpRuntime(opts?: { force?: boolean; quiet?: boolean }): Promise<boolean> {
   const base = baseURL()
   const token = readToken()
   if (!(await probe(base, token))) {
@@ -141,7 +141,7 @@ export async function installHttpRuntime(): Promise<boolean> {
 
   const bus = eventBus(base, token)
   const g = globalThis as { mygo?: unknown }
-  if (g.mygo) return true // 宿主注入的先到，优先用真宿主
+  if (g.mygo && !opts?.force) return true // 宿主注入的先到，优先用真宿主
 
   const noop = async () => {}
   const call = async (method: string, ...args: unknown[]) => {
@@ -210,8 +210,10 @@ export async function installHttpRuntime(): Promise<boolean> {
     },
   }
 
-  document.documentElement.dataset.web = '1'
-  document.title = 'Multi-Agent Desktop · Web'
+  if (!opts?.quiet) {
+    document.documentElement.dataset.web = '1'
+    document.title = 'Multi-Agent Desktop · Web'
+  }
   console.info('[web] 已连接桌面进程网关：' + base + '（真实数据）')
   return true
 }
