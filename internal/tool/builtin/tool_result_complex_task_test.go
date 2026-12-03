@@ -22,6 +22,7 @@ const (
 	czCoreLines   = 3000
 	czDefLine     = 2417 // 定义落在第 2417 行，第二页之外
 	czCallerFiles = 800
+	czCallsPerFile = 5 // 每文件 5 条调用，总共 4000 条命中，必然超一页
 	czFnName      = "TargetSymbol"
 )
 
@@ -54,11 +55,14 @@ func czBuildProject(t *testing.T) (dir string, stamp *string) {
 
 	callers := filepath.Join(dir, "callers")
 	os.MkdirAll(callers, 0o755)
-	pad := strings.Repeat("说明", 20)
+	pad := strings.Repeat("说明", 120)
 	for i := 0; i < czCallerFiles; i++ {
-		body := fmt.Sprintf("package callers\n\n// c%04d %s\nfunc C%04d() int {\n\tv, _ := %s(%d, \"x\")\n\treturn v\n}\n",
-			i, pad, i, czFnName, i)
-		os.WriteFile(filepath.Join(callers, fmt.Sprintf("c%04d.go", i)), []byte(body), 0o644)
+		var fb strings.Builder
+		fmt.Fprintf(&fb, "package callers\n\n// c%04d %s\n", i, pad)
+		for j := 0; j < czCallsPerFile; j++ {
+			fmt.Fprintf(&fb, "func C%04d_%d() int {\n\tv, _ := %s(%d, \"x\")\n\treturn v\n}\n", i, j, czFnName, i)
+		}
+		os.WriteFile(filepath.Join(callers, fmt.Sprintf("c%04d.go", i)), []byte(fb.String()), 0o644)
 	}
 	return dir, stamp
 }
@@ -93,12 +97,20 @@ func czCollectGrep(t *testing.T, reg *tool.Registry, args map[string]any, maxPag
 			a[k] = v
 		}
 		if cursor != "" {
-			a["cursor"] = cursor
+			// cursor 在 schema 里是 integer，传字符串会被参数校验拒掉。
+			n, err := strconv.Atoi(cursor)
+			if err != nil {
+				t.Fatalf("游标不是数字：%q", cursor)
+			}
+			a["cursor"] = n
 		}
 		in, _ := json.Marshal(a)
 		r := reg.Invoke(context.Background(), tool.Call{
 			ID: fmt.Sprintf("%s-%d", idPrefix, pages), Name: "grep", Input: in})
 		pages++
+		if r.Status == tool.StatusError {
+			t.Fatalf("第 %d 页报错（可能参数不合法）：%s", pages, headOf(r.Content, 200))
+		}
 		for _, ln := range strings.Split(r.Content, "\n") {
 			if strings.Contains(ln, "范围：") || strings.Contains(ln, "覆盖：") ||
 				strings.Contains(ln, "完整：") || strings.Contains(ln, "继续：") {
@@ -209,11 +221,13 @@ func TestComplexLocateSymbol(t *testing.T) {
 	t.Logf("去重命中 %d 行 = 定义 %d 处 + 调用 %d 处，涉及调用文件 %d 个",
 		len(uniq), defHits, callHits, len(callerSet))
 
+	wantCalls := czCallerFiles * czCallsPerFile
+
 	if defHits != 1 {
 		t.Fatalf("结论错：定义应该正好 1 处，实际 %d", defHits)
 	}
-	if callHits != czCallerFiles {
-		t.Fatalf("结论错：调用应该 %d 处，实际 %d", czCallerFiles, callHits)
+	if callHits != wantCalls {
+		t.Fatalf("结论错：调用应该 %d 处，实际 %d", wantCalls, callHits)
 	}
 	if len(callerSet) != czCallerFiles {
 		var miss []string

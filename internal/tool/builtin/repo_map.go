@@ -43,7 +43,9 @@ func (*RepoMap) Description() string {
 	return "List declarations (functions, types, consts) of Go/TS files under a directory with their line numbers, " +
 		"so you can navigate without reading whole files. Line numbers are 1-based; read_file offset is the 0-based line index, so pass line-1 as offset. " +
 		"Files and declarations named in the current request, or edited earlier in this session, come first. " +
-		"When the footer says 完整：否, pass cursor back to repo_map to continue the same listing. " +
+		"Each file lists at most 12 declarations. When some are omitted the footer says 完整：否; " +
+		"use focus or read_file for the rest — another page with cursor does not bring those declarations back. " +
+		"When the footer says 完整：否 and gives a cursor, pass that cursor back to continue a listing that ran out of lines. " +
 		"This is a fresh scan each call, not a stored index."
 }
 
@@ -190,22 +192,35 @@ func (r *RepoMap) Execute(ctx context.Context, raw json.RawMessage) tool.Result 
 		Scope:  "path=" + displayPath(in.Path),
 		Skip:   skip,
 	}
+	shownSyms := 0
+	totalSyms := 0
+	if shown > 0 {
+		shownSyms = countSymbols(files[:shown])
+		for _, f := range files[:shown] {
+			totalSyms += f.symsTotal
+		}
+	}
+	omitted := totalSyms - shownSyms
 	if stopped {
 		cov.Complete = false
 		cov.Cursor = fmt.Sprintf("%d", skip+lines)
 		cov.Covered = fmt.Sprintf("本页 %d 行", lines)
-	} else {
-		shownSyms := countSymbols(files[:shown])
-		totalSyms := 0
-		for _, f := range files[:shown] {
-			totalSyms += f.symsTotal
+		if omitted > 0 {
+			cov.Covered += fmt.Sprintf("，已列出的文件另有 %d 个声明未进入地图", omitted)
+			cov.Continue = fmt.Sprintf(
+				"同一工具，cursor=%s。被每文件上限截掉的声明不会出现在下一页，用 focus 点名或 read_file。",
+				cov.Cursor)
 		}
+	} else if omitted > 0 {
+		fmt.Fprintf(&b, "\n(%d files shown, %d/%d symbols, %dms)\n每个文件最多列 %d 个声明，另有 %d 个未列出。",
+			shown, shownSyms, totalSyms, time.Since(start).Milliseconds(), repoMapMaxSyms, omitted)
+		res.Content = b.String()
+		cov.Complete = false
+		cov.Covered = fmt.Sprintf("列出 %d/%d 个声明", shownSyms, totalSyms)
+		cov.Continue = "用 focus 点名要找的声明，或 read_file 读那个文件。不要把这一页当成这些文件的全部声明。"
+	} else {
 		fmt.Fprintf(&b, "\n(%d files shown, %d/%d symbols, %dms)",
 			shown, shownSyms, totalSyms, time.Since(start).Milliseconds())
-		if omitted := totalSyms - shownSyms; omitted > 0 {
-			fmt.Fprintf(&b, "\n每个文件最多列 %d 个声明，另有 %d 个未列出；用 focus 点名或 read_file 看剩下的。",
-				repoMapMaxSyms, omitted)
-		}
 		res.Content = b.String()
 		cov.Complete = true
 		cov.Covered = fmt.Sprintf("%d files shown", shown)

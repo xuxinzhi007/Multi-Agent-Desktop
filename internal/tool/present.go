@@ -64,6 +64,9 @@ type Coverage struct {
 	Span bool
 	// PathCursor 为真时，清单的游标是最后一条路径，不是条数。
 	PathCursor bool
+	// Continue 非空时，未完成的「继续」行用这句话，不再写 cursor。
+	// 用于截断之后带 cursor 也补不回来的情况，例如每个文件只列了前若干个声明。
+	Continue string
 }
 
 const footerRoom = 480
@@ -272,7 +275,11 @@ func composeScan(res Result) Result {
 	}
 	fmt.Fprintf(&b, "范围：%s\n覆盖：%s\n完整：%s\n", cov.Scope, cov.Covered, word)
 	if !cov.Complete {
-		fmt.Fprintf(&b, "继续：同一工具，cursor=%s\n", cov.Cursor)
+		if cov.Continue != "" {
+			fmt.Fprintf(&b, "继续：%s\n", cov.Continue)
+		} else {
+			fmt.Fprintf(&b, "继续：同一工具，cursor=%s\n", cov.Cursor)
+		}
 	}
 	res.Content += b.String()
 	if cov.Complete {
