@@ -542,8 +542,8 @@ func spawnBrief(t spawnTask, branch, iso string) string {
 // 做了什么 / 改了什么 / 卡在哪，而不是一段被砍掉尾巴的散文。
 // 超过上限时把全文落到 ObservDir，回传里附路径——静默补一个「…」
 // 会让父会话以为子任务只写了这么多，实测会被误读成「回传被截了」。
-// spawnSummaryBudget 是整批回传的总上限（rune）。工具结果按字节截到 8KB
-// （DefaultMaxResultBytes），CJK 一字最多 3 字节，2000 rune 留足余量。
+// spawnSummaryBudget 是整批回传的总上限（rune）。工具结果按字节截到一页
+// （ContentPageBytes，48KB；CJK 一字最多 3 字节，2000 rune 留足余量）。
 // 超总预算时整份落盘、回传只给精简版 + 路径，绝不让注册表从中间截断丢正文。
 const spawnSummaryBudget = 2000
 

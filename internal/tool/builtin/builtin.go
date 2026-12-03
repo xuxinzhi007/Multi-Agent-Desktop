@@ -453,7 +453,10 @@ func (r *ReadFile) Execute(ctx context.Context, raw json.RawMessage) tool.Result
 	}
 
 	// 按模型真正看到的字节停，停在完整行上。游标就是这里的 end。
-	page := tool.ContentPageBytes - readPageReserve
+	// 版本提示也算在这一页里：它附在内容末尾，漏算就会让注册表再裁一次，
+	// 被裁掉的行会被当成数据行扣掉游标，下一页就重复。
+	hint := versionHintScoped(r.Scope, abs)
+	page := tool.ContentPageBytes - readPageReserve - len(hint)
 	if page < 64 {
 		page = 64
 	}
@@ -477,7 +480,7 @@ func (r *ReadFile) Execute(ctx context.Context, raw json.RawMessage) tool.Result
 		sb.WriteString("(empty range)\n")
 	}
 	// 版本随内容一起回给模型：它必须有机会把 ifVersion 带回来。
-	res := tool.OK(sb.String() + versionHintScoped(r.Scope, abs))
+	res := tool.OK(sb.String() + hint)
 	scope := "path=" + in.Path
 	if in.Limit > 0 {
 		scope += fmt.Sprintf(" offset=%d limit=%d", start, in.Limit)
