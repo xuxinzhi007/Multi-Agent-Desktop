@@ -229,6 +229,16 @@ func changedTestFiles(changed []string) []string {
 // codeWorktreeFingerprint 给当前工作区里「已改动的代码文件」做一份签名。
 // bash 跑完前后各取一次，内容或集合有变就说明 shell 改了代码，要走 verify。
 // 没有 git、或拿不到状态时返回空串，前后都空则不误报。
+// WorktreeCacheStamp 是 verify 和扫描类能不能复用上一次结果的指纹。
+// HEAD 与已改动代码文件一起算。两边都空只表示当时没有可比较的变化，不能单独当成「永远没变过」。
+func WorktreeCacheStamp(workDir string) string {
+	head, err := gitOut(workDir, "rev-parse", "HEAD")
+	if err != nil {
+		head = ""
+	}
+	return strings.TrimSpace(head) + "\n" + codeWorktreeFingerprint(workDir)
+}
+
 func codeWorktreeFingerprint(workDir string) string {
 	if strings.TrimSpace(workDir) == "" {
 		return ""

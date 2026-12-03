@@ -605,7 +605,7 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			evidence.WriteByte('\n')
 			evidence.WriteString(res.Content)
 			evidence.WriteByte('\n')
-			if res.Status == tool.StatusOK || res.Status == tool.StatusTruncated {
+			if (res.Status == tool.StatusOK || res.Status == tool.StatusTruncated) && !res.Meta.NoProgress {
 				anySuccess = true
 				if isCodeWriteCall(c, res) || res.Meta.WroteCode {
 					dirtyCodeEdit = true

@@ -20,7 +20,7 @@ func tmpDir(t *testing.T) string {
 
 func invoke(t *testing.T, tl tool.Tool, args string) tool.Result {
 	t.Helper()
-	return tl.Execute(context.Background(), json.RawMessage(args))
+	return tool.Compose(tl.Execute(context.Background(), json.RawMessage(args)))
 }
 
 func commandJSON(t *testing.T, command string) string {
@@ -160,8 +160,8 @@ func TestReadFileOffsetLimit(t *testing.T) {
 	if strings.Contains(res.Content, "1\t1") {
 		t.Fatal("offset should skip first line")
 	}
-	if !strings.Contains(res.Content, "已截断") {
-		t.Fatal("should tell the model there is more")
+	if !strings.Contains(res.Content, "完整：是") || !strings.Contains(res.Content, "文件共 5 行") {
+		t.Fatal("显式 limit 读完该区间即完整，并写明文件总行数")
 	}
 }
 

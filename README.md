@@ -86,6 +86,6 @@ npm run cli -- -h                    # 全部参数
 
 ## 接下来
 
-贡献者、架构和已经落地的行为说明见 [docs/design.md](docs/design.md)。
+新人上手的流程图见 [docs/onboarding.md](docs/onboarding.md)。分主题流程图见 [docs/flows/README.md](docs/flows/README.md)。贡献者、架构和已经落地的行为说明见 [docs/design.md](docs/design.md)。
 
 许可证为 Apache License 2.0（见 `LICENSE`）。

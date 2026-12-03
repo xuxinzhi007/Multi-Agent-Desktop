@@ -47,6 +47,10 @@ const (
 
 func (*Verify) Name() string { return "verify" }
 
+func (*Verify) Present() tool.PresentKind { return tool.PresentLog }
+
+func (*Verify) CacheClass() tool.CacheClass { return tool.CacheStamp }
+
 // Writes 恒为 false：验证是只读动作，不触发审批。
 func (*Verify) Writes() bool { return false }
 

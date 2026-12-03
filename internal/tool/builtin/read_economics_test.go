@@ -30,17 +30,14 @@ func TestReadFileDefaultCap(t *testing.T) {
 	if res.Status != tool.StatusTruncated {
 		t.Fatalf("文件还有剩余，应为 truncated：%s", res.Status)
 	}
-	if !strings.Contains(res.Content, "line 2000") {
-		t.Fatal("应包含第 2000 行")
+	if !strings.Contains(res.Content, "line 1") {
+		t.Fatal("应从文件开头连续读")
 	}
-	if strings.Contains(res.Content, "line 2001") {
-		t.Fatal("默认不应返回第 2001 行（上限 2000）")
+	if strings.Contains(res.Content, "\tline 3000\n") {
+		t.Fatal("展示预算装不下整份文件时不应包含最后一行")
 	}
-	if !strings.Contains(res.Content, "本文件共 3000 行") {
-		t.Fatalf("应提示总行数与断点：%s", res.Content[len(res.Content)-80:])
-	}
-	if !strings.Contains(res.Content, "offset=2000") {
-		t.Fatalf("应给出可用的续读参数：%s", res.Content[len(res.Content)-80:])
+	if !strings.Contains(res.Content, "完整：否") || !strings.Contains(res.Content, "cursor=") {
+		t.Fatalf("应标明没读完并给出 cursor：%s", res.Content[len(res.Content)-120:])
 	}
 }
 
@@ -89,17 +86,14 @@ func TestRestoreObservationDefaultReturnsFullRead(t *testing.T) {
 	}
 	r := &RestoreObservation{ObservDir: dir}
 	res := invoke(t, r, `{"call_id":"call_x"}`)
-	if res.Status != tool.StatusTruncated {
-		t.Fatalf("还有剩余行，应为 truncated：%s", res.Status)
+	if !strings.Contains(res.Content, "obs line 1") {
+		t.Fatal("应从原文第一行开始")
 	}
-	if !strings.Contains(res.Content, "obs line 2000") {
-		t.Fatal("默认应一次返回到第 2000 行")
+	if strings.Contains(res.Content, "完整：否") && strings.Contains(res.Content, "obs line 2500") {
+		t.Fatal("没读完时不应包含最后一行")
 	}
-	if strings.Contains(res.Content, "obs line 2001") {
-		t.Fatal("默认上限 2000，不该返回 2001")
-	}
-	if !strings.Contains(res.Content, "500 行未显示") {
-		t.Fatalf("应提示剩余 500 行：%s", res.Content[len(res.Content)-80:])
+	if !strings.Contains(res.Content, "完整：") {
+		t.Fatalf("应写明是否读完：%s", res.Content[len(res.Content)-80:])
 	}
 }
 
@@ -131,13 +125,13 @@ func TestReadPageContinuationReachesAnchor(t *testing.T) {
 	if strings.Contains(res.Content, "MIDDLE_MARKER_XYZ") {
 		t.Fatal("锚点落在第一页里，这个样本没有大过一页")
 	}
-	idx := strings.Index(res.Content, "offset=")
+	idx := strings.Index(res.Content, "cursor=")
 	if idx < 0 {
 		t.Fatalf("缺续读参数：%s", res.Content[len(res.Content)-160:])
 	}
 	var off int
-	if _, err := fmt.Sscanf(res.Content[idx:], "offset=%d", &off); err != nil || off <= 0 || off > 1499 {
-		t.Fatalf("offset=%d 没有落在锚点之前", off)
+	if _, err := fmt.Sscanf(res.Content[idx:], "cursor=%d", &off); err != nil || off <= 0 || off > 1499 {
+		t.Fatalf("cursor=%d 没有落在锚点之前", off)
 	}
 	if !strings.Contains(res.Content, "     1\tfunc filler0000") {
 		t.Fatal("第一页不是从第 1 行开始的连续原文")

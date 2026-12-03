@@ -33,16 +33,18 @@ type RepoMap struct {
 	Request string
 }
 
-func (*RepoMap) Name() string          { return "repo_map" }
-func (*RepoMap) Writes() bool          { return false }
-func (*RepoMap) ConcurrencySafe() bool { return true }
-func (*RepoMap) PageLimit() int        { return tool.ContentPageBytes }
+func (*RepoMap) Name() string                { return "repo_map" }
+func (*RepoMap) Writes() bool                { return false }
+func (*RepoMap) ConcurrencySafe() bool       { return true }
+func (*RepoMap) Present() tool.PresentKind   { return tool.PresentList }
+func (*RepoMap) CacheClass() tool.CacheClass { return tool.CacheScan }
 
 func (*RepoMap) Description() string {
 	return "List declarations (functions, types, consts) of Go/TS files under a directory with their line numbers, " +
 		"so you can navigate without reading whole files. Line numbers are 1-based; read_file offset is the 0-based line index, so pass line-1 as offset. " +
 		"Files and declarations named in the current request, or edited earlier in this session, come first. " +
-		"Capped at ~200 lines."
+		"When the footer says 完整：否, pass cursor back to repo_map to continue the same listing. " +
+		"This is a fresh scan each call, not a stored index."
 }
 
 func (*RepoMap) Schema() json.RawMessage {
@@ -51,7 +53,8 @@ func (*RepoMap) Schema() json.RawMessage {
 		"properties": {
 			"path": {"type": "string", "description": "Directory to scan, relative to the working directory. Defaults to '.'."},
 			"focus": {"type": "string", "description": "Optional keyword; files and symbols matching it are listed first."},
-			"maxLines": {"type": "integer", "minimum": 40, "maximum": 400, "description": "Output line budget, default 220."}
+			"maxLines": {"type": "integer", "minimum": 40, "maximum": 400, "description": "Output line budget, default 220."},
+			"cursor": {"type": "integer", "minimum": 0, "description": "Skip this many lines already shown and continue the same listing."}
 		},
 		"additionalProperties": false
 	}`)
@@ -109,6 +112,7 @@ func (r *RepoMap) Execute(ctx context.Context, raw json.RawMessage) tool.Result 
 		Path     string `json:"path"`
 		Focus    string `json:"focus"`
 		MaxLines int    `json:"maxLines"`
+		Cursor   int    `json:"cursor"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		res := tool.Fail("cannot parse arguments: %v", err)
@@ -134,11 +138,20 @@ func (r *RepoMap) Execute(ctx context.Context, raw json.RawMessage) tool.Result 
 	lines := 0
 	shown := 0
 	stopped := false
+	skipped := 0
 	page := tool.ContentPageBytes - 200
 	if page < 64 {
 		page = 64
 	}
+	skip := in.Cursor
+	if skip < 0 {
+		skip = 0
+	}
 	writeLine := func(line string) bool {
+		if skipped < skip {
+			skipped++
+			return true
+		}
 		if lines >= budget || (b.Len() > 0 && b.Len()+len(line)+1 > page) {
 			stopped = true
 			return false
@@ -167,16 +180,24 @@ func (r *RepoMap) Execute(ctx context.Context, raw json.RawMessage) tool.Result 
 			break
 		}
 	}
-	res := tool.OK("")
+	res := tool.OK(b.String())
+	cov := tool.Coverage{
+		Active: true,
+		Scope:  "path=" + displayPath(in.Path),
+		Skip:   skip,
+	}
 	if stopped {
-		fmt.Fprintf(&b, "... [已保留前 %d 行；请缩小 path 或 focus]\n", lines)
-		res.Status = tool.StatusTruncated
-		res.Meta.Truncated = true
+		cov.Complete = false
+		cov.Cursor = fmt.Sprintf("%d", skip+lines)
+		cov.Covered = fmt.Sprintf("本页 %d 行", lines)
 	} else {
 		fmt.Fprintf(&b, "\n(%d files shown, %d symbols, %dms)",
 			shown, countSymbols(files[:shown]), time.Since(start).Milliseconds())
+		res.Content = b.String()
+		cov.Complete = true
+		cov.Covered = fmt.Sprintf("%d files shown", shown)
 	}
-	res.Content = b.String()
+	res.Coverage = cov
 	res.Meta.DurationMS = int(time.Since(start).Milliseconds())
 	return res
 }

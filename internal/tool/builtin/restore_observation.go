@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"multi-agent-desktop/internal/tool"
@@ -20,12 +21,12 @@ type RestoreObservation struct {
 
 func (*RestoreObservation) Name() string { return "restore_observation" }
 
-func (*RestoreObservation) PageLimit() int { return tool.ContentPageBytes }
+func (*RestoreObservation) Present() tool.PresentKind { return tool.PresentSpan }
 
 func (*RestoreObservation) Description() string {
-	return "Restore a contiguous page of an earlier tool call that was folded or truncated. " +
-		"Pass the call_id from the placeholder. Each page fits in 48KB. " +
-		"When more remains, the footer gives the next offset into the saved text; that offset is the first line not in this page."
+	return "Read back text that was folded out of the conversation or saved because a log was longer than the display budget. " +
+		"Pass the call_id from the placeholder or the log footer. This does not continue a new read_file or grep. " +
+		"When the footer says 完整：否, pass cursor (same as offset) back to this tool."
 }
 
 func (*RestoreObservation) Writes() bool { return false }
@@ -37,8 +38,9 @@ func (*RestoreObservation) Schema() json.RawMessage {
         "type": "object",
         "properties": {
             "call_id": {"type": "string", "description": "占位符里给出的 call_id"},
-            "offset": {"type": "integer", "minimum": 0, "description": "从第几行开始（0 起）"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 4000, "description": "最多返回多少行。默认尽量填满一页（不超过 2000 行，也不超过 48KB）"}
+            "offset": {"type": "integer", "minimum": 0, "description": "从第几行开始（0 起）。与 cursor 相同。"},
+            "cursor": {"type": "integer", "minimum": 0, "description": "与 offset 相同：这一页没出现的第一行。"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 4000, "description": "最多返回多少行。不填则一直读到原文结尾或展示预算。"}
         },
         "required": ["call_id"],
         "additionalProperties": false
@@ -49,6 +51,7 @@ func (r *RestoreObservation) Execute(ctx context.Context, raw json.RawMessage) t
 	var in struct {
 		CallID string `json:"call_id"`
 		Offset int    `json:"offset"`
+		Cursor *int   `json:"cursor"`
 		Limit  int    `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -69,22 +72,24 @@ func (r *RestoreObservation) Execute(ctx context.Context, raw json.RawMessage) t
 	}
 
 	start := in.Offset
+	if in.Cursor != nil {
+		start = *in.Cursor
+	}
 	if start < 0 {
 		start = 0
 	}
 	if start > len(lines) {
 		start = len(lines)
 	}
-	limit := in.Limit
-	if limit <= 0 {
-		limit = 2000 // 默认与 read_file 的行数上限对齐，同时仍受一页字节预算约束。
-	}
-	if limit > 4000 {
-		limit = 4000
-	}
-	maxEnd := start + limit
-	if maxEnd > len(lines) {
-		maxEnd = len(lines)
+	maxEnd := len(lines)
+	if in.Limit > 0 {
+		limit := in.Limit
+		if limit > 4000 {
+			limit = 4000
+		}
+		if start+limit < maxEnd {
+			maxEnd = start + limit
+		}
 	}
 	const reserve = 220
 	budget := tool.ContentPageBytes - reserve
@@ -109,11 +114,14 @@ func (r *RestoreObservation) Execute(ctx context.Context, raw json.RawMessage) t
 	fmt.Fprintf(&sb, "(原文共 %d 行 / %s，下面第 %d–%d 行)\n", len(lines), tool.HumanBytes(len(data)), start+1, last)
 	sb.WriteString(body.String())
 	res := tool.OK(sb.String())
-	if end < len(lines) {
-		fmt.Fprintf(&sb, "... (%d 行未显示；用 offset=%d 继续)\n", len(lines)-end, end)
-		res.Content = sb.String()
-		res.Status = tool.StatusTruncated
-		res.Meta.Truncated = true
+	res.Coverage = tool.Coverage{
+		Active:   true,
+		Span:     true,
+		Scope:    "call_id=" + in.CallID,
+		Covered:  fmt.Sprintf("第 %d–%d 行，原文共 %d 行", start+1, last, len(lines)),
+		Complete: end >= maxEnd,
+		Cursor:   strconv.Itoa(end),
+		Skip:     start,
 	}
 	return res
 }

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,10 @@ type Bash struct {
 }
 
 func (*Bash) Name() string { return "bash" }
+
+func (*Bash) Present() tool.PresentKind { return tool.PresentLog }
+
+func (*Bash) CacheClass() tool.CacheClass { return tool.CacheRerun }
 
 func (*Bash) Description() string {
 	shell := "a POSIX shell (zsh -dfc, or sh -c)"
@@ -351,13 +356,9 @@ func rootsPath(workDir string, extra []string, p string) (string, error) {
 // 行号是刻意加的：模型拿到行号才能在 edit_file 里精确定位。
 // 不带行号的 read_file 会让后续编辑变成"猜位置"。
 //
-// 默认一页最多 2000 行，并且格式化之后（含行号和页脚）不超过 tool.ContentPageBytes。
-// 页脚里的 offset 是这一页没出现的第一行。无上限整文件读是长任务膨胀的根因。
-const (
-	readDefaultMaxLines = 2000
-	// readPageReserve 留给页脚和文件版本提示，使整段结果仍在一页预算内。
-	readPageReserve = 480
-)
+// 没写 limit 时范围是整份文件。格式化之后超过展示预算就停在完整行上，
+// 游标是没出现的第一行。显式 limit 划定的区间读完即算完整。
+const readPageReserve = 480
 
 type ReadFile struct {
 	WorkDir string
@@ -367,14 +368,15 @@ type ReadFile struct {
 	Scope string
 }
 
-func (*ReadFile) Name() string   { return "read_file" }
-func (*ReadFile) Writes() bool   { return false }
-func (*ReadFile) PageLimit() int { return tool.ContentPageBytes }
+func (*ReadFile) Name() string                { return "read_file" }
+func (*ReadFile) Writes() bool                { return false }
+func (*ReadFile) Present() tool.PresentKind   { return tool.PresentSpan }
+func (*ReadFile) CacheClass() tool.CacheClass { return tool.CacheScan }
 func (*ReadFile) Description() string {
 	return "Read a text file (with line numbers) or an image file (png/jpeg/gif/webp, returned visually to multimodal models). " +
-		"Returns one contiguous page: at most 2000 lines or 48KB of the text you see, whichever comes first. " +
-		"When the file continues, the footer gives the next offset — that offset is the first line not in this page. " +
-		"Use offset and limit to continue. Everything returned stays in context and is re-processed every later turn."
+		"The text you see is one contiguous span. When the footer says 完整：否, pass cursor back to this same tool; " +
+		"cursor is the first line not in this page (0-based, same as offset). Do not call restore_observation to continue a read. " +
+		"Everything returned stays in context and is re-processed every later turn."
 }
 
 // ConcurrencySafe 显式声明：文件本身只读，版本表由互斥锁保护，可在同一轮并发执行。
@@ -385,7 +387,8 @@ func (*ReadFile) Schema() json.RawMessage {
 		"type": "object",
 		"properties": {
 			"path": {"type": "string"},
-			"offset": {"type": "integer", "minimum": 0},
+			"offset": {"type": "integer", "minimum": 0, "description": "0-based line index. Same value as cursor."},
+			"cursor": {"type": "integer", "minimum": 0, "description": "Same as offset: the first line not yet returned."},
 			"limit": {"type": "integer", "minimum": 1}
 		},
 		"required": ["path"],
@@ -397,6 +400,7 @@ func (r *ReadFile) Execute(ctx context.Context, raw json.RawMessage) tool.Result
 	var in struct {
 		Path   string `json:"path"`
 		Offset int    `json:"offset"`
+		Cursor *int   `json:"cursor"`
 		Limit  int    `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -434,53 +438,58 @@ func (r *ReadFile) Execute(ctx context.Context, raw json.RawMessage) tool.Result
 	}
 
 	start := in.Offset
+	if in.Cursor != nil {
+		start = *in.Cursor
+	}
+	if start < 0 {
+		start = 0
+	}
 	if start > len(lines) {
 		start = len(lines)
 	}
-	end := len(lines)
-	if in.Limit > 0 {
-		if start+in.Limit < end {
-			end = start + in.Limit
-		}
-	} else if start+readDefaultMaxLines < end {
-		// 默认上限：整文件灌进上下文会让之后每一轮都背着它付费。
-		end = start + readDefaultMaxLines
+	rangeEnd := len(lines)
+	if in.Limit > 0 && start+in.Limit < rangeEnd {
+		rangeEnd = start + in.Limit
 	}
 
-	// 按模型真正看到的字节停，停在完整行上。页脚的 offset 就是这里的 end。
+	// 按模型真正看到的字节停，停在完整行上。游标就是这里的 end。
 	page := tool.ContentPageBytes - readPageReserve
 	if page < 64 {
 		page = 64
 	}
 	var sb strings.Builder
-	for i := start; i < end; i++ {
-		line := fmt.Sprintf("%6d\t%s\n", i+1, lines[i])
+	end := start
+	for end < rangeEnd {
+		line := fmt.Sprintf("%6d\t%s\n", end+1, lines[end])
 		if sb.Len() == 0 && len(line) > page {
 			line = clipReadLine(line, page)
 			sb.WriteString(line)
-			end = i + 1
+			end++
 			break
 		}
 		if sb.Len() > 0 && sb.Len()+len(line) > page {
-			end = i
 			break
 		}
 		sb.WriteString(line)
+		end++
 	}
 	if start >= end {
 		sb.WriteString("(empty range)\n")
 	}
-	if end < len(lines) {
-		// 断点必须写成可以直接用的参数，并且等于这一页没出现的第一行。
-		fmt.Fprintf(&sb,
-			"... [已截断：本文件共 %d 行，本次返回第 %d–%d 行。继续读用 offset=%d, limit=%d]\n",
-			len(lines), start+1, end, end, end-start)
-	}
 	// 版本随内容一起回给模型：它必须有机会把 ifVersion 带回来。
 	res := tool.OK(sb.String() + versionHintScoped(r.Scope, abs))
-	if end < len(lines) {
-		res.Status = tool.StatusTruncated
-		res.Meta.Truncated = true
+	scope := "path=" + in.Path
+	if in.Limit > 0 {
+		scope += fmt.Sprintf(" offset=%d limit=%d", start, in.Limit)
+	}
+	res.Coverage = tool.Coverage{
+		Active:   true,
+		Span:     true,
+		Scope:    scope,
+		Covered:  fmt.Sprintf("第 %d–%d 行，文件共 %d 行", start+1, end, len(lines)),
+		Complete: end >= rangeEnd,
+		Cursor:   strconv.Itoa(end),
+		Skip:     start,
 	}
 	return res
 }

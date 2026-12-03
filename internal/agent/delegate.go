@@ -69,9 +69,8 @@ const (
 const transientResultRunes = 4000
 
 // changeLogDiffBudget 是一个子任务回传 diff 的内联总量上限（按 rune 计）。
-// 必须远小于工具结果的 8KB 总上限（DefaultMaxResultBytes）：多个子任务的
-// 文字结论 + 内联 diff 合起来要塞进那 8KB，否则注册表会从中间截断、丢掉正文。
-// 超过的 diff 整份落盘，回传只留路径（大回传走盘，回传给路径）。
+// 注册表对 delegate 只保留末尾，展示预算是 ContentPageBytes。
+// 结论要写在回传末尾。超过这个上限的 diff 整份落盘，回传只留路径。
 const changeLogDiffBudget = 2 << 10
 
 // spawnTask 是一块要派出去的活。

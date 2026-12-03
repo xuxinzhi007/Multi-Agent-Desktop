@@ -190,25 +190,25 @@ type subAgentItem struct {
 }
 
 type transcriptCell struct {
-	kind       cellKind
-	role       string
-	raw        string
-	callID     string
-	tool       string
-	title      string
-	path       string
-	input      string
-	output     string
-	status     string
-	diff       string
-	via        string // 这次调用出自哪个子任务；主会话自己的调用为空
-	exitCode   *int
-	trunc      bool
-	subAgents  []subAgentItem
-	duration   time.Duration
-	started    time.Time
-	done       bool
-	queued     bool // 中途排队、尚未并进当前轮的用户消息，先灰显
+	kind      cellKind
+	role      string
+	raw       string
+	callID    string
+	tool      string
+	title     string
+	path      string
+	input     string
+	output    string
+	status    string
+	diff      string
+	via       string // 这次调用出自哪个子任务；主会话自己的调用为空
+	exitCode  *int
+	trunc     bool
+	subAgents []subAgentItem
+	duration  time.Duration
+	started   time.Time
+	done      bool
+	queued    bool // 中途排队、尚未并进当前轮的用户消息，先灰显
 	// sent 是这一句真正发出去的正文。带图时 raw 里多了「🖼 附图 ×1」那行横幅，
 	// 回传的 user 消息只有正文：拿 raw 去比对永远不相等，同一句就会被画两次
 	// （本地那条删不掉，回声又补一条没附图的）。显示用 raw，比对用 sent。
@@ -273,21 +273,21 @@ type cliModel struct {
 	ctxStats         agent.ContextStats
 	// 循环这一轮自己报的上下文占用（与自动压缩同一个数）。
 	// loopCtxAgent 记它是哪个会话报的：切走后自然失效，不用手清。
-	loopCtxAgent     string
-	loopCtxUsed      int
-	loopCtxLimit     int
-	remote           *remoteRuntime
-	quotaText        string
-	quotaAt          time.Time
-	quotaBusy        bool
-	pathCacheAt      time.Time
-	pathCacheDir     string
-	pathCache        []clitui.SuggestItem
-	starter          string
-	wantModel        string
-	pendingMode      approval.Mode
-	quitArmed        bool
-	quitArmedAt      time.Time
+	loopCtxAgent string
+	loopCtxUsed  int
+	loopCtxLimit int
+	remote       *remoteRuntime
+	quotaText    string
+	quotaAt      time.Time
+	quotaBusy    bool
+	pathCacheAt  time.Time
+	pathCacheDir string
+	pathCache    []clitui.SuggestItem
+	starter      string
+	wantModel    string
+	pendingMode  approval.Mode
+	quitArmed    bool
+	quitArmedAt  time.Time
 	// Windows 控制台粘贴无 bracketed paste，靠按键节奏识别粘贴突发（见 cli_paste_burst.go）
 	pasteBurstChars   int
 	pasteBurstLastKey time.Time
@@ -1171,7 +1171,7 @@ func (m *cliModel) renderToolCell(c transcriptCell, w int) string {
 		tail += "  " + m.theme.Muted.Render(humanDuration(c.duration))
 	}
 	if c.via != "" {
-		tail += "  " + m.theme.Muted.Render("· 子任务 " + c.via)
+		tail += "  " + m.theme.Muted.Render("· 子任务 "+c.via)
 	}
 
 	hend := "  " + icon + " " + m.theme.ToolName.Render(verb)
@@ -1349,10 +1349,13 @@ func summarizeToolOutcome(c transcriptCell) string {
 		if out == "" || out == "(no matches)" {
 			return "0 处命中"
 		}
-		lines := strings.Split(out, "\n")
+		body := out
+		if i := strings.Index(body, "\n范围："); i >= 0 {
+			body = body[:i]
+		}
+		lines := strings.Split(strings.TrimSpace(body), "\n")
 		hits := len(lines)
-		if strings.HasPrefix(lines[len(lines)-1], "... [result truncated") {
-			hits--
+		if strings.Contains(out, "完整：否") {
 			return fmt.Sprintf("命中 %d+ 处（已达上限）", max(1, hits))
 		}
 		return fmt.Sprintf("命中 %d 处", hits)
@@ -1360,10 +1363,13 @@ func summarizeToolOutcome(c transcriptCell) string {
 		if out == "" || out == "(no matches)" {
 			return "0 个文件"
 		}
-		lines := strings.Split(out, "\n")
+		body := out
+		if i := strings.Index(body, "\n范围："); i >= 0 {
+			body = body[:i]
+		}
+		lines := strings.Split(strings.TrimSpace(body), "\n")
 		cnt := len(lines)
-		if strings.HasPrefix(lines[len(lines)-1], "... [result truncated") {
-			cnt--
+		if strings.Contains(out, "完整：否") {
 			return fmt.Sprintf("匹配 %d+ 个文件", max(1, cnt))
 		}
 		return fmt.Sprintf("匹配 %d 个文件", cnt)

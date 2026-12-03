@@ -1,6 +1,7 @@
 package builtin
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,6 +109,25 @@ func TestGrepSkipsIgnoredDirsAndBinary(t *testing.T) {
 	}
 }
 
+func TestGrepFourHundredShortHitsFitOnePage(t *testing.T) {
+	dir := tmpDir(t)
+	var b strings.Builder
+	for i := 0; i < 400; i++ {
+		fmt.Fprintf(&b, "hit %03d token\n", i)
+	}
+	writeFile(t, dir, "all.txt", b.String())
+	res := invoke(t, &Grep{WorkDir: dir}, `{"pattern":"token"}`)
+	if !strings.Contains(res.Content, "完整：是") || !strings.Contains(res.Content, "命中 400 条") {
+		t.Fatalf("400 条短命中应一次列完：%s", res.Content[len(res.Content)-180:])
+	}
+	if strings.Contains(res.Content, "收窄") || strings.Contains(res.Content, "restore_observation") {
+		t.Fatalf("清单页不应要求收窄或取回：%s", res.Content)
+	}
+	if strings.Count(res.Content, " token") != 400 {
+		t.Fatalf("清单条数不对")
+	}
+}
+
 // 命中数到上限就截断，并给出截断标记。
 func TestGrepResultLimit(t *testing.T) {
 	dir := tmpDir(t)
@@ -116,10 +136,10 @@ func TestGrepResultLimit(t *testing.T) {
 	}
 	g := &Grep{WorkDir: dir}
 	res := invoke(t, g, `{"pattern":"hello","maxResults":2}`)
-	if !strings.Contains(res.Content, "truncated") {
-		t.Fatalf("should mark truncation: %q", res.Content)
+	if !strings.Contains(res.Content, "完整：是") || !strings.Contains(res.Content, "maxResults") {
+		t.Fatalf("maxResults 划定范围，读满即完整: %q", res.Content)
 	}
-	if n := strings.Count(res.Content, "hello"); n != 2 {
+	if n := strings.Count(res.Content, ":1: hello"); n != 2 {
 		t.Fatalf("want 2 hits, got %d: %q", n, res.Content)
 	}
 }
@@ -136,7 +156,11 @@ func TestGlobDoubleStar(t *testing.T) {
 	if res.Status != tool.StatusOK {
 		t.Fatalf("%q: %s", res.Status, res.Content)
 	}
-	lines := strings.Split(strings.TrimSpace(res.Content), "\n")
+	body := res.Content
+	if i := strings.Index(body, "\n范围："); i >= 0 {
+		body = body[:i]
+	}
+	lines := strings.Split(strings.TrimSpace(body), "\n")
 	want := []string{"a.go", "src/b.go", "src/sub/c.go"}
 	if strings.Join(lines, ",") != strings.Join(want, ",") {
 		t.Fatalf("glob results = %q, want %v", res.Content, want)
@@ -182,15 +206,19 @@ func TestGlobLimitAndNoMatch(t *testing.T) {
 	}
 	g := &Glob{WorkDir: dir}
 	res := invoke(t, g, `{"pattern":"*.txt","maxResults":2}`)
-	if !strings.Contains(res.Content, "truncated") {
-		t.Fatalf("should mark truncation: %q", res.Content)
+	if !strings.Contains(res.Content, "完整：是") || !strings.Contains(res.Content, "maxResults") {
+		t.Fatalf("maxResults 划定范围，列满即完整: %q", res.Content)
 	}
-	if n := strings.Count(res.Content, ".txt"); n != 2 {
+	body := res.Content
+	if i := strings.Index(body, "\n范围："); i >= 0 {
+		body = body[:i]
+	}
+	if n := strings.Count(body, ".txt"); n != 2 {
 		t.Fatalf("want 2 entries, got %d: %q", n, res.Content)
 	}
 
 	res = invoke(t, g, `{"pattern":"*.nope"}`)
-	if res.Content != "(no matches)" {
+	if !strings.Contains(res.Content, "(no matches)") || !strings.Contains(res.Content, "完整：是") {
 		t.Fatalf("no-match should report empty: %q", res.Content)
 	}
 }
@@ -270,7 +298,11 @@ func TestGlobRipgrepFilesAndFallback(t *testing.T) {
 		g := &Glob{WorkDir: dir}
 		res := invoke(t, g, `{"pattern":"**/*.go"}`)
 		testDisableRG = prev
-		if strings.TrimSpace(res.Content) != "cmd/main.go" {
+		body := res.Content
+		if i := strings.Index(body, "\n范围："); i >= 0 {
+			body = body[:i]
+		}
+		if strings.TrimSpace(body) != "cmd/main.go" {
 			t.Fatalf("disableRG=%v glob = %q, want cmd/main.go", disableRG, res.Content)
 		}
 	}

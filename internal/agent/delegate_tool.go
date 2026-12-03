@@ -25,6 +25,8 @@ type delegateTool struct {
 
 func (*delegateTool) Name() string { return "delegate" }
 
+func (*delegateTool) Present() tool.PresentKind { return tool.PresentLog }
+
 func (*delegateTool) Description() string {
 	return "把 1-3 块能独立完成的活交给临时子任务并行去做，全部结束后把它们的结论交回给你。" +
 		"子任务有自己的上下文，翻了多少文件都不占你的。\n\n" +

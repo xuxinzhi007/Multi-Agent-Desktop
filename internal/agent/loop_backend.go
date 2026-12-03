@@ -171,6 +171,7 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 
 	reg := tool.NewRegistry()
 	reg.ObservDir = m.ObservDir()
+	reg.WorktreeStamp = func() string { return builtin.WorktreeCacheStamp(workDir) }
 	builtin.RegisterRootsScoped(reg, workDir, a.EffectiveExtraDirs(), a.ID, m.ObservDir())
 	// 地图按这一轮的原话排序：用户点到的函数名、路径排在最前面。
 	// 同名注册会覆盖上面那份不带原话的；工具的名字、说明、参数都不变，

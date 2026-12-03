@@ -22,11 +22,15 @@ type Glob struct {
 	ExtraDirs []string
 }
 
-const defaultGlobResults = 500
+const globScanCap = 5000
 
 func (*Glob) Name() string { return "glob" }
 
 func (*Glob) Writes() bool { return false }
+
+func (*Glob) Present() tool.PresentKind { return tool.PresentList }
+
+func (*Glob) CacheClass() tool.CacheClass { return tool.CacheScan }
 
 // ConcurrencySafe 显式声明：只读遍历文件、不持有共享可变状态，可在同一轮并发执行。
 func (*Glob) ConcurrencySafe() bool { return true }
@@ -34,7 +38,8 @@ func (*Glob) ConcurrencySafe() bool { return true }
 func (*Glob) Description() string {
 	return "List files matching a glob pattern across all declared workspace roots. Supports ** for any number of directories, " +
 		"* and ? within one path segment. When multiple roots are configured, results are prefixed by their root path. " +
-		"Results are sorted by path and capped."
+		"Results are sorted by path. When the footer says 完整：否, pass cursor back to glob; the next call skips paths less than or equal to that cursor. " +
+		"Do not call restore_observation to continue a listing."
 }
 
 func (*Glob) Schema() json.RawMessage {
@@ -43,7 +48,8 @@ func (*Glob) Schema() json.RawMessage {
 		"properties": {
 			"pattern": {"type": "string", "description": "Glob such as **/*.go or src/**/test_*.go"},
 			"path": {"type": "string", "description": "Directory to search under; defaults to the working directory."},
-			"maxResults": {"type": "integer", "minimum": 1}
+			"maxResults": {"type": "integer", "minimum": 1, "description": "Stop after this many paths. Hitting it completes this call."},
+			"cursor": {"type": "string", "description": "Skip paths less than or equal to this one."}
 		},
 		"required": ["pattern"],
 		"additionalProperties": false
@@ -55,6 +61,7 @@ func (g *Glob) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 		Pattern    string `json:"pattern"`
 		Path       string `json:"path"`
 		MaxResults int    `json:"maxResults"`
+		Cursor     string `json:"cursor"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return tool.Fail("cannot parse arguments: %v", err)
@@ -99,10 +106,12 @@ func (g *Glob) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 		}
 	}
 
+	userCap := in.MaxResults > 0
 	limit := in.MaxResults
 	if limit <= 0 {
-		limit = defaultGlobResults
+		limit = globScanCap
 	}
+	cursor := strings.TrimSpace(in.Cursor)
 
 	var matches []string
 	truncated := false
@@ -146,11 +155,15 @@ func (g *Glob) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 			}
 			rel := relSlash(t.root, p)
 			if matchGlob(pattern, rel) {
+				label := searchLabel(t.root, p, multi)
+				if cursor != "" && label <= cursor {
+					return nil
+				}
 				if len(matches) >= limit {
 					truncated = true
 					return fs.SkipAll
 				}
-				matches = append(matches, searchLabel(t.root, p, multi))
+				matches = append(matches, label)
 			}
 			return nil
 		})
@@ -160,14 +173,45 @@ func (g *Glob) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 	}
 
 	// 字典序稳定排序：同一次调用的结果顺序必须可复现，便于模型对照行号。
+	if cursor != "" && len(matches) > 0 {
+		kept := matches[:0]
+		for _, m := range matches {
+			if m > cursor {
+				kept = append(kept, m)
+			}
+		}
+		matches = kept
+	}
 	sort.Strings(matches)
 
+	scope := "pattern=" + pattern
 	if len(matches) == 0 {
-		return tool.OK("(no matches)")
+		res := tool.OK("(no matches)")
+		cov := tool.Coverage{Active: true, Scope: scope, PathCursor: true, Complete: !truncated, Covered: "命中 0 条，已全部列出"}
+		if truncated {
+			cov.Covered = "游标之后没有收进这一页"
+			cov.Cursor = cursor
+		}
+		res.Coverage = cov
+		return res
 	}
-	out := strings.Join(matches, "\n")
-	if truncated {
-		out += fmt.Sprintf("\n... [result truncated at %d entries; more omitted]", limit)
+	if userCap && len(matches) > in.MaxResults {
+		matches = matches[:in.MaxResults]
+		truncated = false
 	}
-	return tool.OK(out)
+	res := tool.OK(strings.Join(matches, "\n"))
+	cov := tool.Coverage{Active: true, Scope: scope, PathCursor: true, Total: len(matches)}
+	if userCap {
+		cov.Complete = true
+		cov.Covered = fmt.Sprintf("列出 %d 条（已到 maxResults）", len(matches))
+	} else if truncated {
+		cov.Complete = false
+		cov.Cursor = matches[len(matches)-1]
+		cov.Covered = fmt.Sprintf("本页列出 %d 条", len(matches))
+	} else {
+		cov.Complete = true
+		cov.Covered = fmt.Sprintf("命中 %d 条，已全部列出", len(matches))
+	}
+	res.Coverage = cov
+	return res
 }

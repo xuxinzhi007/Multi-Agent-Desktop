@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"log"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -45,6 +44,9 @@ type Meta struct {
 	// BadArgs 表示这次失败是参数不合 schema，模型改一下写法就能重试。
 	// 防打转要把它和「页面上真的做不到」分开，否则三次写错参数就把任务判死。
 	BadArgs bool `json:"badArgs,omitempty"`
+	// NoProgress 表示这次结果没有带来新的覆盖（重放的页、工作区未变的 verify）。
+	// 循环不能把它当成一轮有进展。
+	NoProgress bool `json:"noProgress,omitempty"`
 	// Path 是这次写操作改的文件（相对工作目录），Diff 是统一 diff 文本。
 	// 只在文件写工具上有值，用来给审批卡和检查器看"到底改了什么"。
 	Path string `json:"path,omitempty"`
@@ -97,11 +99,12 @@ type Call struct {
 
 // Result 是一次调用的结局。
 type Result struct {
-	CallID  string `json:"callId"`
-	Status  Status `json:"status"`
-	Content string `json:"content"`
-	Image   []byte `json:"-"`
-	Meta    Meta   `json:"meta"`
+	CallID   string   `json:"callId"`
+	Status   Status   `json:"status"`
+	Content  string   `json:"content"`
+	Image    []byte   `json:"-"`
+	Meta     Meta     `json:"meta"`
+	Coverage Coverage `json:"-"`
 }
 
 // OK 构造成功结果。
@@ -110,12 +113,6 @@ func OK(content string) Result { return Result{Status: StatusOK, Content: conten
 // Fail 构造失败结果。错误以结构化形式回给模型，不抛到主循环。
 func Fail(format string, args ...any) Result {
 	return Result{Status: StatusError, Content: fmt.Sprintf(format, args...)}
-}
-
-// Paged 表示结果是要照着读的连续原文（文件、检索、符号表、取回的观察原文）。
-// 超预算时只保留前缀的完整行。日志类工具不实现它，仍走头尾切。
-type Paged interface {
-	PageLimit() int
 }
 
 // Tool 是一个可被模型调用的能力。
@@ -151,8 +148,12 @@ type Registry struct {
 	// 用途：把"谁要改哪些文件"广播出去，让并行的会话/界面在覆盖发生前就能看见。
 	// 它不阻塞、失败不影响执行——观测永远不该让业务失败。
 	OnWrite func(call Call)
-	// MaxResultBytes 限制回填给模型的文本长度。0 表示用默认值。
+	// MaxResultBytes 限制回填给模型的文本长度。0 表示用展示预算（ContentPageBytes）。
 	MaxResultBytes int
+	// WorktreeStamp 返回 HEAD 和工作区代码指纹。verify 与扫描类用它决定能不能复用。
+	// 为空时指纹按空串计，同一进程里仍会记住没走完的游标。
+	WorktreeStamp func() string
+	open          map[string]openScan
 	// ObservDir 是观察原文的目录（会话数据目录）。非空时，被截断的输出会先
 	// 原样落盘，模型之后能用 restore_observation 取回。空则退回「裁了就没了」。
 	ObservDir string
@@ -173,11 +174,17 @@ type seenEntry struct {
 	done  bool
 }
 
+// openScan 记住某个范围还没扫完时的游标。下一次不带游标不能从第一项重扫。
+type openScan struct {
+	cursor string
+	stamp  string
+}
+
 const (
-	DefaultMaxResultBytes = 8 << 10 // 8KB，日志类输出的头尾预算
-	// ContentPageBytes 是要照着读的连续原文一页能有多大。
-	// 和 read_file 对外承诺的量级相同，并给页脚留出位置。
-	// 这类结果不再套 8KB 的头尾切：模型看到的必须是连续的一段。
+	// DefaultMaxResultBytes 保留给仍写死 8KB 的旧注释对照。展示预算以 ContentPageBytes 为准。
+	DefaultMaxResultBytes = 8 << 10
+	// ContentPageBytes 是一次放进上下文的展示预算。
+	// 它不限制扫描是否继续。超长时注册表按完整行切开，并写明没扫完。
 	ContentPageBytes = 48 << 10
 	// DefaultTimeout 与命令默认超时（proc.DefaultTimeout）同值，
 	// 留给想给注册表显式加帽的调用方。注册表本身默认不再套这个上限。
@@ -199,7 +206,8 @@ func NewRegistry() *Registry {
 		tools:          map[string]Tool{},
 		seen:           map[string]*seenEntry{},
 		repeats:        map[string]int{},
-		MaxResultBytes: DefaultMaxResultBytes,
+		open:           map[string]openScan{},
+		MaxResultBytes: ContentPageBytes,
 	}
 }
 
@@ -365,7 +373,28 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 		return done(c, res, start)
 	}
 
+	class := cacheClassOf(t)
+	stamp := ""
+	if r.WorktreeStamp != nil && (class == CacheStamp || class == CacheScan) {
+		stamp = r.WorktreeStamp()
+	}
 	fp := fingerprint(c)
+	if class == CacheStamp || class == CacheScan {
+		fp += ":" + sha256Sum([]byte(stamp))
+	}
+	cursor := argCursor(c.Input)
+	scope := scopeKey(c)
+	if class == CacheScan && cursor == "" {
+		r.mu.Lock()
+		prev, held := r.open[scope]
+		r.mu.Unlock()
+		if held && prev.stamp == stamp && prev.cursor != "" {
+			res := Fail("这个范围还没扫完，不要从头再扫。继续请带 cursor=%s", prev.cursor)
+			res.Meta.NoProgress = true
+			return done(c, res, start)
+		}
+	}
+
 	r.mu.Lock()
 	for {
 		entry, hit := r.seen[fp]
@@ -379,27 +408,43 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 			n := r.repeats[fp]
 			if n >= repeatLimit {
 				r.mu.Unlock()
+				if class == CacheRerun {
+					return done(c, Fail(
+						"%s 已经用相同参数执行过 %d 次。用对话里上一次的输出，不要再跑。",
+						c.Name, n-1), start)
+				}
 				return done(c, Fail(
 					"%s was called %d times with identical arguments and returned the same result. "+
 						"Repeating it will not produce new information — change your approach or finish.",
 					c.Name, n), start)
 			}
+			if class == CacheRerun {
+				entry.done = false
+				entry.res = Result{}
+				entry.ready = make(chan struct{})
+				break
+			}
 			r.mu.Unlock()
-			// 第 2 次没到拦截线：返回缓存结果，但附一句提示
 			prev := entry.res
 			prev.Meta.Repeated = true
 			prev.CallID = c.ID
-			prev.Content = prev.Content + "\n\n(note: you already called this with the same arguments; result is identical)"
+			switch class {
+			case CacheStamp:
+				prev.Meta.NoProgress = true
+				prev.Content += "\n\n工作区未变，这是上一次 verify 的重放。"
+			case CacheScan:
+				prev.Meta.NoProgress = true
+				prev.Content += "\n\n工作区未变，重放上一页。"
+			default:
+				prev.Content += "\n\n(note: you already called this with the same arguments; result is identical)"
+			}
 			return done(c, prev, start)
 		}
-		// 首个同参数调用还在跑：占位期不能把空 Result{} 交出去。
-		// 挂在完成信号上等它落定，再回到判定循环走「重复调用」逻辑。
 		ready := entry.ready
 		r.mu.Unlock()
 		select {
 		case <-ready:
 		case <-ctx.Done():
-			// 等待期间运行被取消：未跑完的调用不伪造成功，按既有失败风格回填。
 			return done(c, Fail("cancelled"), start)
 		}
 		r.mu.Lock()
@@ -465,17 +510,33 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 	}
 
 	res.CallID = c.ID
-	res = r.truncate(t, res)
+	if class == CacheScan && cursor != "" {
+		r.mu.Lock()
+		prev, held := r.open[scope]
+		r.mu.Unlock()
+		if held && prev.stamp != stamp && presentKindOf(t) == PresentList {
+			res.Coverage.Rescan = true
+		}
+	}
+	res = r.present(t, res)
 
 	r.mu.Lock()
 	entry := r.seen[fp]
-	if res.Status == StatusOK || res.Status == StatusTimeout {
+	keep := res.Status == StatusOK || res.Status == StatusTimeout || res.Status == StatusTruncated
+	if keep {
 		if entry == nil {
 			entry = &seenEntry{ready: make(chan struct{})}
 			r.seen[fp] = entry
 		}
 		entry.res = res
 		entry.done = true
+		if class == CacheScan && res.Coverage.Active {
+			if res.Coverage.Complete {
+				delete(r.open, scope)
+			} else if res.Coverage.Cursor != "" {
+				r.open[scope] = openScan{cursor: res.Coverage.Cursor, stamp: stamp}
+			}
+		}
 	} else {
 		delete(r.seen, fp)
 		delete(r.repeats, fp)
@@ -492,37 +553,6 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 	return done(c, res, start)
 }
 
-// truncate 按工具种类裁结果。
-//
-// 连续原文（Paged）只留前缀的完整行，页脚不能指向被切掉的中间。
-// 日志类仍留头尾：编译输出和命令结果的结论在末尾。
-// 头尾两段要写明这不是连续原文，避免模型把它当成从第一行到最后一行。
-func (r *Registry) truncate(t Tool, res Result) Result {
-	limit := r.MaxResultBytes
-	paged := false
-	if p, ok := t.(Paged); ok {
-		paged = true
-		if pl := p.PageLimit(); pl > 0 {
-			limit = pl
-		}
-	}
-	if limit <= 0 {
-		limit = DefaultMaxResultBytes
-	}
-	raw := len(res.Content)
-	res.Meta.BytesRaw = raw
-	if raw <= limit {
-		res.Meta.BytesSent = raw
-		return res
-	}
-	// 先留存完整原文，再裁。顺序不能反：裁过之后头尾之外的内容就找不回来了。
-	saved := r.saveObservation(res)
-	if paged {
-		return truncatePrefix(res, limit, saved)
-	}
-	return truncateHeadTail(res, limit, saved)
-}
-
 func (r *Registry) saveObservation(res Result) bool {
 	if r.ObservDir == "" || res.CallID == "" {
 		return false
@@ -532,50 +562,6 @@ func (r *Registry) saveObservation(res Result) bool {
 		return false
 	}
 	return true
-}
-
-// truncatePrefix 只保留开头的完整行。模型看到的行号范围和下一次 offset 必须对得上。
-func truncatePrefix(res Result, limit int, saved bool) Result {
-	note := "\n... [内容超过单页预算，以上只保留连续前缀。请缩小范围重读]\n"
-	if saved {
-		note = fmt.Sprintf(
-			"\n... [内容超过单页预算，以上只保留连续前缀。需要后续内容时调用 restore_observation(call_id=%q, offset=0)，按返回的 offset 继续]\n",
-			res.CallID)
-	}
-	budget := limit - len(note)
-	if budget < 1 {
-		budget = limit
-	}
-	chunk := clipPrefixBytes(res.Content, budget)
-	if i := strings.LastIndex(chunk, "\n"); i > 0 {
-		chunk = chunk[:i+1]
-	}
-	res.Content = chunk + note
-	res.Status = StatusTruncated
-	res.Meta.Truncated = true
-	res.Meta.BytesSent = len(res.Content)
-	return res
-}
-
-// truncateHeadTail 给日志类输出留头尾。标记写明中间不在这段里。
-func truncateHeadTail(res Result, limit int, saved bool) Result {
-	raw := len(res.Content)
-	var marker string
-	if saved {
-		marker = fmt.Sprintf(
-			"\n\n... [中间省略 %s（原文共 %s）。这是头尾两段，不是连续原文。需要时调用 restore_observation(call_id=%q, offset=0)，按返回的 offset 从开头逐页取回] ...\n\n",
-			HumanBytes(raw-limit), HumanBytes(raw), res.CallID)
-	} else {
-		marker = fmt.Sprintf(
-			"\n\n... [中间省略 %s（原文共 %s）。这是头尾两段，不是连续原文。这次没有留存原文，请缩小范围重跑] ...\n\n",
-			HumanBytes(raw-limit), HumanBytes(raw))
-	}
-	half := limit / 2
-	res.Content = clipPrefixBytes(res.Content, half) + marker + clipSuffixBytes(res.Content, half)
-	res.Status = StatusTruncated
-	res.Meta.Truncated = true
-	res.Meta.BytesSent = len(res.Content)
-	return res
 }
 
 // clipPrefixBytes 取前 n 个字节，并退回到完整的 UTF-8 字符。
@@ -640,6 +626,7 @@ func (r *Registry) Reset() {
 	defer r.mu.Unlock()
 	r.seen = map[string]*seenEntry{}
 	r.repeats = map[string]int{}
+	r.open = map[string]openScan{}
 }
 
 // statusFromContext 把 ctx 的结束原因收成工具结局：超时是超时，取消是已停止。

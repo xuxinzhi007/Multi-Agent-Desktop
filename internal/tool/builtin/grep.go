@@ -13,9 +13,11 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"multi-agent-desktop/internal/tool"
 )
@@ -30,15 +32,18 @@ type Grep struct {
 }
 
 const (
-	defaultGrepResults = 200
-	maxGrepLineChars   = 1000
+	// grepScanCap 是一次调用最多点数的命中。到顶仍有剩余则未完成，游标从这里继续。
+	grepScanCap      = 5000
+	grepSnippetBytes = 160
 )
 
 func (*Grep) Name() string { return "grep" }
 
 func (*Grep) Writes() bool { return false }
 
-func (*Grep) PageLimit() int { return tool.ContentPageBytes }
+func (*Grep) Present() tool.PresentKind { return tool.PresentList }
+
+func (*Grep) CacheClass() tool.CacheClass { return tool.CacheScan }
 
 // ConcurrencySafe 显式声明：只读遍历文件、不持有共享可变状态，可在同一轮并发执行。
 func (*Grep) ConcurrencySafe() bool { return true }
@@ -47,7 +52,8 @@ func (*Grep) Description() string {
 	return "Fast recursive content search (ripgrep-accelerated) across all declared workspace roots. Output lines as path:line: text. " +
 		"When multiple roots are configured, results are prefixed by their root path so you can tell which root they came from. " +
 		"Supports include/exclude globs, case-insensitive match, regexp or literal substring. " +
-		"Returns one contiguous page of matches (at most 48KB). If the footer says more remain, narrow path or include; there is no offset. " +
+		"Returns a hit list for the declared path, pattern, include, and exclude: one path:line:snippet per match. " +
+		"When the footer says 完整：否, pass that cursor back to grep. Do not narrow path to continue the same search, and do not call restore_observation. " +
 		"Respects .gitignore and skips .git/node_modules/.venv/vendor/.mad-worktrees/dist/build, binary files, and files > 2MB."
 }
 
@@ -61,7 +67,8 @@ func (*Grep) Schema() json.RawMessage {
 			"exclude": {"description": "Glob filter for files to exclude. String or array."},
 			"caseInsensitive": {"type": "boolean"},
 			"regex": {"type": "boolean", "description": "Treat pattern as a regular expression; default is literal substring."},
-			"maxResults": {"type": "integer", "minimum": 1}
+			"maxResults": {"type": "integer", "minimum": 1, "description": "Stop after this many matches. Hitting it completes this call."},
+			"cursor": {"type": "integer", "minimum": 0, "description": "Skip this many matches from the same search and return the next page."}
 		},
 		"required": ["pattern"],
 		"additionalProperties": false
@@ -76,6 +83,7 @@ type grepInput struct {
 	CaseInsensitive bool            `json:"caseInsensitive"`
 	Regex           bool            `json:"regex"`
 	MaxResults      int             `json:"maxResults"`
+	Cursor          int             `json:"cursor"`
 }
 
 type grepMatcher struct {
@@ -187,10 +195,16 @@ func (g *Grep) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 	}
 	multi := len(roots) > 1
 
+	userCap := in.MaxResults > 0
 	limit := in.MaxResults
 	if limit <= 0 {
-		limit = defaultGrepResults
+		limit = grepScanCap
 	}
+	skip := in.Cursor
+	if skip < 0 {
+		skip = 0
+	}
+	fetch := skip + limit
 	includes := cleanGlobs(splitStringOrArray(in.Include))
 	excludes := cleanGlobs(splitStringOrArray(in.Exclude))
 
@@ -224,23 +238,23 @@ func (g *Grep) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 	truncated := false
 
 	for _, t := range targets {
-		if len(hits) >= limit {
+		if len(hits) >= fetch {
 			truncated = true
 			break
 		}
-		rem := limit - len(hits)
+		rem := fetch - len(hits)
 		if t.singleFile {
 			label := searchLabel(t.root, t.abs, multi)
 			fileHits, more := grepFileBytes(t.abs, label, matcher, includes, excludes, rem)
 			hits = append(hits, fileHits...)
-			if more || len(hits) >= limit {
+			if more || len(hits) >= fetch {
 				truncated = true
 			}
 			continue
 		}
 		if rgHits, rgMore, ok := rgGrepDir(ctx, t.root, t.abs, multi, in, includes, excludes, rem); ok {
 			hits = append(hits, rgHits...)
-			if rgMore || len(hits) >= limit {
+			if rgMore || len(hits) >= fetch {
 				truncated = true
 			}
 			continue
@@ -250,56 +264,76 @@ func (g *Grep) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 			return tool.Fail("search failed: %v", walkErr)
 		}
 		hits = append(hits, fbHits...)
-		if fbMore || len(hits) >= limit {
+		if fbMore || len(hits) >= fetch {
 			truncated = true
 		}
 	}
 
+	if len(hits) > fetch {
+		hits = hits[:fetch]
+		truncated = true
+	}
+	if skip >= len(hits) {
+		hits = nil
+	} else {
+		hits = hits[skip:]
+	}
 	if len(hits) > limit {
 		hits = hits[:limit]
 		truncated = true
 	}
-
-	if len(hits) == 0 {
-		return tool.OK("(no matches)")
+	for i, h := range hits {
+		hits[i] = clipGrepLine(h)
 	}
 
-	return pageGrepOutput(hits, truncated)
+	scope := fmt.Sprintf("pattern=%s path=%s", in.Pattern, strings.TrimSpace(in.Path))
+	if len(hits) == 0 && !truncated {
+		res := tool.OK("(no matches)")
+		res.Coverage = tool.Coverage{Active: true, Scope: scope, Covered: "命中 0 条，已全部列出", Complete: true}
+		return res
+	}
+	res := tool.OK(strings.Join(hits, "\n"))
+	cov := tool.Coverage{
+		Active: true,
+		Scope:  scope,
+		Skip:   skip,
+		Total:  skip + len(hits),
+	}
+	switch {
+	case userCap:
+		cov.Complete = true
+		cov.Covered = fmt.Sprintf("列出 %d 条（已到 maxResults）", len(hits))
+	case truncated:
+		cov.Complete = false
+		cov.AtLeast = len(hits) >= grepScanCap
+		cov.Cursor = strconv.Itoa(skip + len(hits))
+		if cov.AtLeast {
+			cov.Covered = "至少 5000 条"
+		} else {
+			cov.Covered = fmt.Sprintf("已列出到第 %d 条，后面还有", skip+len(hits))
+		}
+	default:
+		cov.Complete = true
+		cov.Covered = fmt.Sprintf("命中 %d 条，已全部列出", skip+len(hits))
+	}
+	res.Coverage = cov
+	return res
 }
 
-// pageGrepOutput 按命中顺序装进一页。装不下就停在完整的一条上，并说明还有更多。
-// 末行仍以 "... [result truncated" 开头，界面靠这个前缀认出「已达上限」。
-func pageGrepOutput(hits []string, more bool) tool.Result {
-	const reserve = 180
-	budget := tool.ContentPageBytes - reserve
-	if budget < 1 {
-		budget = tool.ContentPageBytes
+func clipGrepLine(s string) string {
+	i := strings.Index(s, ": ")
+	if i < 0 || len(s)-i-2 <= grepSnippetBytes {
+		return s
 	}
-	var b strings.Builder
-	shown := 0
-	for _, h := range hits {
-		extra := len(h)
-		if b.Len() > 0 {
-			extra++
-		}
-		if shown > 0 && b.Len()+extra > budget {
-			more = true
-			break
-		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(h)
-		shown++
+	rest := s[i+2:]
+	cut := rest
+	if len(cut) > grepSnippetBytes {
+		cut = cut[:grepSnippetBytes]
 	}
-	if !more {
-		return tool.OK(b.String())
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
 	}
-	fmt.Fprintf(&b, "\n... [result truncated at %d matches; 还有更多，请收窄 path 或 include 后重搜]", shown)
-	res := tool.OK(b.String())
-	res.Status = tool.StatusTruncated
-	res.Meta.Truncated = true
-	return res
+	return s[:i+2] + cut
 }
 
 func fallbackParallelGrep(ctx context.Context, root, target string, multi bool, matcher grepMatcher, includes, excludes []string, limit int) ([]string, bool, error) {
@@ -503,8 +537,8 @@ func matchGitignoreFile(patterns []string, rel string) bool {
 // formatGrepLine 输出 path:line: text；超长行先截断，避免一行日志撑爆上下文。
 func formatGrepLine(rel string, lineNo int, line string) string {
 	line = strings.TrimRight(line, "\r")
-	if len(line) > maxGrepLineChars {
-		line = line[:maxGrepLineChars] + " …"
+	if len(line) > 1000 {
+		line = line[:1000] + " …"
 	}
 	return fmt.Sprintf("%s:%d: %s", rel, lineNo, line)
 }
