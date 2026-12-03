@@ -95,7 +95,11 @@ type repoFile struct {
 	rel     string
 	mod     time.Time
 	symbols []repoSymbol
-	score   int
+	// symsTotal 是 rank 截断前的声明总数。地图每个文件只列前
+	// repoMapMaxSyms 个，不把这个数记下来，页脚就只能报截断后的数，
+	// 模型会以为「这个文件一共就 12 个声明」。
+	symsTotal int
+	score     int
 }
 
 type repoSymbol struct {
@@ -191,8 +195,17 @@ func (r *RepoMap) Execute(ctx context.Context, raw json.RawMessage) tool.Result 
 		cov.Cursor = fmt.Sprintf("%d", skip+lines)
 		cov.Covered = fmt.Sprintf("本页 %d 行", lines)
 	} else {
-		fmt.Fprintf(&b, "\n(%d files shown, %d symbols, %dms)",
-			shown, countSymbols(files[:shown]), time.Since(start).Milliseconds())
+		shownSyms := countSymbols(files[:shown])
+		totalSyms := 0
+		for _, f := range files[:shown] {
+			totalSyms += f.symsTotal
+		}
+		fmt.Fprintf(&b, "\n(%d files shown, %d/%d symbols, %dms)",
+			shown, shownSyms, totalSyms, time.Since(start).Milliseconds())
+		if omitted := totalSyms - shownSyms; omitted > 0 {
+			fmt.Fprintf(&b, "\n每个文件最多列 %d 个声明，另有 %d 个未列出；用 focus 点名或 read_file 看剩下的。",
+				repoMapMaxSyms, omitted)
+		}
 		res.Content = b.String()
 		cov.Complete = true
 		cov.Covered = fmt.Sprintf("%d files shown", shown)
@@ -294,6 +307,7 @@ func (f *repoFile) rank(focus string, asked map[string]bool, written bool) {
 	}
 	// 稳定排序：命中的在前，其余保持源码顺序。
 	sort.SliceStable(f.symbols, func(i, j int) bool { return f.symbols[i].hit && !f.symbols[j].hit })
+	f.symsTotal = len(f.symbols)
 	if len(f.symbols) > repoMapMaxSyms {
 		f.symbols = f.symbols[:repoMapMaxSyms]
 	}

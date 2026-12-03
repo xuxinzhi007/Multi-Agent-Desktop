@@ -108,7 +108,12 @@ func TestVerifyFailsResetAfterGreen(t *testing.T) {
 	m := &scriptedModel{turns: []llm.Turn{{Calls: []tool.Call{verifyCall()}}}}
 	r, _ := newRunner(m, reg)
 
-	st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
+	b := DefaultBudget()
+	b.MaxIterations = 8
+	st := r.Run(context.Background(), &State{
+		Messages: []llm.Message{{Role: "user", Content: "改一下"}},
+		Budget:   b,
+	})
 	if strings.Contains(st.StopReason, "verify 连续") {
 		t.Fatalf("中间绿过一次，不该算连续失败：%s", st.StopReason)
 	}

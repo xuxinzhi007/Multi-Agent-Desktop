@@ -33,14 +33,6 @@ var rules = []struct {
 		reason: "拒绝删除根目录、家目录或系统目录",
 	},
 	{
-		re:     regexp.MustCompile(`(?i)(remove-item|del|erase|rmdir)\s+.*?(c:\s*|c:/\s*|c:\*|c:/\*|/|%systemroot%|%windir%|~)\s*(/s|-recurse|-r|/f|-force|-rf)`),
-		reason: "拒绝删除盘符根、系统目录或家目录",
-	},
-	{
-		re:     regexp.MustCompile(`(?i)(remove-item|del|erase|rmdir)\s+.*?(/s|-recurse|-r|/f|-force|-rf).*?(c:\s*|c:/\s*|c:\*|c:/\*|/|%systemroot%|%windir%|~)`),
-		reason: "拒绝删除盘符根、系统目录或家目录",
-	},
-	{
 		re:     regexp.MustCompile(`(?i)\b(format-volume|clear-disk|initialize-disk|diskpart|mkfs(\.\w+)?)\b`),
 		reason: "拒绝格式化或清空磁盘",
 	},
@@ -76,7 +68,62 @@ func Check(command string) (bool, string) {
 			return true, r.reason
 		}
 	}
+	if blocked, reason := checkWindowsDeleteRoot(cmd); blocked {
+		return true, reason
+	}
 	return checkTargets(cmd)
+}
+
+// checkWindowsDeleteRoot 只看删除命令自己的参数。
+// 目标是盘符根、文件系统根或家目录本身才拒绝。
+// 同一行后面的 cd ../../.. 不再被当成「在删根目录」。
+func checkWindowsDeleteRoot(cmd string) (bool, string) {
+	for _, sub := range splitCommands(cmd) {
+		fields := strings.Fields(sub)
+		if len(fields) == 0 {
+			continue
+		}
+		switch strings.ToLower(fields[0]) {
+		case "remove-item", "del", "erase", "rmdir":
+		default:
+			continue
+		}
+		for _, f := range fields[1:] {
+			low := strings.ToLower(strings.Trim(f, `"'`))
+			if windowsDeleteFlag(low) {
+				continue
+			}
+			if dangerousDeleteTarget(low) {
+				return true, "拒绝删除盘符根、系统目录或家目录"
+			}
+		}
+	}
+	return false, ""
+}
+
+func windowsDeleteFlag(low string) bool {
+	switch low {
+	case "/s", "/q", "/f", "/a", "/p":
+		return true
+	}
+	return strings.HasPrefix(low, "-")
+}
+
+func dangerousDeleteTarget(low string) bool {
+	switch low {
+	case "/", "/*", "\\", "~", "~/", "~/*", "~\\", "~\\*":
+		return true
+	}
+	if strings.HasPrefix(low, "%systemroot%") || strings.HasPrefix(low, "%windir%") {
+		return true
+	}
+	if len(low) >= 2 && low[1] == ':' {
+		rest := strings.Trim(low[2:], `/\*`)
+		if rest == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // sensitivePaths 是「删了就回不来」的目录。比对的是目录本身，不是它下面的子目录。
@@ -157,6 +204,9 @@ func checkTargets(cmd string) (bool, string) {
 				continue
 			}
 			target := expandTarget(strings.Trim(field, `"'`))
+			if target == "/" || target == "/*" {
+				return true, "拒绝操作根目录（/），这是不可恢复的"
+			}
 			if !filepath.IsAbs(target) {
 				// 相对路径不可能是根或家目录本身，放开。
 				continue

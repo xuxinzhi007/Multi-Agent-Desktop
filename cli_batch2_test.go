@@ -23,11 +23,11 @@ func TestPermissionModeCycleIncludesPlan(t *testing.T) {
 	// 先落到 ask，再走完整一圈，避免默认档变化把断言打散。
 	m.applyPermissionMode(approval.ModeAsk)
 	seen := []approval.Mode{}
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 3; i++ {
 		m.cyclePermissionMode()
 		seen = append(seen, mgr.Approvals().ModeOf(m.agentID))
 	}
-	want := []approval.Mode{approval.ModeAuto, approval.ModeFull, approval.ModeReadOnly, approval.ModePlan, approval.ModeAsk}
+	want := []approval.Mode{approval.ModeAuto, approval.ModeReadOnly, approval.ModeAsk}
 	if len(seen) != len(want) {
 		t.Fatalf("Shift+Tab 循环次数不对：%v want %v", seen, want)
 	}
@@ -36,33 +36,21 @@ func TestPermissionModeCycleIncludesPlan(t *testing.T) {
 			t.Fatalf("Shift+Tab 第 %d 步是 %s，want %s（全程 %v）", i+1, got, want[i], seen)
 		}
 	}
-	foundFull, foundPlan := false, false
-	for _, got := range seen {
-		if got == approval.ModeFull {
-			foundFull = true
-		}
-		if got == approval.ModePlan {
-			foundPlan = true
-		}
-	}
-	if !foundFull || !foundPlan {
-		t.Fatalf("Shift+Tab 循环里必须同时有 full 和 plan：%v", seen)
-	}
 	if a, ok := mgr.Get(m.agentID); !ok || a.Snapshot().PermissionMode != string(mgr.Approvals().ModeOf(m.agentID)) {
 		t.Fatal("循环切换必须同时落到会话上，否则豆包下一轮读不到")
 	}
 
-	if got := m.cmdMode("plan"); !strings.Contains(got, "plan") {
-		t.Fatalf("/mode plan 输出异常：%q", got)
+	if got := m.cmdMode("plan"); !strings.Contains(got, "readonly") {
+		t.Fatalf("/mode plan 应并入 readonly：%q", got)
 	}
-	if mgr.Approvals().ModeOf(m.agentID) != approval.ModePlan {
-		t.Fatalf(" /mode plan 未生效：%s", mgr.Approvals().ModeOf(m.agentID))
+	if mgr.Approvals().ModeOf(m.agentID) != approval.ModeReadOnly {
+		t.Fatalf("/mode plan 未收成 readonly：%s", mgr.Approvals().ModeOf(m.agentID))
 	}
-	if got := m.cmdMode("full"); !strings.Contains(got, "full") || !strings.Contains(got, "危险") {
-		t.Fatalf("/mode full 应说明全部放开且危险：%q", got)
+	if got := m.cmdMode("full"); !strings.Contains(got, "auto") {
+		t.Fatalf("/mode full 应并入 auto：%q", got)
 	}
-	if mgr.Approvals().ModeOf(m.agentID) != approval.ModeFull {
-		t.Fatalf("/mode full 未生效：%s", mgr.Approvals().ModeOf(m.agentID))
+	if mgr.Approvals().ModeOf(m.agentID) != approval.ModeAuto {
+		t.Fatalf("/mode full 未收成 auto：%s", mgr.Approvals().ModeOf(m.agentID))
 	}
 }
 

@@ -390,8 +390,6 @@ func doubaoSessionMode(m *Manager, a *Agent) string {
 // 只能靠提示词约束，并配合 ask_always，不能当成强制拦截。
 func doubaoModePrompt(mode string) string {
 	switch approval.ParseMode(mode) {
-	case approval.ModePlan:
-		return "当前是计划模式：只阅读与分析，给出分步计划。不要修改文件，不要执行会改动环境的命令。只读查看可以做。等用户把权限改成 ask 或 auto 后再动手。"
 	case approval.ModeReadOnly:
 		return "当前是只读模式：不要修改文件，不要执行会改动环境的命令。只阅读与分析。"
 	default:

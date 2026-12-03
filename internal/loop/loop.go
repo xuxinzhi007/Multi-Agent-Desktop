@@ -59,8 +59,8 @@ type Budget struct {
 // 就吃掉七八次，长任务往往在快做完时被砍断。现在压缩会真的写摘要（见 Runner.Summarize），
 // 上下文装不下不再是停下来的理由。
 //
-// 真正防跑偏的是 MaxRoundsWithoutProgress（连续几轮没任何进展就停），
-// 它不受这里的额度影响。这里只留一个足够大的墙钟看门狗，防的是挂死而不是干活。
+// 工具报错留在对话里，让模型下一轮改。这里只留一个足够大的墙钟看门狗，防的是挂死而不是干活。
+// 同一参数重复调用由工具注册表拦住；参数一直写错由 MaxRoundsWithoutProgress 拦住。
 // 三项都是 0 即不限（Exhausted 只在 > 0 时判）。
 func DefaultBudget() Budget {
 	return Budget{
@@ -321,7 +321,6 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 	// 上一轮运行的前缀指纹不能拿来比这一次的第一轮，否则会报一条假的变化。
 	r.resetPrefixProfile()
 
-	noProgress := 0
 	badArgs := 0
 	lastFail := ""
 	// verify 连续失败次数。通过才清 dirty；失败只回灌摘要，不算验过。
@@ -658,12 +657,11 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			verifyFails = 0
 		}
 
-		// ── 8. 防打转。连续多轮没有任何成功的工具调用、也没有最终答案，
-		// 说明模型在原地绕圈。再跑下去只是烧预算。
-		// 参数写错不算绕圈：那是写法问题，改一下就能继续，单独给一个更宽的额度。
+		// ── 8. 参数一直写错才停。工具返回拒绝或错误时，结果留在对话里，
+		// 下一轮可以换做法。不再因为连续几轮没成功就把这一轮关掉。
 		switch {
 		case anySuccess:
-			noProgress, badArgs = 0, 0
+			badArgs = 0
 		case allBadArgs:
 			badArgs++
 			if badArgs >= r.MaxRoundsWithoutProgress*2 {
@@ -676,22 +674,13 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			}
 		default:
 			badArgs = 0
-			noProgress++
-			if noProgress >= r.MaxRoundsWithoutProgress {
-				st.Phase = PhaseFailed
-				st.StopReason = fmt.Sprintf(
-					"no progress for %d consecutive rounds; last: %s", noProgress, lastFail)
-				r.emit(Event{Kind: "failed", Phase: st.Phase, Iter: st.Iteration, Reason: st.StopReason})
-				r.checkpoint(runCtx, st)
-				return st
-			}
 		}
 	}
 }
 
 // isRepeatBlock 判断结果是不是"同参数重复调用被拦"。
 func isRepeatBlock(content string) bool {
-	return strings.Contains(content, "called 3 times with identical arguments")
+	return strings.Contains(content, "identical arguments") || strings.Contains(content, "已经用相同参数执行过")
 }
 
 // maxVerifyFails 是 verify 连续失败的容忍上限。

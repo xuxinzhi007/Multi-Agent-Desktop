@@ -104,7 +104,7 @@ func TestModeLineReportsAndSwitches(t *testing.T) {
 		Mode:   func(string) string { return cur },
 		SetMode: func(_ string, m string) (bool, string) {
 			switch m {
-			case "ask", "auto", "full", "readonly", "plan":
+			case "ask", "auto", "readonly", "full", "plan":
 				cur = m
 				return true, m
 			}
@@ -116,8 +116,8 @@ func TestModeLineReportsAndSwitches(t *testing.T) {
 	if got := s.modeLine("oc", ""); !strings.Contains(got, "auto") {
 		t.Fatalf("不带参数应当报当前档：%s", got)
 	}
-	if got := s.modeLine("oc", "full"); !strings.Contains(got, "full") {
-		t.Fatalf("应当切到 full：%s", got)
+	if got := s.modeLine("oc", "readonly"); !strings.Contains(got, "readonly") {
+		t.Fatalf("应当切到 readonly：%s", got)
 	}
 	if got := s.modeLine("oc", "2"); !strings.Contains(got, "没有") {
 		t.Fatalf("序号不该被接受，飞书里对应错就是授予了更宽的权限：%s", got)

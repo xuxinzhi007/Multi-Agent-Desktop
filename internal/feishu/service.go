@@ -1063,7 +1063,7 @@ const commandHelp = "/help  列出这些指令\n" +
 	"/status  看现在交给哪个会话、它在干什么\n" +
 	"/agents  看当前会话派出的子任务\n" +
 	"/context  看上下文占用与消息数\n" +
-	"/mode  看或切换审批档（/mode ask|auto|full|readonly|plan）\n" +
+	"/mode  看或切换审批档（/mode ask|auto|readonly）\n" +
 	"/use 名字  从下一条起换一个会话回答\n" +
 	"/mute 30m  /unmute  暂时不听这个群\n\n" +
 	"写操作需要批准时，卡片会发在这条对话里，直接点允许或拒绝。"
@@ -1267,11 +1267,11 @@ func (s *Service) modeLine(chatID, arg string) string {
 	cur := s.hooks.Mode(id)
 	arg = strings.ToLower(strings.TrimSpace(arg))
 	if arg == "" {
-		return "当前审批档：" + cur + "\n可选：ask / auto / full / readonly / plan\n切换：/mode auto"
+		return "当前审批档：" + cur + "\n可选：ask / auto / readonly\n切换：/mode auto"
 	}
 	ok, next := s.hooks.SetMode(id, arg)
 	if !ok {
-		return "没有「" + arg + "」这一档。可选：ask / auto / full / readonly / plan"
+		return "没有「" + arg + "」这一档。可选：ask / auto / readonly"
 	}
 	return "审批档已改为：" + next
 }

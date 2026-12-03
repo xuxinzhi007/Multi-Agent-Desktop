@@ -95,7 +95,7 @@ func TestAssistFollowsParentPermission(t *testing.T) {
 	m.SetApprovals(center)
 	parent := m.Create("p", "主会话", "")
 	_ = m.SetAgentWorkDir(parent.ID, t.TempDir())
-	m.SetPermissionMode(parent.ID, string(approval.ModeFull))
+	m.SetPermissionMode(parent.ID, string(approval.ModeAuto))
 	parent.mu.Lock()
 	parent.Status = StatusRunning
 	parent.mu.Unlock()
@@ -108,8 +108,8 @@ func TestAssistFollowsParentPermission(t *testing.T) {
 	if !ok {
 		t.Fatal("missing helper")
 	}
-	if child.Snapshot().PermissionMode != string(approval.ModeFull) || center.ModeOf(id) != approval.ModeFull {
-		t.Fatalf("新建协助没有跟上 full：agent=%s center=%s", child.Snapshot().PermissionMode, center.ModeOf(id))
+	if child.Snapshot().PermissionMode != string(approval.ModeAuto) || center.ModeOf(id) != approval.ModeAuto {
+		t.Fatalf("新建协助没有跟上 auto：agent=%s center=%s", child.Snapshot().PermissionMode, center.ModeOf(id))
 	}
 	m.SetPermissionMode(parent.ID, string(approval.ModeReadOnly))
 	if child.Snapshot().PermissionMode != string(approval.ModeReadOnly) || center.ModeOf(id) != approval.ModeReadOnly {

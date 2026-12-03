@@ -1937,7 +1937,11 @@ func clipBio(s string) string {
 // 已经在的子会话跟着改。新建的协助若停在默认档，会继续弹主会话已经放开的审批。
 func (m *Manager) SetPermissionMode(id, mode string) {
 	mode = strings.TrimSpace(mode)
-	if mode == "" || !m.writePermission(id, mode) {
+	if mode == "" {
+		return
+	}
+	mode = string(approval.ParseMode(mode))
+	if !m.writePermission(id, mode) {
 		return
 	}
 	var kids []string

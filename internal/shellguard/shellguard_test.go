@@ -31,6 +31,7 @@ func TestAllowsNormalDevelopmentCommands(t *testing.T) {
 		"git clean -fd",
 		"go test ./...",
 		"Remove-Item -Recurse -Force .\\dist",
+		"Remove-Item zz_dump3_test.go -Force; cd ../../..; go test ./...",
 	}
 	for _, cmd := range ok {
 		if blocked, reason := Check(cmd); blocked {

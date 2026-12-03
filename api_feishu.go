@@ -87,16 +87,8 @@ func (s *API) feishuSetMode(agentID, mode string) (bool, string) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	var next approval.Mode
 	switch mode {
-	case string(approval.ModeAsk):
-		next = approval.ModeAsk
-	case string(approval.ModeAuto):
-		next = approval.ModeAuto
-	case string(approval.ModeFull):
-		next = approval.ModeFull
-	case string(approval.ModeReadOnly):
-		next = approval.ModeReadOnly
-	case string(approval.ModePlan):
-		next = approval.ModePlan
+	case "ask", "auto", "readonly", "full", "plan":
+		next = approval.ParseMode(mode)
 	default:
 		return false, ""
 	}

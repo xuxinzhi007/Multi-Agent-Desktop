@@ -189,14 +189,10 @@ func (m *cliModel) formatContextStatusBadge() string {
 
 func permissionModeNotice(mode approval.Mode) string {
 	switch mode {
-	case approval.ModePlan:
-		return "权限模式 → plan：只读并做计划，写文件和会改环境的命令会被拒绝。切回 ask 或 auto 再动手。"
 	case approval.ModeReadOnly:
 		return "权限模式 → readonly：只读，写操作会直接拒绝，不会再询问。"
-	case approval.ModeFull:
-		return "权限模式 → full：全部放开，所有工具和命令都会直接执行、不再询问。此档危险，用完请切回 ask 或 auto。"
 	case approval.ModeAuto:
-		return "权限模式 → auto：工作区内的文件编辑可自动放行，命令和其他写操作仍可能要问。"
+		return "权限模式 → auto：项目内的文件修改和命令直接执行。离开项目或 git push 仍要确认。"
 	case approval.ModeAsk:
 		return "权限模式 → ask：谨慎模式，写操作和命令执行前都会先确认。"
 	default:

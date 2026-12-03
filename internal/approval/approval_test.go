@@ -2,6 +2,7 @@ package approval
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,10 +29,11 @@ func call(name string) tool.Call {
 
 // fileCall 造一条带具体路径的文件编辑调用。
 func fileCall(name, path string) tool.Call {
+	raw, _ := json.Marshal(map[string]string{"path": path})
 	return tool.Call{
 		ID:    "c1",
 		Name:  name,
-		Input: []byte(`{"path":"` + path + `"}`),
+		Input: raw,
 		Preview: tool.Preview{
 			Title:  "写入文件",
 			Detail: path,
@@ -260,15 +262,19 @@ func TestModeAutoAllowsInRootFileEditButNotBash(t *testing.T) {
 		t.Fatalf("工作区内文件编辑不该发审批卡：%v", rec.events)
 	}
 
-	// bash 在 auto 下仍然要审批：挂卡等人，而不是被 bypass。
+	ok, why = c.Approve(context.Background(), "a1", "A", tool.Call{Name: "bash", Input: []byte(`{"command":"cd internal/tool/builtin; Remove-Item zz_dump3_test.go -Force; cd ../../..; go test ./..."}`)})
+	if !ok || why != "" {
+		t.Fatalf("auto 下项目内命令应当直接放行：%v %q", ok, why)
+	}
+
 	done := make(chan bool, 1)
 	go func() {
-		allow, _ := c.Approve(context.Background(), "a1", "A", tool.Call{Name: "bash", Input: []byte(`{"command":"ls"}`)})
+		allow, _ := c.Approve(context.Background(), "a1", "A", tool.Call{Name: "bash", Input: []byte(`{"command":"git push"}`)})
 		done <- allow
 	}()
 	pending := waitPending(t, c)
 	if pending.Tool != "bash" {
-		t.Fatalf("auto 下 bash 应当进审批队列，工具=%q", pending.Tool)
+		t.Fatalf("auto 下 git push 应当进审批队列，工具=%q", pending.Tool)
 	}
 	_ = c.Decide(pending.ID, false, false, "")
 	<-done
@@ -278,7 +284,7 @@ func TestModeFullAllowsWritesAndCommandsWithoutPrompt(t *testing.T) {
 	dir := t.TempDir()
 	rec := &recorder{}
 	c := New(rec.emit)
-	c.SetMode("a1", ModeFull)
+	c.SetMode("a1", ModeAuto)
 	c.SetRoots("a1", dir, nil)
 
 	ok, why := c.Approve(context.Background(), "a1", "A", fileCall("write_file", "a.txt"))
@@ -305,7 +311,7 @@ func TestModeFullAllowsWritesAndCommandsWithoutPrompt(t *testing.T) {
 }
 
 func TestModeCycleOrderIncludesFull(t *testing.T) {
-	want := []Mode{ModeAsk, ModeAuto, ModeFull, ModeReadOnly, ModePlan}
+	want := []Mode{ModeAsk, ModeAuto, ModeReadOnly}
 	if got := CycleModes(); len(got) != len(want) {
 		t.Fatalf("CycleModes=%v want %v", got, want)
 	}
@@ -314,11 +320,8 @@ func TestModeCycleOrderIncludesFull(t *testing.T) {
 			t.Fatalf("CycleModes[%d]=%q want %q", i, got, m)
 		}
 	}
-	if NextMode(ModeAsk) != ModeAuto || NextMode(ModeAuto) != ModeFull || NextMode(ModeFull) != ModeReadOnly {
-		t.Fatalf("升档顺序不对：ask→%s auto→%s full→%s", NextMode(ModeAsk), NextMode(ModeAuto), NextMode(ModeFull))
-	}
-	if NextMode(ModeReadOnly) != ModePlan || NextMode(ModePlan) != ModeAsk {
-		t.Fatalf("降档回环不对：readonly→%s plan→%s", NextMode(ModeReadOnly), NextMode(ModePlan))
+	if NextMode(ModeAsk) != ModeAuto || NextMode(ModeAuto) != ModeReadOnly || NextMode(ModeReadOnly) != ModeAsk {
+		t.Fatalf("循环不对：ask→%s auto→%s readonly→%s", NextMode(ModeAsk), NextMode(ModeAuto), NextMode(ModeReadOnly))
 	}
 }
 
@@ -449,11 +452,11 @@ func TestUnknownModeFallsBackToAuto(t *testing.T) {
 		t.Fatalf("显式存的 readonly 必须保持 readonly，实际 %q", got)
 	}
 	c.SetMode("a4", ModeFull)
-	if got := c.ModeOf("a4"); got != ModeFull {
-		t.Fatalf("显式存的 full 必须保持 full，实际 %q", got)
+	if got := c.ModeOf("a4"); got != ModeAuto {
+		t.Fatalf("旧档 full 应收成 auto，实际 %q", got)
 	}
-	if ParseMode("FULL") != ModeFull || ParseMode("full") != ModeFull {
-		t.Fatal("ParseMode 应认识 full")
+	if ParseMode("FULL") != ModeAuto || ParseMode("plan") != ModeReadOnly {
+		t.Fatal("ParseMode 应把 full 收成 auto、plan 收成 readonly")
 	}
 }
 
@@ -660,15 +663,19 @@ func TestMemoryBashBlockedStillDenied(t *testing.T) {
 	}
 }
 
-// (d) 默认 auto、没有记忆时，首条 bash 仍要问。
+// (d) 项目内的普通命令在 auto 下直接做。git push 仍然要问。
 func TestAutoBashFirstAsksWithoutMemory(t *testing.T) {
 	dir := t.TempDir()
 	c := New(nil)
 	c.SetMode("a1", ModeAuto)
 	c.SetRoots("a1", dir, nil)
 
+	ok, why := c.Approve(context.Background(), "a1", "A", bashCall("ls"))
+	if !ok || why != "" {
+		t.Fatalf("项目内 ls 应直接放行：%v %q", ok, why)
+	}
 	go func() {
-		_, _ = c.Approve(context.Background(), "a1", "A", bashCall("ls"))
+		_, _ = c.Approve(context.Background(), "a1", "A", bashCall("git push"))
 	}()
 	waitPending(t, c)
 }
@@ -857,7 +864,7 @@ func TestResolvePendingAutoOnlyAllowsInRootEdits(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	go func() {
-		ok, _ := c.Approve(context.Background(), "a1", "A", bashCall("ls"))
+		ok, _ := c.Approve(context.Background(), "a1", "A", bashCall("git push"))
 		bashDone <- ok
 	}()
 	deadline = time.Now().Add(2 * time.Second)
@@ -879,13 +886,13 @@ func TestResolvePendingAutoOnlyAllowsInRootEdits(t *testing.T) {
 		t.Fatal("根内编辑卡没有被收口")
 	}
 	if n := len(c.Pending()); n != 2 {
-		t.Fatalf("越界写和 bash 应仍 pending，pending=%d", n)
+		t.Fatalf("越界写和 git push 应仍 pending，pending=%d", n)
 	}
 	select {
 	case <-outDone:
 		t.Fatal("越界写不应因切到 auto 被放行")
 	case <-bashDone:
-		t.Fatal("bash 不应因切到 auto 被放行")
+		t.Fatal("git push 不应因切到 auto 被放行")
 	case <-time.After(50 * time.Millisecond):
 	}
 }

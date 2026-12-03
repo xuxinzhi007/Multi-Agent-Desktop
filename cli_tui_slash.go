@@ -298,11 +298,9 @@ func slashArgItems(cmds []slashCmd) map[string][]clitui.SuggestItem {
 		{Name: "init", Args: "<名>", Hint: "生成一个可执行插件脚手架", Kind: "子命令"},
 	}
 	arg["/mode"] = []clitui.SuggestItem{
-		{Name: "ask", Hint: "写文件或跑命令前询问（推荐日常）", Kind: "模式"},
-		{Name: "auto", Hint: "工作区内文件编辑自动放行，命令仍会询问", Kind: "模式"},
-		{Name: "full", Hint: "全部放开：所有工具和命令都不再询问（危险）", Kind: "模式"},
+		{Name: "ask", Hint: "写文件或跑命令前询问", Kind: "模式"},
+		{Name: "auto", Hint: "项目内的文件修改和命令直接执行", Kind: "模式"},
 		{Name: "readonly", Hint: "纯只读，禁止修改", Kind: "模式"},
-		{Name: "plan", Hint: "只阅读并给出计划，不写文件、不跑会改环境的命令", Kind: "模式"},
 	}
 	arg["/worktree"] = []clitui.SuggestItem{
 		{Name: "merge", Hint: "把隔离工作树合回主仓当前分支，成功后删除工作树和分支", Kind: "子命令"},

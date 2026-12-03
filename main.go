@@ -1895,11 +1895,13 @@ func main() {
 				markDone := mcpMgr.BeginStart()
 				go func() {
 					defer markDone()
-					hydrateFeishuCredsBeforeMCP(context.Background(), settings)
+					if feishuConfigured(settings) {
+						hydrateFeishuCredsBeforeMCP(context.Background(), settings)
+					}
 					mcpMgr.StartAll(context.Background(), mcpServers)
 					log.Printf("mcp 就绪：%s", mcpMgr.Describe())
 				}()
-			} else {
+			} else if feishuConfigured(settings) {
 				go hydrateFeishuCredsBeforeMCP(context.Background(), settings)
 			}
 			if err := channels.SetStore(filepath.Join(dataDir, "channels.json")); err != nil {
@@ -1933,6 +1935,9 @@ func main() {
 		return pm.Tools(workDir, agentID)
 	})
 	mgr.SetExtraTools(func(string, string) []tool.Tool {
+		if !feishuConfigured(settings) {
+			return nil
+		}
 		return feishu.AgentTools(feishuAccountBook{settings})
 	})
 
@@ -1949,8 +1954,10 @@ func main() {
 		go watchExecutor()
 	}
 	if !cli.Headless && !desktopRemote {
-		attachFeishuHub(api, dataDir)
-		api.syncFeishu()
+		if feishuConfigured(settings) {
+			attachFeishuHub(api, dataDir)
+			api.syncFeishu()
+		}
 
 		// 内嵌网关：桌面进程直接挂 HTTP/SSE。初始化或监听失败只记日志，
 		// 绝不能阻断桌面启动；失败时网关指针为 nil，前端显示「未启用」。
@@ -1965,8 +1972,10 @@ func main() {
 	if cli.Headless {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		if cli.Executor {
-			attachFeishuHub(api, dataDir)
-			api.syncFeishu()
+			if feishuConfigured(settings) {
+				attachFeishuHub(api, dataDir)
+				api.syncFeishu()
+			}
 			log.Printf("执行端在 %s。关掉桌面或终端都不会停掉这里", gatewayAddr())
 			<-ctx.Done()
 			stop()

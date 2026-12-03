@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/loop"
 	"multi-agent-desktop/internal/memory"
@@ -789,15 +790,13 @@ const feishuPublicPrompt = `本轮的回复会直接显示在飞书群里，群�
 // 纯函数：同一输入逐字节相同；抽出来是为了在不启 Manager 的情况下
 // 直接测「构造时冻结、多次装配结果一致」。顺序恒定：静态段在前，动态块在尾部。
 func permissionModePrompt(mode string) string {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "plan":
-		return "当前是计划模式：只阅读与分析，给出分步计划。不要调用会修改文件的工具，也不要执行会改动环境的命令。只读查看（读文件、搜索、git status / git log / git diff 等）可以做。等用户把权限改成 ask 或 auto 后再动手。"
-	case "readonly":
+	switch approval.ParseMode(mode) {
+	case approval.ModeReadOnly:
 		return "当前是只读模式：不要修改文件，不要执行会改动环境的命令。只阅读与分析。"
-	case "full":
-		return "当前是全部放开模式：写文件和执行命令都不必等用户批准。仍不要触及工作区以外的路径，也不要执行危险命令。"
+	case approval.ModeAsk:
+		return "当前是谨慎模式：会改文件或执行命令时，先等用户确认。"
 	default:
-		return ""
+		return "当前是自动模式：项目内的文件修改和命令直接执行。离开项目目录或 git push 会先询问。会毁掉机器的命令会被拒绝。"
 	}
 }
 
