@@ -160,7 +160,7 @@ func TestReadFileOffsetLimit(t *testing.T) {
 	if strings.Contains(res.Content, "1\t1") {
 		t.Fatal("offset should skip first line")
 	}
-	if !strings.Contains(res.Content, "more lines") {
+	if !strings.Contains(res.Content, "已截断") {
 		t.Fatal("should tell the model there is more")
 	}
 }

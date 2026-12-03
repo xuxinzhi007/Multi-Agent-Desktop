@@ -7,6 +7,26 @@ import (
 	"testing"
 )
 
+func TestSaveObservationKeepsFirstWrite(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := SaveObservation(dir, "call_keep", []byte("full-original")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveObservation(dir, "call_keep", []byte("short")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveObservation(dir, "call_keep", []byte("much-longer-than-the-first-write")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadObservation(dir, "call_keep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "full-original" {
+		t.Fatalf("后写入盖掉了原文：%q", got)
+	}
+}
+
 func TestSaveObservationIdempotent(t *testing.T) {
 	dir := t.TempDir()
 	first, err := SaveObservation(dir, "call_a", []byte("hello"))

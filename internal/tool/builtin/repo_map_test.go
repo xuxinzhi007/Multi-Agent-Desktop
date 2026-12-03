@@ -197,10 +197,11 @@ func TestRepoMapRespectsLineBudget(t *testing.T) {
 	}
 	rm := &RepoMap{WorkDir: dir}
 	res := invoke(t, rm, `{"path":".","maxLines":40}`)
-	if res.Status != tool.StatusOK {
-		t.Fatalf("%s", res.Content)
+	if res.Status != tool.StatusTruncated {
+		t.Fatalf("超出行数预算应标明截断：%s\n%s", res.Status, res.Content)
 	}
-	if lines := strings.Count(res.Content, "\n"); lines > 40 {
-		t.Fatalf("输出 %d 行，超过预算 40：\n%s", lines, res.Content)
+	// 40 行正文，再加一行说明。说明不能再带出符号。
+	if lines := strings.Count(res.Content, "\n"); lines > 41 {
+		t.Fatalf("输出 %d 行，超过预算 40 加一行说明：\n%s", lines, res.Content)
 	}
 }

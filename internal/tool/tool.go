@@ -15,8 +15,10 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Status 是工具调用的结局。必须让模型能区分这几种情况 ——
@@ -110,6 +112,12 @@ func Fail(format string, args ...any) Result {
 	return Result{Status: StatusError, Content: fmt.Sprintf(format, args...)}
 }
 
+// Paged 表示结果是要照着读的连续原文（文件、检索、符号表、取回的观察原文）。
+// 超预算时只保留前缀的完整行。日志类工具不实现它，仍走头尾切。
+type Paged interface {
+	PageLimit() int
+}
+
 // Tool 是一个可被模型调用的能力。
 type Tool interface {
 	Name() string
@@ -166,7 +174,11 @@ type seenEntry struct {
 }
 
 const (
-	DefaultMaxResultBytes = 8 << 10 // 8KB
+	DefaultMaxResultBytes = 8 << 10 // 8KB，日志类输出的头尾预算
+	// ContentPageBytes 是要照着读的连续原文一页能有多大。
+	// 和 read_file 对外承诺的量级相同，并给页脚留出位置。
+	// 这类结果不再套 8KB 的头尾切：模型看到的必须是连续的一段。
+	ContentPageBytes = 48 << 10
 	// DefaultTimeout 与命令默认超时（proc.DefaultTimeout）同值，
 	// 留给想给注册表显式加帽的调用方。注册表本身默认不再套这个上限。
 	DefaultTimeout = 120 * time.Second
@@ -453,7 +465,7 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 	}
 
 	res.CallID = c.ID
-	res = r.truncate(res)
+	res = r.truncate(t, res)
 
 	r.mu.Lock()
 	entry := r.seen[fp]
@@ -480,12 +492,20 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 	return done(c, res, start)
 }
 
-// truncate 把超长结果裁到头尾各半。
+// truncate 按工具种类裁结果。
 //
-// 为什么是头尾而不是只留头：工具输出（尤其是编译日志、报错）
-// 结论往往在末尾，只截头会把最关键的信息扔掉。
-func (r *Registry) truncate(res Result) Result {
+// 连续原文（Paged）只留前缀的完整行，页脚不能指向被切掉的中间。
+// 日志类仍留头尾：编译输出和命令结果的结论在末尾。
+// 头尾两段要写明这不是连续原文，避免模型把它当成从第一行到最后一行。
+func (r *Registry) truncate(t Tool, res Result) Result {
 	limit := r.MaxResultBytes
+	paged := false
+	if p, ok := t.(Paged); ok {
+		paged = true
+		if pl := p.PageLimit(); pl > 0 {
+			limit = pl
+		}
+	}
 	if limit <= 0 {
 		limit = DefaultMaxResultBytes
 	}
@@ -495,22 +515,96 @@ func (r *Registry) truncate(res Result) Result {
 		res.Meta.BytesSent = raw
 		return res
 	}
-	// 先留存完整原文，再裁。顺序不能反：裁过之后 head/tail 之外的内容就找不回来了。
-	if r.ObservDir != "" && res.CallID != "" {
-		if _, err := SaveObservation(r.ObservDir, res.CallID, []byte(res.Content)); err != nil {
-			log.Printf("tool: 留存观察原文失败 call=%s: %v", res.CallID, err)
-		}
+	// 先留存完整原文，再裁。顺序不能反：裁过之后头尾之外的内容就找不回来了。
+	saved := r.saveObservation(res)
+	if paged {
+		return truncatePrefix(res, limit, saved)
 	}
-	half := limit / 2
-	head := res.Content[:half]
-	tail := res.Content[raw-half:]
-	marker := fmt.Sprintf(
-		"\n\n... [%d bytes omitted; output truncated] ...\n\n", raw-limit)
-	res.Content = head + marker + tail
+	return truncateHeadTail(res, limit, saved)
+}
+
+func (r *Registry) saveObservation(res Result) bool {
+	if r.ObservDir == "" || res.CallID == "" {
+		return false
+	}
+	if _, err := SaveObservation(r.ObservDir, res.CallID, []byte(res.Content)); err != nil {
+		log.Printf("tool: 留存观察原文失败 call=%s: %v", res.CallID, err)
+		return false
+	}
+	return true
+}
+
+// truncatePrefix 只保留开头的完整行。模型看到的行号范围和下一次 offset 必须对得上。
+func truncatePrefix(res Result, limit int, saved bool) Result {
+	note := "\n... [内容超过单页预算，以上只保留连续前缀。请缩小范围重读]\n"
+	if saved {
+		note = fmt.Sprintf(
+			"\n... [内容超过单页预算，以上只保留连续前缀。需要后续内容时调用 restore_observation(call_id=%q, offset=0)，按返回的 offset 继续]\n",
+			res.CallID)
+	}
+	budget := limit - len(note)
+	if budget < 1 {
+		budget = limit
+	}
+	chunk := clipPrefixBytes(res.Content, budget)
+	if i := strings.LastIndex(chunk, "\n"); i > 0 {
+		chunk = chunk[:i+1]
+	}
+	res.Content = chunk + note
 	res.Status = StatusTruncated
 	res.Meta.Truncated = true
 	res.Meta.BytesSent = len(res.Content)
 	return res
+}
+
+// truncateHeadTail 给日志类输出留头尾。标记写明中间不在这段里。
+func truncateHeadTail(res Result, limit int, saved bool) Result {
+	raw := len(res.Content)
+	var marker string
+	if saved {
+		marker = fmt.Sprintf(
+			"\n\n... [中间省略 %s（原文共 %s）。这是头尾两段，不是连续原文。需要时调用 restore_observation(call_id=%q, offset=0)，按返回的 offset 从开头逐页取回] ...\n\n",
+			HumanBytes(raw-limit), HumanBytes(raw), res.CallID)
+	} else {
+		marker = fmt.Sprintf(
+			"\n\n... [中间省略 %s（原文共 %s）。这是头尾两段，不是连续原文。这次没有留存原文，请缩小范围重跑] ...\n\n",
+			HumanBytes(raw-limit), HumanBytes(raw))
+	}
+	half := limit / 2
+	res.Content = clipPrefixBytes(res.Content, half) + marker + clipSuffixBytes(res.Content, half)
+	res.Status = StatusTruncated
+	res.Meta.Truncated = true
+	res.Meta.BytesSent = len(res.Content)
+	return res
+}
+
+// clipPrefixBytes 取前 n 个字节，并退回到完整的 UTF-8 字符。
+func clipPrefixBytes(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	if n < 0 {
+		n = 0
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// clipSuffixBytes 取后 n 个字节，并前进到完整的 UTF-8 字符。
+func clipSuffixBytes(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	i := len(s) - n
+	if i < 0 {
+		i = 0
+	}
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	return s[i:]
 }
 
 func done(c Call, res Result, start time.Time) Result {

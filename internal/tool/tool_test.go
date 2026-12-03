@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // stubTool 是一个可控的工具替身。
@@ -193,6 +194,9 @@ func TestTruncateKeepsHeadAndTail(t *testing.T) {
 	if !strings.HasSuffix(res.Content, "CCC") {
 		t.Fatal("tail should be preserved")
 	}
+	if !strings.Contains(res.Content, "不是连续原文") {
+		t.Fatal("头尾切必须说明这不是连续原文")
+	}
 	if !res.Meta.Truncated || res.Meta.BytesRaw <= 100 {
 		t.Fatalf("meta should record truncation: %+v", res.Meta)
 	}
@@ -320,5 +324,60 @@ func TestCancelIsDistinctFromTimeout(t *testing.T) {
 	}
 	if res.Content != "已停止" {
 		t.Fatalf("content = %q, want 已停止", res.Content)
+	}
+}
+
+func TestTruncateDoesNotSplitRune(t *testing.T) {
+	r := NewRegistry()
+	r.MaxResultBytes = 10
+	big := strings.Repeat("你", 20) + strings.Repeat("尾", 10)
+	r.Register(&stubTool{
+		name:   "big",
+		schema: `{"type":"object","properties":{}}`,
+		fn:     func(ctx context.Context, in json.RawMessage) Result { return OK(big) },
+	})
+	res := r.Invoke(context.Background(), call("big", "{}"))
+	if !utf8.ValidString(res.Content) {
+		t.Fatalf("截断把字符切成了两半：%q", res.Content)
+	}
+	if !strings.HasSuffix(res.Content, "尾") {
+		t.Fatal("日志尾部的结论应完整保留")
+	}
+}
+
+type pagedLines struct{ out string }
+
+func (*pagedLines) Name() string            { return "paged" }
+func (*pagedLines) Description() string     { return "测试用连续原文" }
+func (*pagedLines) Writes() bool            { return false }
+func (*pagedLines) PageLimit() int          { return 64 }
+func (*pagedLines) Schema() json.RawMessage { return json.RawMessage(`{"type":"object"}`) }
+func (p *pagedLines) Execute(context.Context, json.RawMessage) Result {
+	return OK(p.out)
+}
+
+func TestPagedTruncateKeepsPrefixOnly(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 40; i++ {
+		b.WriteString("L")
+		if i < 10 {
+			b.WriteByte('0' + byte(i))
+		} else {
+			b.WriteString("x")
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteString("TAIL\n")
+	r := NewRegistry()
+	r.Register(&pagedLines{out: b.String()})
+	res := r.Invoke(context.Background(), call("paged", "{}"))
+	if strings.Contains(res.Content, "TAIL") {
+		t.Fatalf("连续原文不该保留尾部：%s", res.Content)
+	}
+	if strings.Contains(res.Content, "中间省略") || strings.Contains(res.Content, "不是连续原文") {
+		t.Fatalf("连续原文走了头尾切：%s", res.Content)
+	}
+	if !strings.Contains(res.Content, "L0") || !strings.Contains(res.Content, "连续前缀") {
+		t.Fatalf("应保留前缀并说明：%s", res.Content)
 	}
 }

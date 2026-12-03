@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"multi-agent-desktop/internal/diff"
 	"multi-agent-desktop/internal/proc"
@@ -350,11 +351,12 @@ func rootsPath(workDir string, extra []string, p string) (string, error) {
 // 行号是刻意加的：模型拿到行号才能在 edit_file 里精确定位。
 // 不带行号的 read_file 会让后续编辑变成"猜位置"。
 //
-// 默认输出上限（2000 行 / 50KB）：读进来的内容会留在上下文里，
-// 之后每一轮都跟着重新付费；无上限整文件读是长任务膨胀的根因。
+// 默认一页最多 2000 行，并且格式化之后（含行号和页脚）不超过 tool.ContentPageBytes。
+// 页脚里的 offset 是这一页没出现的第一行。无上限整文件读是长任务膨胀的根因。
 const (
 	readDefaultMaxLines = 2000
-	readDefaultMaxBytes = 50 << 10
+	// readPageReserve 留给页脚和文件版本提示，使整段结果仍在一页预算内。
+	readPageReserve = 480
 )
 
 type ReadFile struct {
@@ -365,12 +367,14 @@ type ReadFile struct {
 	Scope string
 }
 
-func (*ReadFile) Name() string { return "read_file" }
-func (*ReadFile) Writes() bool { return false }
+func (*ReadFile) Name() string   { return "read_file" }
+func (*ReadFile) Writes() bool   { return false }
+func (*ReadFile) PageLimit() int { return tool.ContentPageBytes }
 func (*ReadFile) Description() string {
 	return "Read a text file (with line numbers) or an image file (png/jpeg/gif/webp, returned visually to multimodal models). " +
-		"Returns up to 2000 lines / 50KB by default; use offset and limit to page through larger files. " +
-		"Read the region you need rather than whole large files — everything returned stays in context and is re-processed every later turn."
+		"Returns one contiguous page: at most 2000 lines or 48KB of the text you see, whichever comes first. " +
+		"When the file continues, the footer gives the next offset — that offset is the first line not in this page. " +
+		"Use offset and limit to continue. Everything returned stays in context and is re-processed every later turn."
 }
 
 // ConcurrencySafe 显式声明：文件本身只读，版本表由互斥锁保护，可在同一轮并发执行。
@@ -438,37 +442,67 @@ func (r *ReadFile) Execute(ctx context.Context, raw json.RawMessage) tool.Result
 		if start+in.Limit < end {
 			end = start + in.Limit
 		}
-	} else {
-		// 默认上限：整文件灌进上下文会让之后每一轮都背着它付费，
-		// 是长任务被压缩/折叠拖慢的根因之一。需要更多用 offset/limit。
-		if start+readDefaultMaxLines < end {
-			end = start + readDefaultMaxLines
-		}
-		bytes := 0
-		for i := start; i < end; i++ {
-			bytes += len(lines[i]) + 1
-			if bytes > readDefaultMaxBytes {
-				end = i
-				break
-			}
-		}
-		if end <= start && start < len(lines) {
-			end = start + 1 // 首行就超预算时至少给一行
-		}
+	} else if start+readDefaultMaxLines < end {
+		// 默认上限：整文件灌进上下文会让之后每一轮都背着它付费。
+		end = start + readDefaultMaxLines
 	}
 
+	// 按模型真正看到的字节停，停在完整行上。页脚的 offset 就是这里的 end。
+	page := tool.ContentPageBytes - readPageReserve
+	if page < 64 {
+		page = 64
+	}
 	var sb strings.Builder
 	for i := start; i < end; i++ {
-		fmt.Fprintf(&sb, "%6d\t%s\n", i+1, lines[i])
+		line := fmt.Sprintf("%6d\t%s\n", i+1, lines[i])
+		if sb.Len() == 0 && len(line) > page {
+			line = clipReadLine(line, page)
+			sb.WriteString(line)
+			end = i + 1
+			break
+		}
+		if sb.Len() > 0 && sb.Len()+len(line) > page {
+			end = i
+			break
+		}
+		sb.WriteString(line)
 	}
 	if start >= end {
 		sb.WriteString("(empty range)\n")
 	}
 	if end < len(lines) {
-		fmt.Fprintf(&sb, "... (%d more lines)\n", len(lines)-end)
+		// 断点必须写成可以直接用的参数，并且等于这一页没出现的第一行。
+		fmt.Fprintf(&sb,
+			"... [已截断：本文件共 %d 行，本次返回第 %d–%d 行。继续读用 offset=%d, limit=%d]\n",
+			len(lines), start+1, end, end, end-start)
 	}
 	// 版本随内容一起回给模型：它必须有机会把 ifVersion 带回来。
-	return tool.OK(sb.String() + versionHintScoped(r.Scope, abs))
+	res := tool.OK(sb.String() + versionHintScoped(r.Scope, abs))
+	if end < len(lines) {
+		res.Status = tool.StatusTruncated
+		res.Meta.Truncated = true
+	}
+	return res
+}
+
+// clipReadLine 把超长的一行收到本页预算内，并停在完整字符上。
+func clipReadLine(line string, budget int) string {
+	if budget < 8 {
+		budget = 8
+	}
+	note := " … [此行超过一页，只保留前缀]\n"
+	keep := budget - len(note)
+	if keep < 1 {
+		keep = 1
+	}
+	cut := line
+	if len(cut) > keep {
+		cut = cut[:keep]
+	}
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + note
 }
 
 // WriteFile 写入整个文件。

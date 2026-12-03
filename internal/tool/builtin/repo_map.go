@@ -36,6 +36,7 @@ type RepoMap struct {
 func (*RepoMap) Name() string          { return "repo_map" }
 func (*RepoMap) Writes() bool          { return false }
 func (*RepoMap) ConcurrencySafe() bool { return true }
+func (*RepoMap) PageLimit() int        { return tool.ContentPageBytes }
 
 func (*RepoMap) Description() string {
 	return "List declarations (functions, types, consts) of Go/TS files under a directory with their line numbers, " +
@@ -132,32 +133,50 @@ func (r *RepoMap) Execute(ctx context.Context, raw json.RawMessage) tool.Result 
 	var b strings.Builder
 	lines := 0
 	shown := 0
-	// 每一行写入前都查预算：maxLines 是硬上限，输出不能是 N+1 行。
+	stopped := false
+	page := tool.ContentPageBytes - 200
+	if page < 64 {
+		page = 64
+	}
+	writeLine := func(line string) bool {
+		if lines >= budget || (b.Len() > 0 && b.Len()+len(line)+1 > page) {
+			stopped = true
+			return false
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+		lines++
+		return true
+	}
+	// 每一行写入前都查预算：行数和字节都是硬上限，输出不能多出半行。
 	for _, f := range files {
-		if lines >= budget {
+		if !writeLine(f.rel) {
 			break
 		}
-		fmt.Fprintf(&b, "%s\n", f.rel)
-		lines++
 		shown++
 		for _, s := range f.symbols {
-			if lines >= budget {
-				break
-			}
 			line := fmt.Sprintf("  %d: %s %s", s.line, s.kind, s.name)
 			if s.doc != "" {
 				line += "  // " + s.doc
 			}
-			b.WriteString(line + "\n")
-			lines++
+			if !writeLine(line) {
+				break
+			}
+		}
+		if stopped {
+			break
 		}
 	}
-	if lines < budget {
+	res := tool.OK("")
+	if stopped {
+		fmt.Fprintf(&b, "... [已保留前 %d 行；请缩小 path 或 focus]\n", lines)
+		res.Status = tool.StatusTruncated
+		res.Meta.Truncated = true
+	} else {
 		fmt.Fprintf(&b, "\n(%d files shown, %d symbols, %dms)",
 			shown, countSymbols(files[:shown]), time.Since(start).Milliseconds())
 	}
-
-	res := tool.OK(b.String())
+	res.Content = b.String()
 	res.Meta.DurationMS = int(time.Since(start).Milliseconds())
 	return res
 }

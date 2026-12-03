@@ -38,6 +38,8 @@ func (*Grep) Name() string { return "grep" }
 
 func (*Grep) Writes() bool { return false }
 
+func (*Grep) PageLimit() int { return tool.ContentPageBytes }
+
 // ConcurrencySafe 显式声明：只读遍历文件、不持有共享可变状态，可在同一轮并发执行。
 func (*Grep) ConcurrencySafe() bool { return true }
 
@@ -45,6 +47,7 @@ func (*Grep) Description() string {
 	return "Fast recursive content search (ripgrep-accelerated) across all declared workspace roots. Output lines as path:line: text. " +
 		"When multiple roots are configured, results are prefixed by their root path so you can tell which root they came from. " +
 		"Supports include/exclude globs, case-insensitive match, regexp or literal substring. " +
+		"Returns one contiguous page of matches (at most 48KB). If the footer says more remain, narrow path or include; there is no offset. " +
 		"Respects .gitignore and skips .git/node_modules/.venv/vendor/.mad-worktrees/dist/build, binary files, and files > 2MB."
 }
 
@@ -261,11 +264,42 @@ func (g *Grep) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 		return tool.OK("(no matches)")
 	}
 
-	out := strings.Join(hits, "\n")
-	if truncated {
-		out += fmt.Sprintf("\n... [result truncated at %d matches; more omitted]", limit)
+	return pageGrepOutput(hits, truncated)
+}
+
+// pageGrepOutput 按命中顺序装进一页。装不下就停在完整的一条上，并说明还有更多。
+// 末行仍以 "... [result truncated" 开头，界面靠这个前缀认出「已达上限」。
+func pageGrepOutput(hits []string, more bool) tool.Result {
+	const reserve = 180
+	budget := tool.ContentPageBytes - reserve
+	if budget < 1 {
+		budget = tool.ContentPageBytes
 	}
-	return tool.OK(out)
+	var b strings.Builder
+	shown := 0
+	for _, h := range hits {
+		extra := len(h)
+		if b.Len() > 0 {
+			extra++
+		}
+		if shown > 0 && b.Len()+extra > budget {
+			more = true
+			break
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(h)
+		shown++
+	}
+	if !more {
+		return tool.OK(b.String())
+	}
+	fmt.Fprintf(&b, "\n... [result truncated at %d matches; 还有更多，请收窄 path 或 include 后重搜]", shown)
+	res := tool.OK(b.String())
+	res.Status = tool.StatusTruncated
+	res.Meta.Truncated = true
+	return res
 }
 
 func fallbackParallelGrep(ctx context.Context, root, target string, multi bool, matcher grepMatcher, includes, excludes []string, limit int) ([]string, bool, error) {
