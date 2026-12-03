@@ -157,6 +157,12 @@ func (m VScroll) ScrollInfo() (offset, visible, total int) {
 	return offset, visible, total
 }
 
+// CanScroll 报告内容是否超出了视口。
+// 状态栏用它决定要不要提示翻页：内容装得下时提示是噪音。
+func (m VScroll) CanScroll() bool {
+	return len(m.lines) > m.height
+}
+
 func (m VScroll) Update(msg tea.Msg) (VScroll, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
@@ -429,7 +435,54 @@ func expandItems(items []string) []string {
 		}
 		lines = append(lines, strings.Split(strings.TrimRight(it, "\n"), "\n")...)
 	}
-	return lines
+	return collapseBlankRuns(lines, 1)
+}
+
+// maxBlankRun 是行表里允许连续出现的空行数。
+const maxBlankRun = 1
+
+// collapseBlankRuns 把连续空行压到最多 maxRun 行，并把带空格的「空行」
+// 归一成真正的空行。
+//
+// 成片的空白有好几个来源：markdown 段落与代码块之间的空行、diff 里被跳过的
+// 文件头、工具结果被 Trim 之后剩下的尾巴、思考文本折行后的残留。逐个来源去
+// 追就是「看见一次修一次」，永远追不完；在拼行表这个唯一出口统一收敛，屏幕
+// 上就不可能再出现半屏空白，而且以后新增任何 cell 类型都自动受这条约束。
+//
+// 归一成 "" 还有一个作用：View 会给每行补满终端宽度，纯空格行让补宽逻辑
+// 跳过快路径、逐行扫宽度；归一后绝大多数行只做一次 TrimSpace。
+func collapseBlankRuns(lines []string, maxRun int) []string {
+	if maxRun < 0 {
+		maxRun = 0
+	}
+	out := make([]string, 0, len(lines))
+	run := 0
+	for _, ln := range lines {
+		// 快路径：非空行只做一次 TrimSpace，不去剥 ANSI。
+		blank := strings.TrimSpace(ln) == ""
+		if !blank && strings.IndexByte(ln, 0x1b) >= 0 {
+			blank = strings.TrimSpace(xansi.Strip(ln)) == ""
+		}
+		if blank {
+			run++
+			if run > maxRun {
+				continue
+			}
+			out = append(out, "")
+			continue
+		}
+		run = 0
+		out = append(out, ln)
+	}
+	// 尾部空行没有信息量，留着只会把内容顶上去。
+	for len(out) > 0 {
+		last := out[len(out)-1]
+		if strings.TrimSpace(last) != "" {
+			break
+		}
+		out = out[:len(out)-1]
+	}
+	return out
 }
 
 func (m VScroll) maxOffset() int {

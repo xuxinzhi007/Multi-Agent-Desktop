@@ -7,7 +7,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
  * 之前频道只有一个「正在思考中…」的静态提示，单聊有工具步骤 + 等待计时，
  * 同一个 agent 在两个视图里看起来像两个产品。
  */
-import { toolLabel } from '../lib/tool-names'
+import { isBackgroundTool, toolLabel } from '../lib/tool-names'
 
 export type ThinkStep = {
   tool: string
@@ -48,7 +48,7 @@ export function ThinkRail({
   tone?: 'wait' | 'think' | 'tool'
   children?: ReactNode
 }) {
-  const [open, setOpen] = useState(!!live)
+  const [open, setOpen] = useState(false)
   const bodyRef = useRef<HTMLDivElement>(null)
   const pin = useRef(true)
   const onBodyScroll = () => {
@@ -64,7 +64,7 @@ export function ThinkRail({
   const hasBody = children != null && children !== false && children !== ''
   const pulse = live ? `c-think__pulse c-think__pulse--${tone ?? 'wait'}` : 'c-think__pulse c-think__pulse--done'
   return (
-    <div className={live ? 'c-think c-think--live' : 'c-think'}>
+    <div className="c-think">
       <button
         type="button"
         className="c-think__bar"
@@ -87,62 +87,14 @@ export function ThinkRail({
 
 export function ReasoningCard({ text, live }: { text: string; live?: boolean }) {
   return (
-    <ThinkRail live={live} title={live ? '思考中' : '思考'}>
+    <ThinkRail live={live} title="思考">
       {text}
     </ThinkRail>
   )
 }
 
-export function Thinking({
-  steps,
-  reasoning,
-  pace,
-}: {
-  steps: ThinkStep[]
-  reasoning?: string
-  pace?: Pace
-}) {
-  const current = [...steps].reverse().find((s) => s.status === 'running')
-  const latest = [...steps].reverse().find((s) => s.status !== 'running' && s.detail)
-  const thinking = !current && pace?.heard === 'reason'
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (!pace) return
-    const id = window.setInterval(() => setNow(Date.now()), 500)
-    return () => window.clearInterval(id)
-  }, [pace?.since])
-  const waited = pace ? Math.max(0, Math.round((now - pace.since) / 1000)) : 0
-  const label = current
-    ? stepText(current.tool, current.target)
-    : thinking
-      ? '思考中'
-      : latest?.detail
-        ? latest.detail
-        : waited >= 20
-          ? '模型还没有返回'
-          : '在等模型'
-  const parts = [label]
-  const showingResult = !current && !thinking && !!latest?.detail
-  if (!showingResult && pace) parts.push(`已等 ${formatWait(waited)}`)
-  if (!showingResult && pace?.first != null) parts.push(`首字 ${(pace.first / 1000).toFixed(1)}s`)
-  const liveOutput = current?.output ? tailLines(current.output, 12) : ''
-  const body = liveOutput || reasoning
-    ? (
-        <>
-          {liveOutput ? <pre className="c-think__output">{liveOutput}</pre> : null}
-          {reasoning || null}
-        </>
-      )
-    : undefined
-  return (
-    <ThinkRail live title={parts.join(' · ')} tone={current ? 'tool' : thinking ? 'think' : 'wait'}>
-      {body}
-    </ThinkRail>
-  )
-}
-
-function tailLines(text: string, n: number): string {
-  const lines = text.replace(/\s+$/, '').split('\n')
-  if (lines.length <= n) return lines.join('\n')
-  return lines.slice(-n).join('\n')
+export function Thinking({ steps }: { steps: ThinkStep[] }) {
+  const current = [...steps].reverse().find((s) => s.status === 'running' && !isBackgroundTool(s.tool))
+  const label = current ? stepText(current.tool, current.target) : '思考'
+  return <ThinkRail live title={label} tone={current ? 'tool' : 'think'} />
 }

@@ -9,7 +9,8 @@ import (
 )
 
 // turnInput 是一轮真正交给各个后端的输入。
-// 群聊和飞书进线都是短暂输入：只用于这一轮，不写入会话 Messages。
+// 群聊是短暂输入：只用于这一轮，不写入会话 Messages。
+// 飞书进线的模型上下文仍只带本房间记录，但用户原话和回复要写进会话，终端切过来才看得见。
 type turnInput struct {
 	Text         string
 	ChannelID    string
@@ -38,6 +39,12 @@ func (in turnInput) ephemeral() bool {
 	return in.ChannelID != "" || in.FromFeishu
 }
 
+// recordsInSession 决定这一轮的用户原话要不要出现在会话记录里。
+// 飞书要记。群频道仍不记，避免各群消息堆进同一份编程历史。
+func (in turnInput) recordsInSession() bool {
+	return in.ChannelID == ""
+}
+
 func (in turnInput) contextSource() string {
 	if in.FromFeishu {
 		return "feishu"
@@ -60,7 +67,13 @@ func turnHistory(msgs []llm.Message, in turnInput) []llm.Message {
 		history = appendUntrusted(history, source, in.Context)
 		return append(history, untrustedUser(source, in.Text, in.Blocks))
 	case in.FromFeishu:
-		history := append([]llm.Message(nil), msgs...)
+		// 飞书回合只用本房间的记录，不拼编程会话历史。
+		//
+		// 以前这里把整个 a.Messages 带上，于是群 A、群 B、私聊共用同一份历史：
+		// 在群里说的话会「继承」私聊里聊过的东西，另一个群的上下文也跟着进来。
+		// 房间记录已由 s.log.Transcript(chatID) 按会话现算，本身就带够了上下文。
+		// 用户原话和回复另外写入会话，供终端回看，不从这里再读回来。
+		history := []llm.Message{}
 		history = appendUntrusted(history, source, in.Context)
 		return append(history, untrustedUser(source, in.Text, in.Blocks))
 	default:

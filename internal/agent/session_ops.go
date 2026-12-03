@@ -5,12 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/skill"
@@ -35,36 +34,35 @@ type ContextStats struct {
 	InjectedNoteCount int
 	// InjectedSkills 是这一轮系统提示技能清单里实际列出的技能名（最多与 Catalog 上限相同）。
 	InjectedSkills []string
+	// RawEstimatedTok 是校准前的原始估算 token。
+	// EstimatedTok 是它乘上 CalibrationFactor 之后的展示值。
+	RawEstimatedTok int
+	// CalibrationFactor 是用上游实测 prompt_tokens 算出的滚动校准系数；
+	// 样本不足时恒为 1.0（此时 EstimatedTok == RawEstimatedTok）。
+	CalibrationFactor float64
+	// CalibrationSamples 是参与校准的样本对数；不足 3 对时不展示校准文案。
+	CalibrationSamples int
+	// UpstreamPromptTok 是校准窗口内上游实测 prompt_tokens 的均值；0 表示还没有样本。
+	UpstreamPromptTok int
 }
 
-// LoadWorkspaceGuide 按主流约定查找工作区根目录下的项目规范文档（AGENTS.md / CLAUDE.md / .cursorrules），
-// 并在不破坏上下文预算的前提下安全裁剪（上限 4000 字符）。
+// guideCacheEntry 是按单个文件缓存的规范文档结果；命中条件 = 路径 + mtime + 大小。
+type guideCacheEntry struct {
+	fileName string
+	content  string
+	modTime  time.Time
+	size     int64
+}
+
+// workspaceGuideFor 把仓库规范和始终生效的规则装进这一轮。
+// 正文放在系统提示的动态段，不进冻结的静态前缀。
+func (m *Manager) workspaceGuideFor(workDir string) (fileName, content string) {
+	return loadInstructions(workDir, defaultGlobalInstructionsPath())
+}
+
+// LoadWorkspaceGuide 与回合注入用同一份加载结果。
 func LoadWorkspaceGuide(workDir string) (fileName, content string) {
-	w := strings.TrimSpace(workDir)
-	if w == "" {
-		return "", ""
-	}
-	for _, name := range []string{"AGENTS.md", "CLAUDE.md", ".cursorrules"} {
-		fp := filepath.Join(w, name)
-		f, err := os.Open(fp)
-		if err != nil {
-			continue
-		}
-		buf, rerr := io.ReadAll(io.LimitReader(f, 16384))
-		_ = f.Close()
-		if rerr != nil || len(buf) == 0 {
-			continue
-		}
-		txt := strings.TrimSpace(string(buf))
-		if txt == "" {
-			continue
-		}
-		if utf8.RuneCountInString(txt) > 4000 {
-			txt = clipRunes(txt, 4000) + "\n...[项目规范过长已截断，完整内容可用 read_file 查看]"
-		}
-		return name, txt
-	}
-	return "", ""
+	return loadInstructions(workDir, defaultGlobalInstructionsPath())
 }
 
 // EstimateContextUsage 估算下一轮会发给模型多少 token，供 CLI 状态栏与 /context 展示。
@@ -76,11 +74,11 @@ func LoadWorkspaceGuide(workDir string) (fileName, content string) {
 //   - 豆包 CLI 的会话不走我们的循环，发出去的是一段拼好的提示词，就按那段算。
 func (m *Manager) EstimateContextUsage(agentID, workDir string) ContextStats {
 	if m == nil {
-		return ContextStats{WindowLimitTok: 128000}
+		return ContextStats{WindowLimitTok: 128000, CalibrationFactor: 1}
 	}
 	cfg := llm.ApplyDefaults(m.LLMConfigFor(agentID))
 	limit := llm.ContextLimit(cfg)
-	guideFile, guideBody := LoadWorkspaceGuide(workDir)
+	guideFile, guideBody := m.workspaceGuideFor(workDir)
 	skills := m.ListSkillsFor(workDir)
 	catalog := skill.Catalog(skills, 40)
 	injectedSkills := make([]string, 0, min(len(skills), 40))
@@ -98,7 +96,11 @@ func (m *Manager) EstimateContextUsage(agentID, workDir string) ContextStats {
 	if a, ok := m.Get(agentID); ok {
 		a.mu.Lock()
 		msgs = append([]llm.Message(nil), a.Messages...)
-		summary, covered, role = a.CtxSummary, a.CtxCovered, a.Role
+		role = a.Persona
+		if role == "" {
+			role = a.Role
+		}
+		summary, covered = a.CtxSummary, a.CtxCovered
 		knowledgeIDs = append([]string(nil), a.Knowledge...)
 		a.mu.Unlock()
 	}
@@ -150,8 +152,20 @@ func (m *Manager) EstimateContextUsage(agentID, workDir string) ContextStats {
 			stats.InjectedNoteCount = len(stats.InjectedNotes)
 		}
 	}
-	stats.EstimatedTok = total
-	stats.Percent = (total * 100) / max(1, limit)
+	// 原始估算照旧留给调用方（RecordContextUsage 的样本、以及「估算 x」的展示），
+	// 展示值再用上游实测样本算出的系数修正。校准只动这两个数字，
+	// 不碰任何上报给上游或写盘的真实用量。
+	stats.RawEstimatedTok = total
+	factor, samples, avgActual := m.ContextCalibration(agentID)
+	stats.CalibrationFactor = factor
+	stats.CalibrationSamples = samples
+	stats.UpstreamPromptTok = avgActual
+	calibrated := total
+	if factor != 1.0 {
+		calibrated = int(math.Round(float64(total) * factor))
+	}
+	stats.EstimatedTok = calibrated
+	stats.Percent = (calibrated * 100) / max(1, limit)
 	if stats.Percent > 100 {
 		stats.Percent = 100
 	}
@@ -232,7 +246,7 @@ func (m *Manager) CompactSession(ctx context.Context, agentID, focus string) (Co
 	cfg := llm.ApplyDefaults(m.LLMConfigFor(agentID))
 	window := llm.ContextLimit(cfg)
 	// 最近的一小段原样留下，模型接着干活时不用全靠摘要回忆刚才那几步。
-	cut := llm.TailStart(live, clampInt(window/10, 2000, 20000))
+	cut := llm.TailStart(live, clampInt(window/10, 1000, 8000))
 	if cut <= 0 {
 		return res, fmt.Errorf("没有可压缩的更早对话（最近这段只有约 %d token，会原样保留）", llm.EstMessages(live))
 	}
@@ -265,6 +279,7 @@ func (m *Manager) CompactSession(ctx context.Context, agentID, focus string) (Co
 		return res, errors.New("压缩期间会话有了新消息，这次没有替换历史，请再试一次")
 	}
 	a.Messages = compacted
+	a.HistoryRev++
 	a.CtxSummary, a.CtxCovered = "", 0
 	a.mu.Unlock()
 	if err := m.saveNow(); err != nil {
@@ -347,6 +362,7 @@ func (m *Manager) UndoLastTurn(agentID string) (int, error) {
 	}
 	removed := n - cut
 	a.Messages = append([]llm.Message(nil), a.Messages[:cut]...)
+	a.HistoryRev++
 	// 撤回撤到了摘要覆盖的范围里：摘要讲的事有一部分已经不在历史里了，不能再用。
 	if a.CtxCovered > cut {
 		a.CtxSummary, a.CtxCovered = "", 0

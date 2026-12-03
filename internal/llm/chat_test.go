@@ -3,10 +3,13 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"multi-agent-desktop/internal/tool"
 )
@@ -156,5 +159,50 @@ func TestChatModelRetriesStaleConnection(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&hits); n != 2 {
 		t.Fatalf("应当正好重试一次，实际请求数 %d", n)
+	}
+}
+
+func TestTurnStreamKeepsGoingWhileBytesArrive(t *testing.T) {
+	old := streamIdle
+	streamIdle = 200 * time.Millisecond
+	t.Cleanup(func() { streamIdle = old })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+		flusher.Flush()
+		time.Sleep(120 * time.Millisecond)
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n")
+		flusher.Flush()
+		fmt.Fprintf(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer srv.Close()
+	cm := NewChatModel(Config{Provider: "openai", BaseURL: srv.URL, Model: "m"})
+	turn, err := cm.TurnStream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, func(Delta) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Text != "ab" {
+		t.Fatalf("text = %q", turn.Text)
+	}
+}
+
+func TestTurnStreamStopsWhenUpstreamGoesSilent(t *testing.T) {
+	old := streamIdle
+	streamIdle = 80 * time.Millisecond
+	t.Cleanup(func() { streamIdle = old })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n")
+		flusher.Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	cm := NewChatModel(Config{Provider: "openai", BaseURL: srv.URL, Model: "m"})
+	_, err := cm.TurnStream(context.Background(), []Message{{Role: "user", Content: "hi"}}, nil, func(Delta) {})
+	if !errors.Is(err, errStreamIdle) {
+		t.Fatalf("err = %v", err)
 	}
 }

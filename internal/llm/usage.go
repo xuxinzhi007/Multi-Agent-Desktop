@@ -16,8 +16,8 @@ type Usage struct {
 	// TotalTokens 是上游直接给的合计 token 数；上游没给就是 0，不自己加。
 	TotalTokens int `json:"totalTokens,omitempty"`
 	// CachedReadTokens 是命中缓存的输入 token 数（OpenAI 的
-	// prompt_tokens_details.cached_tokens / Anthropic 的
-	// cache_read_input_tokens）。
+	// prompt_tokens_details.cached_tokens、DeepSeek 的
+	// prompt_cache_hit_tokens / Anthropic 的 cache_read_input_tokens）。
 	CachedReadTokens int `json:"cachedReadTokens,omitempty"`
 	// CacheWriteTokens 是写入缓存的 token 数（Anthropic 的
 	// cache_creation_input_tokens）；OpenAI 兼容形状一般没有这个键。
@@ -42,6 +42,18 @@ type Usage struct {
 //	  "prompt_tokens_details": {"cached_tokens": 5}
 //	}
 //
+// DeepSeek 把命中数放在平铺的 prompt_cache_hit_tokens，没有
+// prompt_tokens_details。只认 OpenAI 形状会把它当成「没命中」，
+// 界面于是一直显示 0%（实际命中了）。
+//
+//	"usage": {
+//	  "prompt_tokens": 12,
+//	  "completion_tokens": 34,
+//	  "total_tokens": 46,
+//	  "prompt_cache_hit_tokens": 5,
+//	  "prompt_cache_miss_tokens": 7
+//	}
+//
 // Anthropic Messages 原生：
 //
 //	"usage": {
@@ -57,6 +69,8 @@ type usageWire struct {
 	PromptDetails    *struct {
 		CachedTokens int `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
+	// DeepSeek 的平铺形态（没有 PromptDetails）。
+	PromptCacheHit int `json:"prompt_cache_hit_tokens"`
 
 	InputTokens  int `json:"input_tokens"`
 	OutputTokens int `json:"output_tokens"`
@@ -76,7 +90,9 @@ func parseUsage(raw json.RawMessage) Usage {
 	}
 
 	// OpenAI 兼容形状：任一 OpenAI 键出现就按这套解析。
-	if w.PromptTokens != 0 || w.CompletionTokens != 0 || w.TotalTokens != 0 || w.PromptDetails != nil {
+	// prompt_cache_hit_tokens 也要算进来：DeepSeek 只给这个，不给
+	// prompt_tokens_details，漏了它等于把命中一律读成 0。
+	if w.PromptTokens != 0 || w.CompletionTokens != 0 || w.TotalTokens != 0 || w.PromptDetails != nil || w.PromptCacheHit != 0 {
 		u := Usage{
 			PromptTokens:     w.PromptTokens,
 			CompletionTokens: w.CompletionTokens,
@@ -85,6 +101,11 @@ func parseUsage(raw json.RawMessage) Usage {
 		}
 		if w.PromptDetails != nil {
 			u.CachedReadTokens = w.PromptDetails.CachedTokens
+		}
+		// OpenAI 形状优先；只有它没给命中数时才用平坦的
+		// prompt_cache_hit_tokens，两者不会相加（同一份命中数）。
+		if u.CachedReadTokens == 0 {
+			u.CachedReadTokens = w.PromptCacheHit
 		}
 		return u
 	}

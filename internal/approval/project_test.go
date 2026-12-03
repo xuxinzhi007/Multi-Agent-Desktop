@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -52,7 +53,8 @@ func TestProjectStorePersistsSegmentSignatures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows 不保留 Unix 的 0600 位，写进去也会读成 0666。
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("清单权限应为 0600，得到 %o", info.Mode().Perm())
 	}
 }
@@ -98,14 +100,14 @@ func TestProjectAllowUsedByCenter(t *testing.T) {
 func TestPlanModeAllowsReadDeniesWrite(t *testing.T) {
 	dir := t.TempDir()
 	c := New(nil)
-	c.SetMode("a1", ModePlan)
+	c.SetMode("a1", ModeReadOnly)
 	c.SetRoots("a1", dir, nil)
 
-	ok, _ := c.Approve(context.Background(), "a1", "A", bashCall("git status"))
-	if !ok {
-		t.Fatal("计划模式应允许 git status")
+	ok, reason := c.Approve(context.Background(), "a1", "A", bashCall("git status"))
+	if ok {
+		t.Fatal("只读模式不应放行走进审批的命令")
 	}
-	ok, reason := c.Approve(context.Background(), "a1", "A", bashCall("rm -rf tmp"))
+	ok, reason = c.Approve(context.Background(), "a1", "A", bashCall("rm -rf tmp"))
 	if ok {
 		t.Fatal("计划模式不应允许 rm")
 	}

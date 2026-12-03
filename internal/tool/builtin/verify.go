@@ -47,6 +47,10 @@ const (
 
 func (*Verify) Name() string { return "verify" }
 
+func (*Verify) Present() tool.PresentKind { return tool.PresentLog }
+
+func (*Verify) CacheClass() tool.CacheClass { return tool.CacheStamp }
+
 // Writes 恒为 false：验证是只读动作，不触发审批。
 func (*Verify) Writes() bool { return false }
 
@@ -56,10 +60,14 @@ func (*Verify) Description() string {
 		"reporting success — do NOT substitute a single bash run for it. Read-only, no approval prompt. " +
 		"scope: \"go\" | \"ts\" | \"both\"; omit to infer from the working directory: " +
 		"go.mod and package.json both present → both; only go.mod → go; only package.json → ts; neither → go. " +
-		"Default commands: Go runs `go build ./...`, `go vet ./...`, and `go test` on packages changed in git (not a full -race or e2e suite). " +
+		"Default commands: Go runs `go build`, `go vet`, and `go test` on packages changed in git (change-scoped, not a full ./... rebuild or -race/e2e suite); with no Go changes it falls back to `go build ./...`. " +
 		"TypeScript uses the `verify:` command from config.yaml if present, otherwise a lightweight package.json `scripts.verify` or `npx tsc --noEmit`; " +
 		"a lightweight `scripts.test` is added when present. Scripts that look like full e2e or `go test -race` are skipped as too heavy. " +
 		"Independent Go and TypeScript steps run concurrently. " +
+		"Failures are attributed: vet warnings in files you did not touch, and tests that also fail on a clean HEAD baseline " +
+		"(re-run in a temporary worktree), are reported as pre-existing and do not fail the verify; " +
+		"tests green on HEAD but red now are flagged as introduced by your change and must be fixed. " +
+		"A pass only covers the commands listed in the report. The report names what this tier did not run; do not call that a full-suite green. " +
 		"cmd: optional single build/test command overriding the default (go/npm/npx/pnpm/yarn/cargo/mvn/gradle/pytest/make prefixes only), restricted to the working directory; " +
 		"when set, only that command runs and the result states that the default suite was skipped. " +
 		"timeoutSec: default 180, upper bound 600."
@@ -88,9 +96,11 @@ type verifyInput struct {
 }
 
 // verifyStep 是一条待执行的检查。Direct 非空时直 exec（不经 shell）；
-// 为空时 Command 是一段交给解释器的脚本。
+// 为空时 Command 是一段交给解释器的脚本。Check 标记 Go 默认步骤的种类
+// （build / vet / test），失败归因只对 vet 和 test 生效。
 type verifyStep struct {
 	Kind    string
+	Check   string
 	Command string
 	Direct  []string
 }
@@ -107,6 +117,11 @@ type verifyCommand struct {
 	ErrorLines []string `json:"errorLines,omitempty"`
 	// RawTail 是失败/超时命令原始输出的尾部，解析漏掉的上下文留给模型看。
 	RawTail string `json:"rawTail,omitempty"`
+	// Preexisting 是有证据的存量问题（vet 告警在未改动文件里 / 测试在 HEAD 基线上同样红）。
+	// 非空时步骤不计失败，但问题必须被看见。
+	Preexisting []string `json:"preexisting,omitempty"`
+	// Introduced 是基线（HEAD）上绿、现在红的测试：失败由本次改动引入，必须修。
+	Introduced []string `json:"introduced,omitempty"`
 }
 
 // verifyReport 是整次 verify 的结构化结果。
@@ -178,14 +193,14 @@ func (v *Verify) plan(in verifyInput) (scope string, steps []verifyStep, overrid
 	}
 	switch scope {
 	case "go":
-		steps = append(steps, goVerifySteps()...)
+		steps = append(steps, goVerifySteps(v.WorkDir)...)
 		if st, ok := goTestStep(v.WorkDir); ok {
 			steps = append(steps, st)
 		}
 	case "ts":
 		steps = append(steps, tsNativeSteps(v.WorkDir)...)
 	case "both":
-		steps = append(steps, goVerifySteps()...)
+		steps = append(steps, goVerifySteps(v.WorkDir)...)
 		if st, ok := goTestStep(v.WorkDir); ok {
 			steps = append(steps, st)
 		}
@@ -194,14 +209,34 @@ func (v *Verify) plan(in verifyInput) (scope string, steps []verifyStep, overrid
 	return scope, steps, "", nil
 }
 
-// goVerifySteps 是 Go 侧的有序默认检查：先 build 再 vet。
-// 两条都走 exec 直调，不经 shell；任一条失败整体判 fail，
-// vet 输出复用同一套 Go 失败摘要解析。默认不跑全量 go test（太慢）。
-func goVerifySteps() []verifyStep {
-	return []verifyStep{
-		{Kind: "go", Command: "go build ./...", Direct: []string{"go", "build", "./..."}},
-		{Kind: "go", Command: "go vet ./...", Direct: []string{"go", "vet", "./..."}},
+// goVerifySteps 是 Go 侧的有序默认检查：build / vet 都只跑本次改动涉及的包。
+// 旧版 build 固定 ./...，哪怕只改一行也要冷缓存重编整个模块（实测 1m+）。
+// 验证改动就该只编译改动的包（及其依赖）；下游包的编译破坏留给提交前的全量
+// build / CI。没有 .go 改动时才回落 ./...（证明模块仍可编译）。两条都走 exec
+// 直调，不经 shell；任一条失败整体判 fail。默认不跑全量 go test（太慢）。
+func goVerifySteps(workDir string) []verifyStep {
+	pkgs := affectedGoPackages(gitChangedFiles(workDir))
+	buildArgs := []string{"go", "build"}
+	buildCmd := "go build"
+	if len(pkgs) > 0 {
+		buildArgs = append(buildArgs, pkgs...)
+		buildCmd += " " + strings.Join(pkgs, " ")
+	} else {
+		buildArgs = append(buildArgs, "./...")
+		buildCmd += " ./..."
 	}
+	steps := []verifyStep{
+		{Kind: "go", Check: "build", Command: buildCmd, Direct: buildArgs},
+	}
+	if len(pkgs) > 0 {
+		steps = append(steps, verifyStep{
+			Kind:    "go",
+			Check:   "vet",
+			Command: "go vet " + strings.Join(pkgs, " "),
+			Direct:  append([]string{"go", "vet"}, pkgs...),
+		})
+	}
+	return steps
 }
 
 // inferScope 按目录里的标记文件确定性推断语言范围。
@@ -218,16 +253,6 @@ func inferScope(workDir string) string {
 	default:
 		return "none"
 	}
-}
-
-// tsVerifyCommand 读仓库根 config.yaml 的 verify: 值。
-// 文件缺失、键缺失或为空时回落 npx tsc --noEmit。
-// 注意：这个值只服务 TS 侧，绝不拿去验 Go 改动。
-func tsVerifyCommand(workDir string) string {
-	if cmd, ok := tsConfigVerify(workDir); ok {
-		return cmd
-	}
-	return "npx tsc --noEmit"
 }
 
 func fileExists(p string) bool {
@@ -541,6 +566,9 @@ func (v *Verify) runStep(ctx context.Context, step verifyStep, timeout time.Dura
 	vc.Status = "fail"
 	vc.FailedPkgs, vc.ErrorLines, vc.ErrorCount = parseFailure(step.Kind, out)
 	vc.RawTail = tailOutput(out, verifyRawTailBytes)
+	// 失败归因：存量问题（未触碰文件的 vet 告警 / HEAD 基线同样红的测试）
+	// 不该逼模型去修无关代码；基线绿而现在红的测试要点名是本次引入。
+	v.attributeFailure(ctx, step, &vc, out, timeout)
 	return vc
 }
 
@@ -600,7 +628,18 @@ func renderVerifyReport(rep verifyReport) string {
 		fmt.Fprintf(&b, "\n[%s] %s — ", vc.Kind, vc.Command)
 		switch vc.Status {
 		case "ok":
-			b.WriteString(fmt.Sprintf("exit 0，%dms", vc.DurationMS))
+			if len(vc.Preexisting) > 0 {
+				why := "告警都在这次没改的文件里"
+				if strings.HasPrefix(vc.Command, "go test") {
+					why = "基线复跑：这些测试在干净的 HEAD 上同样失败"
+				}
+				b.WriteString(fmt.Sprintf("exit %d，%dms — 仅存量问题，不计失败。%s：", vc.ExitCode, vc.DurationMS, why))
+				for _, l := range vc.Preexisting {
+					b.WriteString("\n  存量: " + l)
+				}
+			} else {
+				b.WriteString(fmt.Sprintf("exit 0，%dms", vc.DurationMS))
+			}
 		case "timeout":
 			b.WriteString(fmt.Sprintf("超时（%dms）", vc.DurationMS))
 		default:
@@ -612,6 +651,9 @@ func renderVerifyReport(rep verifyReport) string {
 				detail += "，失败包：" + strings.Join(vc.FailedPkgs, ", ")
 			}
 			b.WriteString(detail)
+		}
+		if len(vc.Introduced) > 0 {
+			b.WriteString("\n⚠ 基线（HEAD）上这些测试是通过的，失败由本次改动引入，必须修：" + strings.Join(vc.Introduced, ", "))
 		}
 		if len(vc.ErrorLines) > 0 {
 			b.WriteString("\n失败摘要：")
@@ -634,11 +676,52 @@ func renderVerifyReport(rep verifyReport) string {
 	}
 
 	if rep.Status == "ok" {
-		b.WriteString("\n全部检查通过，可以声称任务完成。")
+		b.WriteString("\n上面列出的检查通过，可以就这次改动声称完成。")
+		if note := defaultTierNote(rep); note != "" {
+			b.WriteString("\n" + note)
+		}
+		for _, vc := range rep.Commands {
+			if len(vc.Preexisting) > 0 {
+				b.WriteString("标注的存量问题与本次改动无关，不要顺手去修。")
+				break
+			}
+		}
 	} else {
 		b.WriteString("\n检查未通过：修复上面的失败后重新调用 verify，通过前不要声称完成。")
 	}
 	return b.String()
+}
+
+// defaultTierNote 说明这次默认档没跑什么。cmd 覆盖已经另有一句，这里不再叠。
+func defaultTierNote(rep verifyReport) string {
+	if rep.Override {
+		return ""
+	}
+	var goTest, fullGoTest, ts bool
+	for _, c := range rep.Commands {
+		switch c.Kind {
+		case "go":
+			if strings.HasPrefix(c.Command, "go test") {
+				goTest = true
+				if strings.Contains(c.Command, "./...") {
+					fullGoTest = true
+				}
+			}
+		case "ts":
+			ts = true
+		}
+	}
+	var skip []string
+	if goTest && !fullGoTest {
+		skip = append(skip, "go test -race", "go test ./...")
+	}
+	if ts {
+		skip = append(skip, "带 -race 或 e2e 的 npm run verify")
+	}
+	if len(skip) == 0 {
+		return ""
+	}
+	return "没跑：" + strings.Join(skip, "、") + "。要这些用 npm run verify，或 verify 的 cmd。"
 }
 
 func verifyCommands(cmds []verifyCommand) []string {

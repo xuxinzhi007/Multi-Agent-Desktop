@@ -1,0 +1,53 @@
+# 推送 vX.Y.Z tag 后编出命令行 mad，连同安装脚本和校验和挂到这个 tag 的 Release。
+name: release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  mad:
+    name: build mad
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        run: |
+          set -eu
+          tag="${GITHUB_REF_NAME}"
+          ldflags="-s -w -X main.version=${tag}"
+          mkdir -p dist
+          build() {
+            GOOS="$1" GOARCH="$2" CGO_ENABLED=0 go build -ldflags "${ldflags}" -o "$3" .
+          }
+          build windows amd64 dist/mad_windows_amd64.exe
+          build darwin amd64 dist/mad_darwin_amd64
+          build darwin arm64 dist/mad_darwin_arm64
+          build linux amd64 dist/mad_linux_amd64
+          cp scripts/install.ps1 scripts/install.sh dist/
+          (
+            cd dist
+            sha256sum mad_windows_amd64.exe mad_darwin_amd64 mad_darwin_arm64 mad_linux_amd64 install.ps1 install.sh > checksums.txt
+          )
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "mad ${GITHUB_REF_NAME}"

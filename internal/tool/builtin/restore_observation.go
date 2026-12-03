@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"multi-agent-desktop/internal/tool"
@@ -20,9 +21,12 @@ type RestoreObservation struct {
 
 func (*RestoreObservation) Name() string { return "restore_observation" }
 
+func (*RestoreObservation) Present() tool.PresentKind { return tool.PresentSpan }
+
 func (*RestoreObservation) Description() string {
-	return "Restore the full output of an earlier tool call that was folded out of context. " +
-		"Pass the call_id shown in a '[已折叠工具输出: ...]' placeholder. Returns the original text with line numbers."
+	return "Read back text that was folded out of the conversation or saved because a log was longer than the display budget. " +
+		"Pass the call_id from the placeholder or the log footer. This does not continue a new read_file or grep. " +
+		"When the footer says 完整：否, pass cursor (same as offset) back to this tool."
 }
 
 func (*RestoreObservation) Writes() bool { return false }
@@ -34,8 +38,9 @@ func (*RestoreObservation) Schema() json.RawMessage {
         "type": "object",
         "properties": {
             "call_id": {"type": "string", "description": "占位符里给出的 call_id"},
-            "offset": {"type": "integer", "minimum": 0, "description": "从第几行开始（0 起）"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 400, "description": "最多返回多少行，默认 200"}
+            "offset": {"type": "integer", "minimum": 0, "description": "从第几行开始（0 起）。与 cursor 相同。"},
+            "cursor": {"type": "integer", "minimum": 0, "description": "与 offset 相同：这一页没出现的第一行。"},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 4000, "description": "最多返回多少行。不填则一直读到原文结尾或展示预算。"}
         },
         "required": ["call_id"],
         "additionalProperties": false
@@ -46,6 +51,7 @@ func (r *RestoreObservation) Execute(ctx context.Context, raw json.RawMessage) t
 	var in struct {
 		CallID string `json:"call_id"`
 		Offset int    `json:"offset"`
+		Cursor *int   `json:"cursor"`
 		Limit  int    `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -66,33 +72,58 @@ func (r *RestoreObservation) Execute(ctx context.Context, raw json.RawMessage) t
 	}
 
 	start := in.Offset
+	if in.Cursor != nil {
+		start = *in.Cursor
+	}
 	if start < 0 {
 		start = 0
 	}
 	if start > len(lines) {
 		start = len(lines)
 	}
-	limit := in.Limit
-	if limit <= 0 {
-		limit = 200 // 默认 200 行：够看清报错上下文，又不至于整段灌回来
+	maxEnd := len(lines)
+	if in.Limit > 0 {
+		limit := in.Limit
+		if limit > 4000 {
+			limit = 4000
+		}
+		if start+limit < maxEnd {
+			maxEnd = start + limit
+		}
 	}
-	if limit > 400 {
-		limit = 400
+	const reserve = 220
+	budget := tool.ContentPageBytes - reserve
+	if budget < 64 {
+		budget = 64
 	}
-	end := start + limit
-	if end > len(lines) {
-		end = len(lines)
+	var body strings.Builder
+	end := start
+	for end < maxEnd {
+		line := fmt.Sprintf("%6d\t%s\n", end+1, lines[end])
+		if body.Len() > 0 && body.Len()+len(line) > budget {
+			break
+		}
+		body.WriteString(line)
+		end++
 	}
-
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "(原文共 %d 行 / %s，下面第 %d–%d 行)\n", len(lines), tool.HumanBytes(len(data)), start+1, end)
-	for i := start; i < end; i++ {
-		fmt.Fprintf(&sb, "%6d\t%s\n", i+1, lines[i])
+	last := end
+	if last < start {
+		last = start
 	}
-	if end < len(lines) {
-		fmt.Fprintf(&sb, "... (%d 行未显示；用 offset=%d 继续，或缩小 limit 只看一段)\n", len(lines)-end, end)
+	fmt.Fprintf(&sb, "(原文共 %d 行 / %s，下面第 %d–%d 行)\n", len(lines), tool.HumanBytes(len(data)), start+1, last)
+	sb.WriteString(body.String())
+	res := tool.OK(sb.String())
+	res.Coverage = tool.Coverage{
+		Active:   true,
+		Span:     true,
+		Scope:    "call_id=" + in.CallID,
+		Covered:  fmt.Sprintf("第 %d–%d 行，原文共 %d 行", start+1, last, len(lines)),
+		Complete: end >= maxEnd,
+		Cursor:   strconv.Itoa(end),
+		Skip:     start,
 	}
-	return tool.OK(sb.String())
+	return res
 }
 
 // 编译期确认实现的是 Tool 接口（ConcurrencySafe 是可选扩展，由 Registry 类型断言）。

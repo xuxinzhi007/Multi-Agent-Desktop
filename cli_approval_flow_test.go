@@ -101,12 +101,15 @@ func TestCLIApprovalShowsRequesterAndWhy(t *testing.T) {
 	}
 }
 
-func TestCLIModeFullResolvesPendingBash(t *testing.T) {
+func TestCLIModeAutoResolvesPendingInProjectBash(t *testing.T) {
 	center := approval.New(func(string, any) {})
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	mgr.SetApprovals(center)
 	t.Cleanup(mgr.Shutdown)
-	m := readyCLIModel(t, mgr, testWorkDir(t))
+	dir := testWorkDir(t)
+	m := readyCLIModel(t, mgr, dir)
+	m.applyPermissionMode(approval.ModeAsk)
+	center.SetRoots(m.agentID, dir, nil)
 
 	done := make(chan bool, 1)
 	go func() {
@@ -117,14 +120,14 @@ func TestCLIModeFullResolvesPendingBash(t *testing.T) {
 		done <- ok
 	}()
 	waitCLIPending(t, center)
-	_ = m.cmdMode("full")
+	_ = m.cmdMode("auto")
 	select {
 	case ok := <-done:
 		if !ok {
-			t.Fatal("切到 full 应当放行还挂着的 bash 卡")
+			t.Fatal("切到 auto 应当放行还挂着的项目内命令")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("切到 full 后卡片没有被收口")
+		t.Fatal("切到 auto 后卡片没有被收口")
 	}
 }
 

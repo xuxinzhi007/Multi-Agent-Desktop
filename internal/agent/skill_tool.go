@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"multi-agent-desktop/internal/skill"
@@ -22,6 +24,7 @@ func (m *Manager) SetSkills(s SkillStore) {
 	m.mu.Lock()
 	m.skills = s
 	m.mu.Unlock()
+	m.invalidateSkillCatalogCache()
 }
 
 // SetExternalSkills 控制是否扫描其他工具的全局技能目录（~/.agents/skills、~/.cursor/skills、~/.claude/skills）。
@@ -30,6 +33,7 @@ func (m *Manager) SetExternalSkills(on bool) {
 	m.mu.Lock()
 	m.externalSkills = on
 	m.mu.Unlock()
+	m.invalidateSkillCatalogCache()
 }
 
 // ExternalSkills 返回是否已选入其他工具的全局技能目录。
@@ -98,13 +102,78 @@ func (m *Manager) ReadSkillFor(workDir, idOrName string) (skill.Skill, bool) {
 	return skill.ReadDiscoveredSkill(idOrName, workDir, primary, m.skillGlobalDirs(ext))
 }
 
+// skillCatalogCacheEntry 按 workDir 缓存技能清单；fp 是技能来源目录的 mtime 指纹。
+type skillCatalogCacheEntry struct {
+	catalog string
+	fp      string
+}
+
+// invalidateSkillCatalogCache 清掉技能清单缓存。SetSkills / SetExternalSkills 改变
+// 技能来源时调用；普通文件增删靠 skillCatalogFor 里的 mtime 指纹自然失效。
+func (m *Manager) invalidateSkillCatalogCache() {
+	m.cacheMu.Lock()
+	m.skillCatCache = make(map[string]skillCatalogCacheEntry)
+	m.cacheMu.Unlock()
+}
+
 // skillCatalogFor 是给这一轮系统提示用的清单。只有名字和描述，零正文膨胀。
+//
+// 每轮 DiscoverSkills（os.ReadDir + 逐目录读 SKILL.md 头）是纯读盘开销；这里按
+// workDir 缓存，命中条件是各技能来源目录的 mtime 指纹。目录 mtime 在技能增删时变化，
+// 因此 /skills reload、外部新增 SKILL.md 都能自然失效；SKILL.md 正文改了但目录没增删
+// 的罕见情况要等下一次 SetSkills / 进程重启才刷新（正文本就不进清单，只有 description
+// 会进，影响很小）。
 func (m *Manager) skillCatalogFor(workDir string) string {
+	m.mu.RLock()
+	primary := m.skills
+	ext := m.externalSkills
+	m.mu.RUnlock()
+
+	primaryDir := ""
+	if s, ok := primary.(interface{ Dir() string }); ok {
+		primaryDir = s.Dir()
+	}
+	fp := skillDirsFingerprint(workDir, primaryDir, m.skillGlobalDirs(ext))
+
+	m.cacheMu.Lock()
+	if e, ok := m.skillCatCache[workDir]; ok && e.fp == fp {
+		m.cacheMu.Unlock()
+		return e.catalog
+	}
+	m.cacheMu.Unlock()
+
 	list := m.ListSkillsFor(workDir)
 	if len(list) == 0 {
+		m.cacheMu.Lock()
+		m.skillCatCache[workDir] = skillCatalogCacheEntry{fp: fp}
+		m.cacheMu.Unlock()
 		return ""
 	}
-	return skill.Catalog(list, 40)
+	cat := skill.Catalog(list, 40)
+	m.cacheMu.Lock()
+	m.skillCatCache[workDir] = skillCatalogCacheEntry{catalog: cat, fp: fp}
+	m.cacheMu.Unlock()
+	return cat
+}
+
+// skillDirsFingerprint 汇总所有技能来源目录的 mtime，作为清单缓存的失效指纹。
+// 目录 mtime 在目录内直接增删条目时变化；不存在的目录标 missing，路径仍参与指纹。
+func skillDirsFingerprint(workDir, primaryDir string, globalDirs []string) string {
+	dirs := append([]string{}, skill.WorkspaceSkillDirs(workDir)...)
+	if primaryDir != "" {
+		dirs = append(dirs, primaryDir)
+	}
+	dirs = append(dirs, globalDirs...)
+	var b strings.Builder
+	for _, d := range dirs {
+		fi, err := os.Stat(d)
+		if err != nil {
+			fmt.Fprintf(&b, "%s|missing;", filepath.Clean(d))
+			continue
+		}
+		fmt.Fprintf(&b, "%s|%d|%d;", filepath.Clean(d), fi.ModTime().UnixNano(), fi.Size())
+	}
+	return b.String()
 }
 
 type readSkillTool struct {

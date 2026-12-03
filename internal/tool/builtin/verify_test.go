@@ -71,6 +71,7 @@ func TestVerifySuccess(t *testing.T) {
 // (b) go test 在白名单内，放行并真实执行成功。
 // 用临时通过模块，避免内层 go test 递归跑回本包测试。
 func TestVerifyAllowsGoTest(t *testing.T) {
+	skipSlow(t)
 	dir := tempPassModule(t)
 	v := &Verify{WorkDir: dir}
 
@@ -141,6 +142,7 @@ func TestVerifyTimeout(t *testing.T) {
 // 超长输出由 Registry 统一截断：verify 自己不另搞一套截断口径，
 // 行为与其它工具一致（StatusTruncated + Meta.Truncated）。
 func TestVerifyOutputTruncatedByRegistry(t *testing.T) {
+	skipSlow(t)
 	dir := tempFailModule(t)
 	r := tool.NewRegistry()
 	r.MaxResultBytes = 512
@@ -219,7 +221,7 @@ func TestVerifyInferScope(t *testing.T) {
 
 // 默认命令选择：Go 是 build+vet 两条有序直调；TS 读 config.yaml；both 依序三者。
 func TestVerifyDefaultCommands(t *testing.T) {
-	t.Run("go default builds then vets", func(t *testing.T) {
+	t.Run("go default builds; vet and test follow git changes", func(t *testing.T) {
 		dir := tmpDir(t)
 		os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module m\n"), 0o644)
 		v := &Verify{WorkDir: dir}
@@ -228,11 +230,28 @@ func TestVerifyDefaultCommands(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if scope != "go" || len(steps) != 2 {
+		// 没有 git 改动：只 build，不跑无的放矢的全量 vet。
+		if scope != "go" || len(steps) != 1 || steps[0].Command != "go build ./..." {
 			t.Fatalf("scope=%s steps=%+v", scope, steps)
 		}
-		if steps[0].Command != "go build ./..." || steps[1].Command != "go vet ./..." {
-			t.Fatalf("go default order = %q, %q", steps[0].Command, steps[1].Command)
+
+		// 有改动：build + 改动包 vet + 改动包 test，都直调不经 shell。
+		runGit(t, dir, "init", "-q")
+		runGit(t, dir, "config", "user.email", "t@example.com")
+		runGit(t, dir, "config", "user.name", "t")
+		os.WriteFile(filepath.Join(dir, "a.go"), []byte("package m\n"), 0o644)
+		runGit(t, dir, "add", ".")
+		runGit(t, dir, "commit", "-qm", "init")
+		os.WriteFile(filepath.Join(dir, "a.go"), []byte("package m\n\nvar X = 1\n"), 0o644)
+		_, steps, _, err = v.plan(verifyInput{Scope: "go"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(steps) != 3 {
+			t.Fatalf("有改动时应 build+vet+test：%+v", steps)
+		}
+		if steps[1].Check != "vet" || steps[2].Check != "test" {
+			t.Fatalf("步骤顺序/种类错：%+v", steps)
 		}
 		for _, s := range steps {
 			if len(s.Direct) == 0 {
@@ -256,14 +275,7 @@ func TestVerifyDefaultCommands(t *testing.T) {
 		}
 	})
 
-	t.Run("ts fallback when config missing", func(t *testing.T) {
-		dir := tmpDir(t)
-		if got := tsVerifyCommand(dir); got != "npx tsc --noEmit" {
-			t.Fatalf("fallback = %q", got)
-		}
-	})
-
-	t.Run("both runs build vet then ts", func(t *testing.T) {
+	t.Run("both runs build then ts; vet follows git changes", func(t *testing.T) {
 		dir := tmpDir(t)
 		os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module m\n"), 0o644)
 		os.WriteFile(filepath.Join(dir, "package.json"), []byte("{}\n"), 0o644)
@@ -274,10 +286,11 @@ func TestVerifyDefaultCommands(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(steps) != 3 {
+		// 无 git 改动：build + ts，没有 vet。
+		if len(steps) != 2 {
 			t.Fatalf("steps = %+v", steps)
 		}
-		if steps[0].Kind != "go" || steps[1].Kind != "go" || steps[2].Kind != "ts" {
+		if steps[0].Kind != "go" || steps[1].Kind != "ts" {
 			t.Fatalf("steps = %+v", steps)
 		}
 	})
@@ -352,9 +365,14 @@ func TestVerifyOverrideNotesDefaultSuiteSkipped(t *testing.T) {
 
 func TestVerifyRunsGoAndTSGroupsInParallel(t *testing.T) {
 	v := &Verify{WorkDir: tmpDir(t)}
-	sleep := "sleep 0.35"
+	// 不用 PowerShell：它单次启动就要 200-400ms，两个进程的启动成本
+	// 把个 600ms 阈值顶到边缘，负载一高就抖。cmd 启动 ~30ms，
+	// ping -n 2 ≈ 1s：并发 ≈ 1.05s，串行 ≈ 2.1s，阈值 1.6s 留足余量。
+	sleep := "sleep 0.5"
+	threshold := 900 * time.Millisecond
 	if runtime.GOOS == "windows" {
-		sleep = "powershell -NoProfile -Command Start-Sleep -Milliseconds 350"
+		sleep = "ping -n 2 127.0.0.1 > nul"
+		threshold = 1600 * time.Millisecond
 	}
 	steps := []verifyStep{
 		{Kind: "go", Command: sleep},
@@ -371,7 +389,29 @@ func TestVerifyRunsGoAndTSGroupsInParallel(t *testing.T) {
 			t.Fatalf("step %d status=%s lines=%v", i, vc.Status, vc.ErrorLines)
 		}
 	}
-	if elapsed > 600*time.Millisecond {
-		t.Fatalf("Go 与 TS 应并发，墙钟 %s 过长（串行约 700ms）", elapsed)
+	if elapsed > threshold {
+		t.Fatalf("Go 与 TS 应并发，墙钟 %s 过长（串行约两倍）", elapsed)
+	}
+}
+
+func TestVerifyReportNamesTheLightTier(t *testing.T) {
+	text := renderVerifyReport(verifyReport{
+		Scope: "both", Status: "ok",
+		Commands: []verifyCommand{
+			{Kind: "go", Command: "go test -vet=off ./internal/tool/builtin", Status: "ok", DurationMS: 10, Preexisting: []string{"TestOld"}},
+			{Kind: "ts", Command: "npx tsc --noEmit", Status: "ok", DurationMS: 10},
+		},
+	})
+	if strings.Contains(text, "全部检查通过") {
+		t.Fatalf("不应再说全部通过：\n%s", text)
+	}
+	for _, want := range []string{"就这次改动声称完成", "go test -race", "go test ./...", "e2e", "干净的 HEAD", "TestOld"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("报告缺 %q：\n%s", want, text)
+		}
+	}
+	over := renderVerifyReport(verifyReport{Status: "ok", Override: true, Commands: []verifyCommand{{Kind: "go", Command: "go test ./...", Status: "ok"}}})
+	if strings.Contains(over, "没跑：") {
+		t.Fatalf("cmd 覆盖不应再列默认档没跑什么：\n%s", over)
 	}
 }

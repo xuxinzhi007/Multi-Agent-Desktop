@@ -42,18 +42,19 @@ func TestDropRunKeepsGeneratedContent(t *testing.T) {
 	if !strings.Contains(last, "已经跑出来的结论") {
 		t.Fatalf("已生成的内容被抹掉了：\n%s", last)
 	}
-	if !strings.Contains(last, "服务已经停了") {
+	// 引用常量而不是抄文案：状态行措辞会调整，测试该守的是「补上了状态」。
+	if !strings.Contains(last, droppedLine) {
 		t.Fatalf("应当补上断线状态：\n%s", last)
 	}
 }
 
 // appendStatusLine 是「追加」不是「覆盖」。
 func TestAppendStatusLineKeepsBody(t *testing.T) {
-	got := appendStatusLine("结论一\n结论二\n", "服务已经停了")
+	got := appendStatusLine("结论一\n结论二\n", droppedLine)
 	if !strings.Contains(got, "结论一") || !strings.Contains(got, "结论二") {
 		t.Fatalf("正文丢了：\n%s", got)
 	}
-	if !strings.HasSuffix(got, "服务已经停了") {
+	if !strings.HasSuffix(got, droppedLine) {
 		t.Fatalf("状态应当在末尾：\n%s", got)
 	}
 	if strings.Contains(got, "\n\n\n") {
@@ -62,7 +63,7 @@ func TestAppendStatusLineKeepsBody(t *testing.T) {
 }
 
 func TestAppendStatusLineEmptyBody(t *testing.T) {
-	if got := appendStatusLine("", "服务已经停了"); got != "服务已经停了" {
+	if got := appendStatusLine("", droppedLine); got != droppedLine {
 		t.Fatalf("空正文时应当只给状态，实际 %q", got)
 	}
 }
@@ -91,5 +92,46 @@ func TestFoldAnswerFoldsOnlyVeryLong(t *testing.T) {
 	}
 	if n := len([]rune(strings.TrimSuffix(head, "…"))); n < 1500 {
 		t.Fatalf("头部至少要留 1500 字，实际 %d", n)
+	}
+}
+
+// 已经写出最终答案的轮次，断线不能把它改写成「服务已经停了」。
+//
+// 实测：回答已经完整显示在卡片上，几秒后变成一句「服务停了，这一轮没有做完」。
+// 根因是长连接进入 connecting（正常重连）时也走 dropRun。
+func TestFinalizedRunSurvivesDisconnect(t *testing.T) {
+	var painted []string
+	s := New(Hooks{
+		Roster: func() []Named { return []Named{{ID: "a1", Name: "主会话", Status: "running"}} },
+		Working: func(_ context.Context, _, _, _, _, _ string) (string, error) {
+			return "om_card", nil
+		},
+		Patch: func(_ context.Context, _, _, _, text, _ string) error {
+			painted = append(painted, text)
+			return nil
+		},
+	})
+	s.cfg = Config{AppID: "cli", AppSecret: "sec", AgentID: "a1"}
+	s.throttleInterval = 0
+
+	run, err := s.reserve("a1", "om_user", "oc", func() {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.card = "om_card"
+	s.addLine("a1", "完整的回答内容")
+	// 模拟：最终答案已经画上去、run 已定稿。
+	s.mu.Lock()
+	run.closed = true
+	run.finalized = true
+	s.mu.Unlock()
+
+	before := len(painted)
+	s.dropRun()
+
+	for _, p := range painted[before:] {
+		if strings.Contains(p, droppedLine) {
+			t.Fatalf("已定稿的轮次不该被改写成失败：\n%s", p)
+		}
 	}
 }

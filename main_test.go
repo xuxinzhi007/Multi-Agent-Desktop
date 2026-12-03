@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -36,6 +37,9 @@ func newTestAPI(t *testing.T) *API {
 		// 排干在飞的异步落盘：后台写盘协程必须在 TempDir 清理前退出，
 		// 否则 .tmp/rename 会落在目录被 RemoveAll 之后，报 directory not empty。
 		mgr.WaitSaves()
+		// 还要把 sessions.db 的句柄放了：Windows 上 WAL 文件被打开时删不掉，
+		// TempDir 的 RemoveAll 会报 “The process cannot access the file”。
+		mgr.CloseStore()
 	})
 	return &API{
 		mgr:      mgr,
@@ -60,6 +64,7 @@ func newWiredTestAPI(t *testing.T) *API {
 			mgr.Delete(a.ID)
 		}
 		mgr.WaitSaves()
+		mgr.CloseStore()
 	})
 	dir := t.TempDir()
 	mgr.SetImageDir(dir)
@@ -81,6 +86,7 @@ func stopAll(t *testing.T, s *API) {
 	}
 	s.mgr.WaitWorkers()
 	s.mgr.WaitSaves()
+	s.mgr.CloseStore()
 }
 
 // ListModelsFor 必须用【已保存的凭据】，不接受前端草稿。
@@ -251,8 +257,8 @@ func TestAPISessionConfig(t *testing.T) {
 	defer stopAll(t, s)
 	s.mgr.SetWorkDir("/global")
 
-	a1 := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
-	a2 := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
+	a1 , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a2 , _ := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
 
 	v1, err := s.SetAgentWorkDir(a1.ID, "/tmp/a1")
 	if err != nil {
@@ -324,7 +330,7 @@ func TestAttachNoteToAgent(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 	s.kb = newTestKB(t)
-	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
 
 	note, err := s.UpsertNote(KnowledgeNote{Title: "约定", Body: "用 Go 风格"})
 	if err != nil {
@@ -439,8 +445,8 @@ func TestSendToChannelPartialFailureKeepsOthers(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	gone := s.CreateAgent(CreateAgentRequest{Name: "Gone", Role: "r"})
-	healthy := s.CreateAgent(CreateAgentRequest{Name: "Healthy", Role: "r"})
+	gone , _ := s.CreateAgent(CreateAgentRequest{Name: "Gone", Role: "r"})
+	healthy , _ := s.CreateAgent(CreateAgentRequest{Name: "Healthy", Role: "r"})
 
 	ch := s.CreateChannel("g", []string{gone.ID, healthy.ID}, "")
 	if _, err := s.channels.SetSpeaker(ch.ID, healthy.ID); err != nil {
@@ -510,8 +516,8 @@ func TestDeleteAgentRemovesChannelMember(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	a1 := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
-	a2 := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
+	a1 , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a2 , _ := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
 	ch := s.CreateChannel("g", []string{a1.ID, a2.ID}, "")
 
 	if ok := s.DeleteAgent(a1.ID); !ok {
@@ -692,7 +698,7 @@ func TestSendToChannelDoesNotDuplicateChannel(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -745,7 +751,7 @@ func TestChannelReplyLandsInChannel(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -788,7 +794,7 @@ func TestSendToChannelTranscriptExcludesCurrent(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -845,7 +851,7 @@ func TestMockPromptDoesNotLeaveAgentBlocked(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "后端"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -876,8 +882,8 @@ func TestGroupReplyStaysOutOfPrivate(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	speaker := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
-	other := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
+	speaker , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	other , _ := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
 	for _, id := range []string{speaker.ID, other.ID} {
 		if raw, ok := s.mgr.Get(id); ok {
 			raw.Backend = "mock"
@@ -933,7 +939,7 @@ func TestPrivateSendDoesNotTouchChannels(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -977,8 +983,8 @@ func TestRouteShowsForwardInBothSessions(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	from := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
-	to := s.CreateAgent(CreateAgentRequest{Name: "B", Role: "r"})
+	from , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	to , _ := s.CreateAgent(CreateAgentRequest{Name: "B", Role: "r"})
 	for _, id := range []string{from.ID, to.ID} {
 		if raw, ok := s.mgr.Get(id); ok {
 			raw.Backend = "mock"
@@ -1021,7 +1027,7 @@ both:
 func TestListAgentsKeepsHistoryOffTheWire(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
-	view := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	view , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	a, ok := s.mgr.Get(view.ID)
 	if !ok {
 		t.Fatal("created agent missing")
@@ -1064,6 +1070,40 @@ func TestListAgentsKeepsHistoryOffTheWire(t *testing.T) {
 	}
 }
 
+func TestHistoryPageWalksBackwardByIndex(t *testing.T) {
+	s := newTestAPI(t)
+	defer stopAll(t, s)
+	view , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a, ok := s.mgr.Get(view.ID)
+	if !ok {
+		t.Fatal("created agent missing")
+	}
+	for i := 0; i < 60; i++ {
+		a.AppendSystemMessage(fmt.Sprintf("n-%d", i))
+	}
+	tail := s.AgentMessages(view.ID, 40)
+	if len(tail) != 40 || tail[0].ViewIndex != 20 || tail[39].Content != "n-59" {
+		t.Fatalf("tail = %d start %d last %q", len(tail), tail[0].ViewIndex, tail[len(tail)-1].Content)
+	}
+	older := s.AgentMessagesBefore(view.ID, tail[0].ViewIndex, 40)
+	if len(older) != 20 || older[0].ViewIndex != 0 || older[19].ViewIndex != 19 {
+		t.Fatalf("older = %+v", older)
+	}
+	if older[len(older)-1].ViewIndex >= tail[0].ViewIndex {
+		t.Fatal("older page overlaps the tail")
+	}
+	if again := s.AgentMessagesBefore(view.ID, older[0].ViewIndex, 40); len(again) != 0 {
+		t.Fatalf("at the start got %d", len(again))
+	}
+	raw, err := json.Marshal(tail[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"viewIndex":20`) {
+		t.Fatalf("page json = %s", raw)
+	}
+}
+
 func TestLastSentenceTruncates(t *testing.T) {
 	got := lastSentence([]llm.Message{
 		{Role: "system", Content: "sys"},
@@ -1077,8 +1117,8 @@ func TestLastSentenceTruncates(t *testing.T) {
 func TestGroupImageStaysOutOfPrivate(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
-	speaker := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
-	other := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
+	speaker , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	other , _ := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
 	for _, id := range []string{speaker.ID, other.ID} {
 		raw, _ := s.mgr.Get(id)
 		raw.Backend = "mock"
@@ -1128,7 +1168,7 @@ func TestGroupImageStaysOutOfPrivate(t *testing.T) {
 func TestGroupBlindDoesNotPost(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
-	speaker := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	speaker , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
 	raw, _ := s.mgr.Get(speaker.ID)
 	raw.Backend = "mock"
 	raw.LLMCfg = &llm.Config{Provider: "qoder", Model: "Qwen3.8-Max"}
@@ -1157,6 +1197,20 @@ func TestLastSentenceStripsInternalMarks(t *testing.T) {
 	}
 }
 
+// mustJSON 拼工具参数。
+//
+// 手写 {"path":"…"} 在 Windows 上会碎：路径里的反斜杠是非法 JSON 转义，
+// 解析失败后参数为空，审批中心拿不到路径就当越界，永不放行。
+// 路径要靠 json.Marshal 才能正确转义。
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	return b
+}
+
 // waitPendingCard 等一张审批卡真正挂上；挂不上直接失败。
 func waitPendingCard(t *testing.T, c *approval.Center) {
 	t.Helper()
@@ -1175,7 +1229,7 @@ func waitPendingCard(t *testing.T, c *approval.Center) {
 func TestSetAgentPermissionResolvesPendingCards(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
-	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	s.mgr.SetApprovals(approval.New(nil))
 	c := s.mgr.Approvals()
 	root := t.TempDir()
@@ -1185,11 +1239,12 @@ func TestSetAgentPermissionResolvesPendingCards(t *testing.T) {
 
 	// (a) 先在 ask 下挂卡，再切 auto：根内编辑立刻放行（越界的不会静默放掉）。
 	{
+		cp := mustJSON(t, map[string]string{"path": inRoot})
 		done := make(chan bool, 1)
 		go func() {
 			ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
 				Name:  "edit_file",
-				Input: []byte(`{"path":"` + inRoot + `"}`),
+				Input: cp,
 			})
 			done <- ok
 		}()
@@ -1262,7 +1317,7 @@ func TestSetAgentPermissionRejectsUnknownMode(t *testing.T) {
 	defer stopAll(t, s)
 	s.mgr.SetApprovals(approval.New(nil))
 	c := s.mgr.Approvals()
-	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	got, err := s.SetAgentPermission(a.ID, "sudo-everything")
 	if err != nil {
 		t.Fatal(err)
@@ -1283,7 +1338,7 @@ func TestSetAgentPermissionRejectsUnknownMode(t *testing.T) {
 func TestSetAgentPermissionAutoKeepsOutOfRootWrite(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
-	a := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	s.mgr.SetApprovals(approval.New(nil))
 	c := s.mgr.Approvals()
 	c.SetRoots(a.ID, t.TempDir(), nil)
@@ -1292,7 +1347,7 @@ func TestSetAgentPermissionAutoKeepsOutOfRootWrite(t *testing.T) {
 	go func() {
 		ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
 			Name:  "edit_file",
-			Input: []byte(`{"path":"` + outside + `"}`),
+			Input: mustJSON(t, map[string]string{"path": outside}),
 		})
 		done <- ok
 	}()
@@ -1321,5 +1376,22 @@ func TestToApprovalDoneParsesStructAndMap(t *testing.T) {
 	}
 	if id, ok := approvalDoneID("ap-3"); !ok || id != "ap-3" {
 		t.Fatalf("字符串 id 应兼容：%q ok=%v", id, ok)
+	}
+}
+
+// 名字唯一是防串话规则（"名字和你相同的才是你"）的地基：
+// 用户入口创建必须拒绝重名，而不是建出两个谁也说不清自己是谁的会话。
+func TestCreateAgentRejectsDuplicateName(t *testing.T) {
+	s := newTestAPI(t)
+	if _, err := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"}); err == nil {
+		t.Fatal("重名创建被放行")
+	}
+	// 改名也不能改成别人正在用的名字。
+	_, _ = s.CreateAgent(CreateAgentRequest{Name: "B1", Role: "r"})
+	if _, err := s.SetAgentProfile("B1", "A1", "r"); err == nil {
+		t.Fatal("改名撞名被放行")
 	}
 }

@@ -20,6 +20,43 @@ import (
 	"multi-agent-desktop/internal/feishu"
 )
 
+// feishuRuntimeHooks 是桌面和终端共用的飞书能力。
+// 有会话时才能查仓库并回消息；没有会话时只保留拨号和收卡片，避免空跑。
+func feishuRuntimeHooks(s *API) feishu.Hooks {
+	h := feishu.Hooks{
+		Reply:   feishu.ReplyText,
+		Working: feishu.ReplyWorking,
+		Patch:   feishu.PatchCard,
+		Dial:    feishu.Dial,
+		React:   feishu.React,
+		Actions: feishu.ReplyActions,
+	}
+	if s == nil || s.mgr == nil {
+		return h
+	}
+	h.Run = s.runFeishu
+	h.Place = s.feishuPlace
+	h.Show = s.showFeishu
+	h.Sees = s.agentSees
+	h.Claim = s.claimFeishu
+	h.Roster = s.feishuRoster
+	h.Decide = s.decideFeishu
+	h.Root = func(id string) string { return s.mgr.RootID(id) }
+	return h
+}
+
+// feishuPlace 告诉飞书卡片这一轮落在哪个会话、哪个目录。
+func (s *API) feishuPlace(agentID string) (string, string) {
+	if s == nil || s.mgr == nil || agentID == "" {
+		return "", ""
+	}
+	a, ok := s.mgr.Get(agentID)
+	if !ok {
+		return "", ""
+	}
+	return a.Snapshot().Name, a.EffectiveWorkDir(s.mgr)
+}
+
 func (s *API) feishuRoster() []feishu.Named {
 	if s.mgr == nil {
 		return nil
@@ -50,16 +87,8 @@ func (s *API) feishuSetMode(agentID, mode string) (bool, string) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	var next approval.Mode
 	switch mode {
-	case string(approval.ModeAsk):
-		next = approval.ModeAsk
-	case string(approval.ModeAuto):
-		next = approval.ModeAuto
-	case string(approval.ModeFull):
-		next = approval.ModeFull
-	case string(approval.ModeReadOnly):
-		next = approval.ModeReadOnly
-	case string(approval.ModePlan):
-		next = approval.ModePlan
+	case "ask", "auto", "readonly", "full", "plan":
+		next = approval.ParseMode(mode)
 	default:
 		return false, ""
 	}

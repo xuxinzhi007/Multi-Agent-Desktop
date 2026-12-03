@@ -48,8 +48,8 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.layout()
 			return m, nil
 		}
-		if m.busy && m.mgr != nil && m.agentID != "" {
-			if m.mgr.Stop(m.agentID) {
+		if m.busy && m.agentID != "" && (m.mgr != nil || m.remote != nil) {
+			if m.stopCurrent() {
 				m.busy = false
 				m.finishLiveCells()
 				m.pushSystem("已停止")
@@ -97,6 +97,13 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	}
+	if m.feishu.HandleKey(msg) {
+		m.layout()
+		return m, nil
+	}
+	if msg.String() == "ctrl+f" && !m.picker.Active() && !m.approvals.Active() {
+		return m.openFeishu()
+	}
 	if msg.String() == "ctrl+o" {
 		m.toolModal = m.toolModal.Toggle(m.tools, m.width, max(4, m.height-1))
 		m.layout()
@@ -109,6 +116,13 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if msg.String() == "ctrl+k" {
 		m.openModelPicker()
+		m.layout()
+		return m, nil
+	}
+	if msg.String() == "ctrl+g" && !m.picker.Active() {
+		if !m.openAgentsPicker() {
+			m.pushSystem("当前主对话还没有子智能体。")
+		}
 		m.layout()
 		return m, nil
 	}
@@ -170,8 +184,8 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.layout()
 			return m, nil
 		}
-		if m.busy && m.mgr != nil && m.agentID != "" {
-			if m.mgr.Stop(m.agentID) {
+		if m.busy && m.agentID != "" && (m.mgr != nil || m.remote != nil) {
+			if m.stopCurrent() {
 				m.finishLiveCells()
 				if m.sessionStillWorking() {
 					m.busy = true
@@ -185,6 +199,19 @@ func (m *cliModel) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.layout()
 			return m, nil
 		}
+		if strings.TrimSpace(m.input.Value()) != "" {
+			m.input = m.input.Reset()
+			m.suggest = m.suggest.Close()
+			m.layout()
+			return m, nil
+		}
+	}
+	// 粘贴突发检测必须在 suggest 的 Enter 分支之前：否则粘贴内容里以 / 开头的行
+	// 会被当成斜杠命令直接执行。
+	m.notePasteBurstKey(msg)
+	if m.interceptPasteBurstEnter(msg) {
+		m.layout()
+		return m, nil
 	}
 	if m.suggest.Visible() {
 		switch msg.String() {

@@ -274,7 +274,7 @@ type createAgentTool struct {
 func (*createAgentTool) Name() string { return "create_agent" }
 
 func (*createAgentTool) Description() string {
-	return "新建一个助手会话，用和你相同的模型与工作目录。参数 name、role，可选 task（带 task 会直接把任务交给它并等回复）。\n\n" +
+	return "新建一个助手会话，用和你相同的模型与工作目录。参数 name、role，可选 persona（写进它系统提示的职责指令，需要详细规则用 persona，role 一行放不下）、task（带 task 会直接把任务交给它并等回复）。\n\n" +
 		"用在需要一个人长期待命时（建好后可反复 ask_agent 派活）。\n" +
 		"一次性的并行干活用 delegate，不要用这个。"
 }
@@ -290,6 +290,7 @@ func (*createAgentTool) Schema() json.RawMessage {
 		"properties": {
 			"name": {"type": "string"},
 			"role": {"type": "string"},
+			"persona": {"type": "string"},
 			"task": {"type": "string"}
 		},
 		"required": ["name"],
@@ -299,15 +300,17 @@ func (*createAgentTool) Schema() json.RawMessage {
 
 func (t *createAgentTool) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 	var in struct {
-		Name string `json:"name"`
-		Role string `json:"role"`
-		Task string `json:"task"`
+		Name    string `json:"name"`
+		Role    string `json:"role"`
+		Persona string `json:"persona"`
+		Task    string `json:"task"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		return tool.Fail("cannot parse arguments: %v", err)
 	}
 	in.Name = strings.TrimSpace(in.Name)
 	in.Role = strings.TrimSpace(in.Role)
+	in.Persona = strings.TrimSpace(in.Persona)
 	in.Task = strings.TrimSpace(in.Task)
 	if in.Name == "" {
 		return tool.Fail("name is required")
@@ -340,12 +343,16 @@ func (t *createAgentTool) Execute(ctx context.Context, raw json.RawMessage) tool
 	} else {
 		created = t.m.create("", in.Name, in.Role, from.ID)
 	}
+	if in.Persona != "" {
+		_ = t.m.SetPersona(created.ID, in.Persona)
+	}
 	if copyLLM {
 		_ = t.m.SetAgentLLM(created.ID, sessionLLM)
 	}
 	if dir != "" {
 		_ = t.m.SetAgentWorkDir(created.ID, dir)
 	}
+	t.m.inheritPermission(created.ID, from.ID)
 	if in.Task == "" {
 		return tool.OK(fmt.Sprintf("已创建「%s」。需要它干活时调用 ask_agent。", created.Name))
 	}

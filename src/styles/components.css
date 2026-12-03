@@ -328,13 +328,10 @@
   --card-accent: var(--accent-primary);
   /* 少 agent 时铺满可用宽度，多 agent 时保持可读的最小宽度并横向滚动。
      basis 0 + min-width 是让它「能伸能缩但不塌」的标准写法。 */
-  flex: 1 1 0;
-  min-width: 288px;
-  max-width: 460px;
-  /* 高度跟着内容：之前卡片被拉成整列高，空闲 agent 的卡片中间
-     是一大片空白，四个并排时看起来像四个空箱子。 */
+  flex: 1 1 280px;
+  min-width: 260px;
+  max-width: 420px;
   align-self: flex-start;
-  max-height: 100%;
   display: flex;
   flex-direction: column;
   position: relative;
@@ -1121,7 +1118,7 @@
   gap: var(--space-2);
 }
 .c-settings__grid--3 {
-  grid-template-columns: repeat(auto-fit, minmax(148px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
 }
 .c-settings__option--tile {
   flex-direction: column;
@@ -1131,6 +1128,7 @@
 }
 .c-settings__option--tile .c-settings__option-desc {
   margin-top: 0;
+  min-width: 0;
 }
 
 /* 复选标记 */
@@ -1803,6 +1801,20 @@
   flex: 0 0 auto;
 }
 
+.c-history-more {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  margin: 0 0 var(--space-4);
+  padding-top: var(--space-2);
+}
+.c-history-more span {
+  color: var(--text-disabled);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+}
+
 .c-msg--steer {
   margin-top: var(--space-2);
   margin-bottom: var(--space-3);
@@ -1986,15 +1998,20 @@
   white-space: nowrap;
 }
 
+.c-bg-wait {
+  margin: 4px 0 8px;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--text-tertiary);
+}
+
 .c-think {
   width: fit-content;
   max-width: 100%;
-  margin: 4px 0 8px;
-  padding: 4px 8px 4px 10px;
+  margin: 2px 0 6px;
+  padding: 0;
   border: 0;
-  border-left: 2px solid var(--border-strong);
-  border-radius: 0 var(--radius-md) var(--radius-md) 0;
-  background: var(--bg-inset);
+  background: transparent;
 }
 
 .c-think:has(.c-think__body) {
@@ -2006,13 +2023,14 @@
   max-width: 100%;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
-  padding: 2px 0;
+  padding: 0;
   border: 0;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
   font-size: var(--text-xs);
+  line-height: 1.4;
   text-align: left;
   cursor: pointer;
 }
@@ -2031,8 +2049,8 @@
 }
 
 .c-think__body {
-  margin: 0;
-  padding: 4px 0 2px;
+  margin: 4px 0 0;
+  padding: 0 0 0 13px;
   max-height: 180px;
   overflow-x: hidden;
   overflow-y: auto;
@@ -2041,7 +2059,7 @@
   overflow-wrap: anywhere;
   font-size: var(--text-xs);
   line-height: 1.55;
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
 }
 
 .c-think__output {
@@ -2070,9 +2088,6 @@
 
 .c-think--live {
   width: fit-content;
-  background: transparent;
-  border-left-color: transparent;
-  padding-left: 0;
 }
 
 .c-think__meta {

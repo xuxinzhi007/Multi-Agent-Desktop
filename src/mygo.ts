@@ -191,6 +191,16 @@ export interface Capability {
   why?: string;
 }
 
+export interface Category {
+  name: string;
+  files: File[];
+  errors: number;
+  warnings: number;
+  weak: number;
+  typos: number;
+  syntax: number;
+}
+
 export interface Channel {
   id: string;
   name: string;
@@ -223,6 +233,7 @@ export interface Config {
   model: string;
   thinking?: string;
   contextWindow?: number;
+  maxOutputTokens?: number;
 }
 
 /** CreateAgentRequest 是新建 agent 的参数。 */
@@ -361,6 +372,11 @@ export interface FeishuView {
   userRead?: string;
 }
 
+export interface File {
+  path: string;
+  findings: Finding[];
+}
+
 /** FileIntentEvent 是一次写操作的意图（审批已通过、尚未落盘）。 */
 export interface FileIntentEvent {
   agentId: string;
@@ -368,6 +384,13 @@ export interface FileIntentEvent {
   tool: string;
   paths: string[];
   at: number;
+}
+
+export interface Finding {
+  severity: string;
+  inspection: string;
+  message: string;
+  line: number;
 }
 
 /** GatewayAgentView 是网关侧会话快照的前端视图。 */
@@ -427,6 +450,21 @@ export interface HistoryCursor {
   id?: string;
 }
 
+/**
+ * HistoryMessage 是翻页给界面的一条。ViewIndex 是它在会话里的绝对下标。
+ * 屏幕上往上翻只用这个下标，不把已加载条数再当成下标。
+ */
+export interface HistoryMessage {
+  role: string;
+  content: string;
+  blocks?: Block[];
+  toolCalls?: ToolCall[];
+  toolId?: string;
+  timestamp?: number;
+  reasoning?: string;
+  viewIndex: number;
+}
+
 export interface ImageFile {
   mime: string;
   data: string;
@@ -435,6 +473,13 @@ export interface ImageFile {
 export interface ImageIn {
   mime: string;
   data: string;
+}
+
+/** InspectSource 是检查页中间那栏要画的一段源码。 */
+export interface InspectSource {
+  path: string;
+  start: number;
+  lines: string[];
 }
 
 /** KeepAwakeState 是设置页「保持唤醒」开关的状态。 */
@@ -647,6 +692,19 @@ export interface Query {
   Limit: number;
 }
 
+export interface Report {
+  title: string;
+  summary: string;
+  root: string;
+  categories: Category[];
+  errors: number;
+  warnings: number;
+  weak: number;
+  typos: number;
+  syntax: number;
+  truncated: boolean;
+}
+
 export interface Result {
   stdout: string;
   stderr: string;
@@ -825,10 +883,6 @@ export interface WorktreeOpResult {
 
 // ---- Services ----
 
-/**
- * API 是暴露给前端的全部能力。`mygo generate` 据此生成 typed TS client。
- * 这是单进程应用的后端服务层，所有方法通过 mygo.Bind 直接被前端调用。
- */
 export const API = {
   /**
    * AgentCapabilities 列出这个会话此刻真正拥有的能力。
@@ -838,17 +892,16 @@ export const API = {
     return call("API.AgentCapabilities", agentID);
   },
   /** AgentMessages 返回这个会话最近的一页。磁盘上的历史不在这里截断。 */
-  agentMessages(id: string, limit: number): Promise<Message[]> {
+  agentMessages(id: string, limit: number): Promise<HistoryMessage[]> {
     return call("API.AgentMessages", id, limit);
   },
   /**
    * AgentMessagesBefore 返回 before 位置之前的一页，用于向上翻更多历史。
    *
-   * before 是绝对下标（不是倒数偏移），前端拿当前第一条的 index 传回来。
+   * before 是绝对下标，取当前已加载消息里最小的 viewIndex。
    * before < 0 表示要最新的一页。
-   * 只发 tail 时用户永远只能看到最近 40 条，更早的对话就永久看不到了。
    */
-  agentMessagesBefore(id: string, before: number, limit: number): Promise<Message[]> {
+  agentMessagesBefore(id: string, before: number, limit: number): Promise<HistoryMessage[]> {
     return call("API.AgentMessagesBefore", id, before, limit);
   },
   /** AgentPermission 返回这个会话的权限模式：ask / auto / full / readonly / plan。 */
@@ -1209,6 +1262,20 @@ export const API = {
   /** PrivacyStatus 读取屏幕录制、辅助功能和自动化是否已经允许。不弹授权框。 */
   privacyStatus(): Promise<PrivacyGrant[]> {
     return call("API.PrivacyStatus");
+  },
+  /**
+   * ProjectInspect 检查一个项目目录。path 为空时检查当前目录。
+   * 传一个 .html 时仍读取 GoLand 导出。
+   */
+  projectInspect(path: string): Promise<Report> {
+    return call("API.ProjectInspect", path);
+  },
+  /**
+   * ProjectInspectSource 读取报告里某一个文件、围绕某一行的源码。
+   * 只能读检查导出所在目录里面的文件。
+   */
+  projectInspectSource(root: string, file: string, line: number): Promise<InspectSource> {
+    return call("API.ProjectInspectSource", root, file, line);
   },
   /** PromptAgent 发消息并流式回流。 */
   promptAgent(req: PromptRequest): Promise<void> {

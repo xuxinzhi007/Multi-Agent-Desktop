@@ -358,9 +358,11 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	defer s.svc.deps.Broker.Unsubscribe(id)
 
 	// 连接建立事件，便于客户端确认订阅成功并做一次快照对账（这个事件不带 id）。
+	// last 是现在总线上的最后一个事件号：客户端拿自己上次看的位置和它减一下，
+	// 就知道补发够不够。不给这个数，客户端没法判断自己是否漏了一截。
 	sseWrite(w, flusher, "gateway.connected", map[string]any{
 		"at": time.Now().Unix(), "subscribers": s.svc.deps.Broker.Subscribers(),
-		"replayed": len(backlog), "since": since,
+		"replayed": len(backlog), "since": since, "last": s.svc.deps.Broker.LastSeq(),
 	})
 	// 缓冲里 since 之后的事件先补发，再进入实时通道；顺序与发布顺序一致。
 	for _, ev := range backlog {

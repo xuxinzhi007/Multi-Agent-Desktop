@@ -2,9 +2,11 @@ package feishu
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,12 +63,31 @@ type Hooks struct {
 	SetMode func(agentID, mode string) (ok bool, next string)
 	// Context 回一行上下文占用描述（窗口、消息数、已用 token）。
 	Context func(agentID string) string
+	// Place 是这个会话对外可说的名字和工作目录。
+	// 处理中卡片用它告诉人是哪一个会话、在哪个目录。目录行不被脱敏。
+	Place func(agentID string) (name, dir string)
 	// Children 列出这个会话派出去的子会话。
 	Children func(agentID string) []Named
 	// Actions 回复一张带按钮的卡片。批准写操作时用。
 	Actions func(ctx context.Context, appID, secret, messageID, text string, buttons []CardButton) (string, error)
 	// Decide 把飞书卡片上的允许或拒绝送回审批。
 	Decide func(id string, allow, remember bool) error
+	// Inbound 每收到一条飞书消息就叫一下，不论这条会不会被回答。
+	// CLI/TUI 用它做未读标记；桌面路径不挂，不产生额外影响。
+	Inbound func(Inbound)
+}
+
+// Inbound 是一条已落库的飞书入站消息。
+//
+// 只带展示需要的字段：终端里要看到谁、在哪、说了什么，不关心事件体。
+type Inbound struct {
+	ChatID   string
+	ChatName string
+	ChatKind string
+	From     string
+	Text     string
+	MsgID    string
+	At       int64
 }
 
 // HistoryMsg 是桥接到频道表的一条历史消息，字段对齐 Line。
@@ -105,21 +126,47 @@ type CardButton struct {
 
 // liveRun 是一条飞书消息正在由哪个会话回答。多条消息各有一轮。
 type liveRun struct {
-	agent  string
-	card   string
-	key    string
-	chat   string
-	cancel context.CancelFunc
-	lines  []string
-	say    string
-	closed bool
+	agent     string
+	card      string
+	key       string
+	chat      string
+	cancel    context.CancelFunc
+	lines     []string
+	steps     []runStep
+	peers     []string
+	say       string
+	reason    string
+	header    string
+	activity  string
+	started   time.Time
+	stopBeat  chan struct{}
+	pulseOnce sync.Once
+	paintMu   sync.Mutex
+	closed    bool
+	// finalized 表示这一轮已经写出最终答案。
+	// 已定稿的卡片不能再被断线重写：用户看到的是完整回答，
+	// 被一句「服务已经停了」盖掉就是丢结果。
+	finalized bool
+	// catch 是重启后补上来的旧消息。新消息进来时停掉它，避免卡片一直停在处理中。
+	catch    bool
+	haltText string
 	// subs 是派活批次的进度块，按 batchId 分组。
 	// 与 lines 分开：子任务并发更新，往时间线里混会打散顺序。
 	subs map[string]*subBatch
 }
 
+// runStep 是这一路里的一次工具。并行时各占一行，完成后再补一句结果。
+type runStep struct {
+	id     string
+	title  string
+	detail string
+	done   bool
+}
+
 const (
 	workingLine = "已在这台电脑上处理"
+	// workDirPrefix 是处理中卡片上的目录行。
+	workDirPrefix = "目录："
 	// processingEmoji 是飞书表情类型。Typing 是「敲键盘」，表示这条还在处理。
 	processingEmoji = "Typing"
 	// doneEmoji 表示这一轮已经答完。群聊用它在用户原消息上做完成提醒，
@@ -201,13 +248,147 @@ func humanError(err error) string {
 	}
 }
 
-// foldAnswer 超长答案折叠成卡片头部；folded 为假时原样返回。
+// foldAnswer 保留给还在用折叠语义的调用方；新路径一律走 splitForCard。
 func foldAnswer(text string) (head string, folded bool) {
 	rs := []rune(text)
 	if len(rs) <= foldThreshold {
 		return text, false
 	}
 	return string(rs[:foldHeadRunes]) + "…", true
+}
+
+// cardMaxRunes 是飞书卡片承载正文的上限，与 link.go 里的截断保持一致。
+// 留一点余量给「（续 n/m）」这类前后缀。
+const cardMaxRunes = 3600
+
+// splitForCard 把回答拆成「卡片能放的一段 + 若干续篇」。
+//
+// 不折叠、不丢内容：飞书卡片有 4000 字硬上限，但消息条数没有。
+// 以前超长就砍到 600 字挂个「展开全文」按钮，多数人不点，等于内容丢了。
+//
+// 切分优先落在段落边界（空行），其次换行，最后才硬切——
+// 让续篇读起来是完整的段落，不是断在句子中间。
+func splitForCard(text string) (head string, rest []string) {
+	rs := []rune(text)
+	if len(rs) <= cardMaxRunes {
+		return text, nil
+	}
+	remaining := rs
+	// openFence 记录当前片是否从上一个代码块内部续过来。
+	// 续过来的片要先补一行 ``` 重开围栏，否则代码会被当成普通正文。
+	openFence := false
+	for len(remaining) > 0 {
+		piece := string(remaining)
+		if len(remaining) > cardMaxRunes {
+			cut := cutPoint(remaining, cardMaxRunes)
+			piece = string(remaining[:cut])
+			remaining = remaining[cut:]
+		} else {
+			remaining = nil
+		}
+		if openFence {
+			piece = "```\n" + piece
+		}
+		openFence = !fenceBalanced(piece)
+		piece = balanceFence(piece)
+		if head == "" {
+			head = piece
+		} else {
+			rest = append(rest, piece)
+		}
+	}
+	return head, rest
+}
+
+// cutPoint 在 limit 之内找一个自然的断点。
+//
+// 代码块必须整体落在同一侧：飞书的 markdown 解析进到未闭合的 ``` 之后，
+// 后面的标题、列表全被当成代码，卡片上就是字面量 ## 和空圆点。
+// 所以切点先夹到代码块外，再在允许的范围里找自然边界。
+func cutPoint(rs []rune, limit int) int {
+	if limit >= len(rs) {
+		return len(rs)
+	}
+	lo, hi := fenceSafeRange(rs, limit)
+	if lo <= 0 {
+		return limit
+	}
+	// 先找段落边界（连续两个换行），只在后半段里找，避免切出来太碎。
+	for i := hi; i > lo; i-- {
+		if i+1 < len(rs) && rs[i] == '\n' && rs[i+1] == '\n' {
+			return i + 2
+		}
+	}
+	for i := hi; i > lo; i-- {
+		if rs[i-1] == '\n' {
+			return i
+		}
+	}
+	// 中文句子边界。
+	for i := hi; i > lo; i-- {
+		switch rs[i-1] {
+		case '。', '！', '？', '.', '!', '?', '；', ';':
+			return i
+		}
+	}
+	if hi > 0 {
+		return hi
+	}
+	return lo
+}
+
+// fenceSafeRange 返回允许切分的下标区间 (lo, hi]。
+//
+// limit 落在代码块内部时，把 hi 退到该代码块起点之前——宁可这一段短一点，
+// 也不能把 ``` 切两半。退到起点之前已经落在 0 附近（整段被一个代码块包住）
+// 时退无可退，返回 (0, 0) 让调用方按硬切处理，由 balanceFence 补闭合。
+func fenceSafeRange(rs []rune, limit int) (lo, hi int) {
+	open := -1
+	scanTo := min(limit, len(rs))
+	for i := 0; i < scanTo; i++ {
+		if !isFenceAt(rs, i) {
+			continue
+		}
+		if open < 0 {
+			open = i
+		} else {
+			open = -1
+		}
+		i += 2
+	}
+	if open < 0 {
+		return limit / 2, limit
+	}
+	lo = open / 2
+	if open <= lo {
+		return 0, 0
+	}
+	return lo, open
+}
+
+// isFenceAt 判断 rs[i:] 是否是行首的 ``` 围栏。
+func isFenceAt(rs []rune, i int) bool {
+	if i+2 >= len(rs) || rs[i] != '`' || rs[i+1] != '`' || rs[i+2] != '`' {
+		return false
+	}
+	return i == 0 || rs[i-1] == '\n' || strings.TrimSpace(string(rs[:i])) == ""
+}
+
+// balanceFence 在硬切产生未闭合代码块时补一行 ```，
+// 让这一片自己能被飞书正确渲染。
+func balanceFence(piece string) string {
+	if fenceBalanced(piece) {
+		return piece
+	}
+	if !strings.HasSuffix(piece, "\n") {
+		piece += "\n"
+	}
+	return piece + "```"
+}
+
+// fenceBalanced 报告这段文本里的 ``` 围栏是否成对。
+func fenceBalanced(s string) bool {
+	return strings.Count(s, "```")%2 == 0
 }
 
 // Service 维持一条长连接。事件处理只入队，模型调用在 worker 里。
@@ -257,7 +438,9 @@ type Service struct {
 
 	// throttleInterval 是同一张卡两次 patch 的最小间隔；≤0 表示不节流。
 	throttleInterval time.Duration
-	throttles        map[string]*throttleState
+	// beatEvery 是处理中卡片刷新「已 N 秒」的间隔。≤0 用 1 秒。
+	beatEvery time.Duration
+	throttles map[string]*throttleState
 	// retries 存失败轮次的原始消息，重试按钮按卡片 id 取回重新入队。
 	retries map[string]Turn
 	// fullTexts 存超长答案的全文，展开全文按钮按卡片 id 取回 patch 同一张卡。
@@ -373,6 +556,26 @@ func (s *Service) SetHistorySink(h HistorySink) {
 	s.mu.Lock()
 	s.sink = h
 	s.mu.Unlock()
+}
+
+// SetInbound 换掉入站回调。
+func (s *Service) SetInbound(fn func(Inbound)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.hooks.Inbound = fn
+	s.mu.Unlock()
+}
+
+// inboundHook 读入站回调。回调在别的 goroutine 挂着，必须加锁读。
+func (s *Service) inboundHook() func(Inbound) {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hooks.Inbound
 }
 
 // SetOwner 记下这份连接属于哪个机器人，写进会话记录。
@@ -517,7 +720,12 @@ func (s *Service) run(ctx context.Context, gen int, appID, secret string) {
 			go s.ensureBot(ctx, appID, secret)
 			go s.closeStale(appID, secret)
 			go s.watchScopes(ctx, appID, secret)
-		} else {
+		} else if state == "error" {
+			// 只有真断开才收掉正在跑的轮次。
+			//
+			// 以前这里写的是 else 分支：长连接一进入 connecting（正常重连），
+			// 就把所有进行中的卡片全部取消并改写——实测「回答已经写完了，
+			// 突然变成一句服务已经停了」。重连不应该惩罚已经跑完或正在跑的任务。
 			s.dropRun()
 		}
 	})
@@ -647,7 +855,8 @@ func (s *Service) dispatch(t Turn) {
 		return
 	}
 	if s.hooks.Run == nil {
-		s.send(cfg.AppID, cfg.AppSecret, t.MessageID, "本机会话没有接上")
+		// 没挂查询时不回答。消息已经落库。
+		// Reply 仍可能为了收掉残留卡片而挂着，这里一 send 就会把「没接上」写进群里。
 		return
 	}
 	// 同群串行：同一时间只跑一轮；限速窗口内超轮次不丢消息，延后重入队。
@@ -678,13 +887,30 @@ func (s *Service) dispatch(t Turn) {
 		return
 	}
 	defer s.release(run)
-	cardID := s.sendWorking(cfg.AppID, cfg.AppSecret, t.MessageID, workingLine, t.MessageID)
+	catchUp := strings.HasPrefix(t.EventID, "catch-")
+	s.mu.Lock()
+	run.catch = catchUp
+	s.mu.Unlock()
+	if !catchUp {
+		s.stopCatchups(t.ChatID, run)
+	}
+	s.mu.Lock()
+	run.header = s.workingText(run.agent)
+	run.activity = "正在想"
+	run.started = time.Now()
+	run.stopBeat = make(chan struct{})
+	opening := s.view(run)
+	s.mu.Unlock()
+	cardID := s.sendWorking(cfg.AppID, cfg.AppSecret, t.MessageID, opening, t.MessageID)
 	if cardID != "" && s.log != nil {
-		s.log.Remember(cardID)
+		s.log.Remember(cardID, "")
 	}
 	s.mu.Lock()
 	run.card = cardID
 	s.mu.Unlock()
+	if cardID != "" {
+		go s.pulse(run)
+	}
 	agentID := run.agent
 	reply, err := s.hooks.Run(ctx, RunRequest{
 		AgentID:  agentID,
@@ -701,6 +927,11 @@ func (s *Service) dispatch(t Turn) {
 	switch {
 	case ctx.Err() != nil:
 		final = "已停止"
+		s.mu.Lock()
+		if run.haltText != "" {
+			final = run.haltText
+		}
+		s.mu.Unlock()
 	case err != nil:
 		// 原始错误只进日志和状态详情，卡片上放分类后的人话。
 		final = humanError(err)
@@ -711,12 +942,21 @@ func (s *Service) dispatch(t Turn) {
 	}
 	s.mu.Lock()
 	run.closed = true
+	run.finalized = true
+	run.stopPulse()
 	cardID = run.card
 	s.mu.Unlock()
+	run.paintMu.Lock()
+	defer run.paintMu.Unlock()
 
-	// 卡片收尾内容与按钮：失败挂重试，超长答案挂展开全文；都在同一张卡上。
+	// 卡片收尾内容与按钮：失败挂重试；长答案不折叠，改为后续消息续发全文。
+	//
+	// 以前超长时把卡片砍成 600 字再挂一个「展开全文」按钮——多数人不会点，
+	// 表现就是回答被腰斩。飞书卡片本身有 4000 字硬上限，正确做法是
+	// 卡片放能放的部分，剩下的拆成后续消息发出去。
 	cardText := final
 	cardStop := ""
+	var overflow []string
 	if cardID != "" {
 		switch {
 		case failed:
@@ -728,16 +968,7 @@ func (s *Service) dispatch(t Turn) {
 			s.mu.Unlock()
 			cardStop = actionID(retryAct, cardID)
 		default:
-			if head, folded := foldAnswer(final); folded {
-				s.mu.Lock()
-				if s.fullTexts == nil {
-					s.fullTexts = map[string]string{}
-				}
-				s.fullTexts[cardID] = final
-				s.mu.Unlock()
-				cardText = head
-				cardStop = actionID(expandAct, cardID)
-			}
+			cardText, overflow = splitForCard(final)
 		}
 	}
 
@@ -745,6 +976,17 @@ func (s *Service) dispatch(t Turn) {
 	// 收尾立即落地，绕过节流；先清掉被压住的尾包，避免旧帧覆盖最终内容。
 	// 只有连进度卡片都没建出来时，才退回发一条文本作为回复。
 	s.clearThrottle(cardID)
+	// 长答案的续篇先准备好，卡片落地之后再依次发，顺序才对得上。
+	if len(overflow) > 0 {
+		defer func() {
+			for i, part := range overflow {
+				body := fmt.Sprintf("（续 %d/%d）\n%s", i+1, len(overflow), part)
+				if id := s.send(cfg.AppID, cfg.AppSecret, t.MessageID, body); id != "" && s.log != nil {
+					s.log.Add(Line{ID: id, ChatID: t.ChatID, From: "你", Text: body, At: time.Now().Unix(), Self: true})
+				}
+			}
+		}()
+	}
 	sent := ""
 	if cardID != "" {
 		if s.paint(cfg, cardID, cardText, cardStop) == nil && s.log != nil {
@@ -800,10 +1042,13 @@ func (s *Service) halt(id string) {
 		return
 	}
 	run.closed = true
+	run.stopPulse()
 	cancel := run.cancel
 	cardID := run.card
 	cfg := s.cfg
 	s.mu.Unlock()
+	run.paintMu.Lock()
+	defer run.paintMu.Unlock()
 	cancel()
 	if cardID != "" {
 		s.clearThrottle(cardID)
@@ -818,7 +1063,7 @@ const commandHelp = "/help  列出这些指令\n" +
 	"/status  看现在交给哪个会话、它在干什么\n" +
 	"/agents  看当前会话派出的子任务\n" +
 	"/context  看上下文占用与消息数\n" +
-	"/mode  看或切换审批档（/mode ask|auto|full|readonly|plan）\n" +
+	"/mode  看或切换审批档（/mode ask|auto|readonly）\n" +
 	"/use 名字  从下一条起换一个会话回答\n" +
 	"/mute 30m  /unmute  暂时不听这个群\n\n" +
 	"写操作需要批准时，卡片会发在这条对话里，直接点允许或拒绝。"
@@ -926,6 +1171,7 @@ func (s *Service) haltChat(chatID string) int {
 			continue
 		}
 		cur.closed = true
+		cur.stopPulse()
 		runs = append(runs, cur)
 	}
 	cfg := s.cfg
@@ -1021,11 +1267,11 @@ func (s *Service) modeLine(chatID, arg string) string {
 	cur := s.hooks.Mode(id)
 	arg = strings.ToLower(strings.TrimSpace(arg))
 	if arg == "" {
-		return "当前审批档：" + cur + "\n可选：ask / auto / full / readonly / plan\n切换：/mode auto"
+		return "当前审批档：" + cur + "\n可选：ask / auto / readonly\n切换：/mode auto"
 	}
 	ok, next := s.hooks.SetMode(id, arg)
 	if !ok {
-		return "没有「" + arg + "」这一档。可选：ask / auto / full / readonly / plan"
+		return "没有「" + arg + "」这一档。可选：ask / auto / readonly"
 	}
 	return "审批档已改为：" + next
 }
@@ -1296,7 +1542,12 @@ func approvalText(v Ask) string {
 	return b.String()
 }
 
-const droppedLine = "服务已经停了，这一轮没有做完"
+// droppedLine 是卡片收尾时追加的状态行。
+//
+// 以前写「服务已经停了」——用户看到这句会以为飞书集成坏了、要重启。
+// 实际情况只是这一轮被中断（进程退出、断线、或点了停止），
+// 说清楚「发生了什么 + 怎么办」比说「服务停了」有用。
+const droppedLine = "这一轮已中断（程序退出或连接断开），上面的内容保留。重新发一条可以继续。"
 
 // dropRun 连接不在时，把还挂着停止按钮的卡片收掉，并停掉这一轮。
 //
@@ -1314,7 +1565,17 @@ func (s *Service) dropRun() {
 		if run.closed {
 			continue
 		}
+		// 已经定稿的轮次不再碰：内容已经给用户了，断线不该把它改写成失败。
+		if run.finalized {
+			run.closed = true
+			run.stopPulse()
+			continue
+		}
 		run.closed = true
+		run.activity = ""
+		run.say = ""
+		run.reason = ""
+		run.stopPulse()
 		runs = append(runs, run)
 	}
 	s.epoch++
@@ -1331,7 +1592,7 @@ func (s *Service) dropRun() {
 		}
 		s.clearThrottle(run.card)
 		s.mu.Lock()
-		body := run.renderCardText()
+		body := s.view(run)
 		s.mu.Unlock()
 		text := appendStatusLine(body, droppedLine)
 		if s.paint(cfg, run.card, text, "") == nil && s.log != nil {
@@ -1348,6 +1609,142 @@ func appendStatusLine(body, status string) string {
 		return status
 	}
 	return body + "\n\n" + status
+}
+
+// errNoWritePath 表示这个连接根本没有写卡片的能力（终端只读模式）。
+var errNoWritePath = errors.New("当前连接不能写飞书卡片")
+
+// sanitize 目前原样放行。内部排障要靠真实路径和进程号定位，先不打成占位符。
+func sanitize(s string) string {
+	return s
+}
+
+// workingText 是刚接住消息时卡片上的第一句。
+// 除了「在处理」，写明是哪个会话、在哪个目录，避免群里只看到一句空话。
+func (s *Service) workingText(agentID string) string {
+	text := workingLine
+	if s == nil || s.hooks.Place == nil || agentID == "" {
+		return text
+	}
+	name, dir := s.hooks.Place(agentID)
+	name = strings.TrimSpace(name)
+	dir = strings.TrimSpace(dir)
+	if name != "" {
+		text += "\n会话：" + name
+	}
+	if dir != "" {
+		text += "\n" + workDirPrefix + dir
+	}
+	return text
+}
+
+// stopPulse 停掉这张卡的秒表。可重复调用。
+func (r *liveRun) stopPulse() {
+	if r == nil {
+		return
+	}
+	r.pulseOnce.Do(func() {
+		if r.stopBeat != nil {
+			close(r.stopBeat)
+		}
+	})
+}
+
+// activityLine 是卡片上会变的那一行。不到 1 秒只显示动作，之后带上已用时间。
+func (r *liveRun) activityLine(now time.Time) string {
+	if r == nil || r.activity == "" {
+		return ""
+	}
+	if r.started.IsZero() {
+		return r.activity + "…"
+	}
+	d := now.Sub(r.started)
+	if d < time.Second {
+		return r.activity + "…"
+	}
+	return r.activity + " · 已 " + shortSince(d)
+}
+
+// liveText 是卡片上正在变化的正文。已经写出来的优先；还没写时用思考摘要，避免只剩秒表。
+func (r *liveRun) liveText() string {
+	if r == nil {
+		return ""
+	}
+	if reason := strings.TrimSpace(r.reason); reason != "" {
+		return "想到：" + reason
+	}
+	return ""
+}
+
+// clipTail 只留末尾 n 个字，前面加省略号。思考过程只用来证明还在动。
+func clipTail(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	rs := []rune(s)
+	if n <= 0 || len(rs) <= n {
+		return s
+	}
+	return "…" + string(rs[len(rs)-n:])
+}
+
+func shortSince(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	d = d.Round(time.Second)
+	sec := int(d.Seconds())
+	if sec < 60 {
+		return fmt.Sprintf("%d 秒", sec)
+	}
+	return fmt.Sprintf("%d 分 %d 秒", sec/60, sec%60)
+}
+
+// pulse 在这一轮没结束前，每隔几秒把「已 N 秒」刷上同一张卡。
+// 模型还没开口、工具还没开始时，卡片也不会停在第一帧。
+func (s *Service) pulse(run *liveRun) {
+	if s == nil || run == nil || run.stopBeat == nil {
+		return
+	}
+	every := s.beatEvery
+	if every <= 0 {
+		every = time.Second
+	}
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-run.stopBeat:
+			return
+		case <-tick.C:
+			s.mu.Lock()
+			if run.closed || run.card == "" {
+				s.mu.Unlock()
+				return
+			}
+			text := s.view(run)
+			cfg, card, key := s.cfg, run.card, run.key
+			s.mu.Unlock()
+			s.paintLive(run, cfg, card, text, key)
+		}
+	}
+}
+
+// paintLive 把进行中的一帧写上卡片。收尾已经开始时直接丢掉，避免盖住答案。
+func (s *Service) paintLive(run *liveRun, cfg Config, card, text, key string) {
+	if run == nil || card == "" || text == "" {
+		return
+	}
+	run.paintMu.Lock()
+	defer run.paintMu.Unlock()
+	s.mu.Lock()
+	closed := run.closed
+	s.mu.Unlock()
+	if closed {
+		return
+	}
+	if s.log != nil {
+		s.log.SetCardBody(card, text)
+	}
+	s.throttledPaint(cfg, card, text, key)
 }
 
 // closeStale 上次进程停掉时没来得及改的卡片，连上后补成已结束。
@@ -1368,7 +1765,8 @@ func (s *Service) closeStale(appID, secret string) {
 		if id == "" || open[id] {
 			continue
 		}
-		if s.paint(cfg, id, droppedLine, "") == nil {
+		text := appendStatusLine(s.log.CardBody(id), droppedLine)
+		if s.paint(cfg, id, text, "") == nil {
 			s.log.Release(id)
 		}
 	}
@@ -1403,14 +1801,15 @@ func (s *Service) closeHung(appID, secret string, open map[string]bool) {
 			if id == "" || open[id] {
 				continue
 			}
-			_ = s.paint(cfg, id, droppedLine, "")
+			text := appendStatusLine(s.log.CardBody(id), droppedLine)
+			_ = s.paint(cfg, id, text, "")
 		}
 	}
 }
 
-// Progress 把当前工具收成一句，追加到正在处理的那张卡片。
+// Progress 把当前工具收成这一路的一行状态。
 func (s *Service) Progress(agentID, tool string) {
-	s.addLine(agentID, toolLine(tool))
+	s.noteStep(agentID, "", tool, "", false)
 }
 
 // NoteDelta 把模型已经说出的句子写进卡片，不等整轮结束。
@@ -1430,20 +1829,78 @@ func (s *Service) NoteDelta(data any) {
 		s.mu.Unlock()
 		return
 	}
-	run.say += text
-	var ready []string
-	for {
-		i := strings.IndexAny(run.say, "\n。")
-		if i < 0 {
-			break
-		}
-		ready = append(ready, run.say[:i+1])
-		run.say = run.say[i+1:]
-	}
+	// 进行中的卡片不贴正文。整段结论等这一轮结束再换上，
+	// 否则末尾一句配着停止按钮，看着像写完了却卡住。
+	run.say = ""
+	run.reason = ""
+	run.activity = "正在写"
+	view := s.view(run)
+	cfg := s.cfg
+	card := run.card
+	key := run.key
 	s.mu.Unlock()
-	for _, line := range ready {
-		s.addLine(id, line)
+	s.paintLive(run, cfg, card, view, key)
+}
+
+// NoteReasoning 把还没写成答案的思考收成一句，让卡片在出字之前也能看出在干活。
+func (s *Service) NoteReasoning(data any) {
+	m, ok := data.(map[string]any)
+	if !ok {
+		return
 	}
+	id, _ := m["id"].(string)
+	text, _ := m["reasoning"].(string)
+	if id == "" || strings.TrimSpace(text) == "" {
+		return
+	}
+	s.mu.Lock()
+	run := s.runs[id]
+	if run == nil || run.closed || run.card == "" {
+		s.mu.Unlock()
+		return
+	}
+	if run.activity == "" || run.activity == "正在想" || (run.activity == "正在写" && strings.TrimSpace(run.say) == "") {
+		run.activity = "正在想"
+	}
+	run.reason = clipTail(run.reason+" "+text, 80)
+	view := s.view(run)
+	cfg := s.cfg
+	card := run.card
+	key := run.key
+	s.mu.Unlock()
+	s.paintLive(run, cfg, card, view, key)
+}
+
+// sayCutPoint 在流式正文里找一个可以落地成块的切点，返回字节下标；
+// -1 表示现在还没有完整句子。
+//
+// 按 rune 定位再回算字节位移：“。”是 3 字节，拿字节下标切会把末尾那个
+// 汉字拆成半截非法 UTF-8，飞书那头就是一个渲染失败的空列表项。
+// 代码块内部不切：未闭合的 ``` 会让飞书把后面全部当代码。
+func sayCutPoint(s string) int {
+	rs := []rune(s)
+	infence := false
+	for i := 0; i < len(rs); i++ {
+		if isFenceAt(rs, i) {
+			infence = !infence
+			i += 2
+			continue
+		}
+		if infence {
+			continue
+		}
+		switch rs[i] {
+		case '\n':
+			return len(string(rs[:i+1]))
+		case '。':
+			// 句号后紧跟换行时一起落进同一块，不要把列表项拆开。
+			if i+1 < len(rs) && rs[i+1] == '\n' {
+				continue
+			}
+			return len(string(rs[:i+1]))
+		}
+	}
+	return -1
 }
 
 // NoteTool 接收会话的工具事件。开始时写正在做什么，结束时把这一步的结果写上。
@@ -1454,16 +1911,68 @@ func (s *Service) NoteTool(data any) {
 	}
 	id, _ := m["id"].(string)
 	tool, _ := m["tool"].(string)
+	callID, _ := m["callId"].(string)
 	if m["phase"] == "start" {
 		s.flushSay(id)
-		s.Progress(id, tool)
+		s.noteStep(id, callID, tool, "", false)
 		return
 	}
 	if m["phase"] != "end" {
 		return
 	}
 	content, _ := m["content"].(string)
-	s.addLine(id, resultLine(tool, content))
+	s.noteStep(id, callID, tool, content, true)
+}
+
+// noteStep 记下这一路的一步。同一 callId 先记进行中，结束时补上结果。
+// 几路一起跑时都留在卡片上，不再互相盖掉。
+func (s *Service) noteStep(agentID, callID, tool, content string, done bool) {
+	if s == nil || agentID == "" {
+		return
+	}
+	if callID == "" {
+		callID = tool
+	}
+	s.mu.Lock()
+	run := s.runs[agentID]
+	if run == nil || run.closed || run.card == "" {
+		s.mu.Unlock()
+		return
+	}
+	title := toolLine(tool)
+	var st *runStep
+	for i := range run.steps {
+		if run.steps[i].id == callID {
+			st = &run.steps[i]
+			break
+		}
+	}
+	if st == nil {
+		run.steps = append(run.steps, runStep{id: callID, title: title})
+		if len(run.steps) > 8 {
+			run.steps = run.steps[len(run.steps)-8:]
+		}
+		st = &run.steps[len(run.steps)-1]
+	}
+	st.title = title
+	if done {
+		st.done = true
+		st.detail = resultLine(tool, content)
+	}
+	run.activity = title
+	for i := len(run.steps) - 1; i >= 0; i-- {
+		if !run.steps[i].done {
+			run.activity = run.steps[i].title
+			break
+		}
+	}
+	text := s.view(run)
+	cfg, card, key := s.cfg, run.card, run.key
+	s.mu.Unlock()
+	if s.log != nil {
+		s.log.SetCardBody(card, text)
+	}
+	s.throttledPaint(cfg, card, text, key)
 }
 
 func (s *Service) flushSay(agentID string) {
@@ -1481,10 +1990,14 @@ func (s *Service) flushSay(agentID string) {
 }
 
 func (s *Service) addLine(agentID, line string) {
-	s.addBlock(agentID, clipLine(line))
+	s.addBlock(agentID, line)
 }
 
 // addBlock 把一段文本接到 run 的尾部并重绘卡片。段内可含多行（子任务进度块）。
+// addBlock 把一段文本接到 run 的尾部并重绘卡片。段内可含多行（子任务进度块）。
+//
+// 块内容原样保留（markdown 列表、代码块、段落），只做总长保护：
+// 卡片有 4000 字硬上限，8 块叠起来超了就从头丢旧块。
 func (s *Service) addBlock(agentID, block string) {
 	if s == nil || agentID == "" {
 		return
@@ -1503,11 +2016,18 @@ func (s *Service) addBlock(agentID, block string) {
 	if len(run.lines) > 8 {
 		run.lines = run.lines[len(run.lines)-8:]
 	}
-	text := run.renderCardText()
+	// 总长仍超限时从最旧的块开始丢，保证最后一次下发不超卡上限。
+	for len(run.lines) > 1 && run.totalRunes() > cardMaxRunes {
+		run.lines = run.lines[1:]
+	}
+	text := s.view(run)
 	cfg := s.cfg
 	card := run.card
 	key := run.key
 	s.mu.Unlock()
+	if s.log != nil {
+		s.log.SetCardBody(card, text)
+	}
 	s.throttledPaint(cfg, card, text, key)
 }
 
@@ -1516,13 +2036,138 @@ func (s *Service) addBlock(agentID, block string) {
 // 子任务是当前状态，不是历史事件。旧实现把它 append 进 lines，
 // 每来一个 step 就多一团快照，很快撞满 8 块窗口把正文挤掉——
 // 同一个子任务会在卡片里重复出现十几次。
+// renderCardText 拼卡片正文：子任务块固定置顶，不随 lines 滚动。
+//
+// 连续两个列表项之间不能有空行：飞书 markdown 把 "- a\n\n- b" 当成两个
+// 各自为空的列表，渲染出来就是两个空圆点。所以块之间固定只留一个换行，
+// 真实空行原样保留（那是段落分隔，不在列表内部）。
+// view 拼一张卡的当前全文，并带上同一飞书会话里其它还在跑的路。
+// 调用方须持有 s.mu。
+func (s *Service) view(run *liveRun) string {
+	if run == nil {
+		return ""
+	}
+	run.peers = run.peers[:0]
+	if s != nil {
+		for _, other := range s.runs {
+			if other == nil || other == run || other.closed || other.chat != run.chat {
+				continue
+			}
+			name := sessionName(other.header)
+			if name == "" {
+				name = "另一路"
+			}
+			act := other.activity
+			if act == "" {
+				act = "正在想"
+			}
+			run.peers = append(run.peers, name+" · "+act)
+		}
+		sort.Strings(run.peers)
+	}
+	return run.renderCardText()
+}
+
+func sessionName(header string) string {
+	for _, line := range strings.Split(header, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "会话：") {
+			return strings.TrimPrefix(line, "会话：")
+		}
+	}
+	return ""
+}
+
 func (r *liveRun) renderCardText() string {
 	var parts []string
-	if sub := r.subLines(); sub != "" {
+	if h := strings.TrimSpace(r.header); h != "" {
+		parts = append(parts, h)
+	}
+	if line := r.activityLine(time.Now()); line != "" {
+		parts = append(parts, line)
+	}
+	if live := r.liveText(); live != "" && (len(r.steps) == 0 || strings.TrimSpace(r.say) != "") {
+		parts = append(parts, live)
+	}
+	if board := r.stepBoard(); board != "" {
+		parts = append(parts, board)
+	}
+	if peers := r.peerBoard(); peers != "" {
+		parts = append(parts, peers)
+	}
+	if sub := strings.Trim(r.subLines(), "\n"); strings.TrimSpace(sub) != "" {
 		parts = append(parts, sub)
 	}
-	parts = append(parts, r.lines...)
-	return strings.Join(parts, "\n")
+	for _, line := range r.lines {
+		// 块尾的换行要削掉：拼接时统一用单个 \n，否则 "- a\n" + "\n" + "- b\n"
+		// 会在两个列表项之间插出空行，飞书就渲染成两个空列表。
+		parts = append(parts, strings.TrimRight(line, "\n"))
+	}
+	return tidyBlankLines(strings.Join(parts, "\n"))
+}
+
+func (r *liveRun) stepBoard() string {
+	if r == nil || len(r.steps) == 0 {
+		return ""
+	}
+	steps := r.steps
+	if len(steps) > 4 {
+		steps = steps[len(steps)-4:]
+	}
+	lines := []string{"这一路"}
+	for _, st := range steps {
+		mark := "进行中"
+		if st.done {
+			mark = "完成"
+		}
+		name := strings.TrimPrefix(st.title, "正在")
+		line := "- " + mark + " · " + name
+		if st.detail != "" {
+			line += " · " + clipLine(st.detail)
+		}
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (r *liveRun) peerBoard() string {
+	if r == nil || len(r.peers) == 0 {
+		return ""
+	}
+	lines := []string{"同时在跑"}
+	for _, p := range r.peers {
+		lines = append(lines, "- "+p)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// tidyBlankLines 把三行以上的连续空行压成一个空行，并把每行尾的多余空白去掉。
+func tidyBlankLines(s string) string {
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	blank := 0
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			blank++
+			if blank > 1 {
+				continue
+			}
+			out = append(out, "")
+			continue
+		}
+		blank = 0
+		out = append(out, l)
+	}
+	return strings.TrimRight(strings.Join(out, "\n"), "\n")
+}
+
+// totalRunes 是当前卡片正文的字符数，用于卡上限保护。
+func (r *liveRun) totalRunes() int {
+	n := 0
+	for _, line := range r.lines {
+		n += len([]rune(line)) + 1
+	}
+	return n
 }
 
 // NoteSubtask 接收派活批次事件，把子任务的开跑/进度/完成写进父会话那张卡片。
@@ -1597,7 +2242,7 @@ func (s *Service) NoteSubtask(data any) {
 	case "batch_done":
 		b.done = true
 	}
-	text := run.renderCardText()
+	text := s.view(run)
 	s.mu.Unlock()
 	if text != "" {
 		s.paintSubtasks(parentID, text)
@@ -1640,6 +2285,9 @@ func (s *Service) paintSubtasks(agentID, text string) {
 	card := run.card
 	key := run.key
 	s.mu.Unlock()
+	if s.log != nil {
+		s.log.SetCardBody(card, text)
+	}
 	s.throttledPaint(cfg, card, text, key)
 }
 
@@ -1793,6 +2441,10 @@ func (s *Service) release(run *liveRun) {
 	s.mu.Unlock()
 }
 
+// clipLine 把一段文字压成卡片里的一行。
+//
+// 只用于进度、工具结果这类单行状态：换行一律变空格，长度封顶。
+// 模型原文（NoteDelta / flushSay）不能走这里——压平会毁掉 markdown 列表和段落。
 func clipLine(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
 	r := []rune(s)
@@ -1829,6 +2481,15 @@ func toolLine(name string) string {
 		return "正在改文件"
 	case "web":
 		return "正在看页面"
+	}
+	low := strings.ToLower(name)
+	switch {
+	case strings.Contains(low, "log"):
+		return "正在查日志"
+	case strings.Contains(low, "feishu"):
+		return "正在读写文档"
+	case name != "":
+		return "正在用 " + name
 	default:
 		return "正在处理"
 	}
@@ -2067,8 +2728,17 @@ func (s *Service) paint(cfg Config, cardID, text, stopID string) error {
 	if cardID == "" || text == "" {
 		return nil
 	}
+	text = sanitize(text)
 	if s.hooks.Patch == nil {
-		s.send(cfg.AppID, cfg.AppSecret, cardID, text)
+		// 没有 Patch 也没法发文本时就真的改不了这张卡。
+		// 以前这里无条件 return nil，上层以为写成功了，把卡片状态
+		// 从 live 文件里删掉；飞书上那张「还在处理」的卡片就永远挂着。
+		if s.hooks.Reply == nil {
+			return errNoWritePath
+		}
+		if s.send(cfg.AppID, cfg.AppSecret, cardID, text) == "" && text != "" {
+			return errNoWritePath
+		}
 		return nil
 	}
 	if err := s.hooks.Patch(context.Background(), cfg.AppID, cfg.AppSecret, cardID, text, stopID); err != nil {
@@ -2141,7 +2811,36 @@ func (s *Service) flushThrottle(cardID string) {
 	th.dirty = false
 	th.last = time.Now()
 	th.mu.Unlock()
+	// 收尾已经换上答案时，这一帧作废。必须跟最终 paint 抢同一把锁，
+	// 否则睡眠醒来的旧「正在写」会盖住已经写完的卡片。
+	if run := s.runByCard(cardID); run != nil {
+		run.paintMu.Lock()
+		s.mu.Lock()
+		closed := run.closed
+		s.mu.Unlock()
+		if closed {
+			run.paintMu.Unlock()
+			return
+		}
+		_ = s.paint(cfg, cardID, text, key)
+		run.paintMu.Unlock()
+		return
+	}
 	_ = s.paint(cfg, cardID, text, key)
+}
+
+func (s *Service) runByCard(cardID string) *liveRun {
+	if s == nil || cardID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, run := range s.runs {
+		if run != nil && run.card == cardID {
+			return run
+		}
+	}
+	return nil
 }
 
 // clearThrottle 清掉一张卡压住的待发帧。收尾/停止/断线时先调它，
@@ -2161,6 +2860,7 @@ func (s *Service) send(appID, secret, messageID, text string) string {
 	if s.hooks.Reply == nil || messageID == "" || text == "" {
 		return ""
 	}
+	text = sanitize(text)
 	id, err := s.hooks.Reply(context.Background(), appID, secret, messageID, text)
 	if err != nil {
 		s.noteFault(err)
@@ -2332,6 +3032,17 @@ func (s *Service) noteLine(cfg Config, t Turn) {
 		s.log.Name(t.ChatID, from)
 	} else if t.ChatName != "" {
 		s.log.Name(t.ChatID, t.ChatName)
+	}
+	if in := s.inboundHook(); in != nil {
+		in(Inbound{
+			ChatID:   t.ChatID,
+			ChatName: s.log.NameOf(t.ChatID),
+			ChatKind: t.ChatType,
+			From:     from,
+			Text:     text,
+			MsgID:    t.MessageID,
+			At:       at,
+		})
 	}
 }
 
@@ -2614,13 +3325,13 @@ func (s *Service) catchUp(ctx context.Context, appID, secret string) {
 		if known && c.Kind != "p2p" && !inBot && !allowed[c.ID] {
 			continue
 		}
-		s.replay(cfg, c, now, inBot || c.Kind == "p2p")
+		s.replay(cfg, c, now)
 	}
 }
 
 // replayChat 把历史补进记录；能在这个群里回答时，再把还没答的消息排进队列。
 func (s *Service) replayChat(cfg Config, c listedChat, now int64) {
-	s.replay(cfg, c, now, true)
+	s.replay(cfg, c, now)
 }
 
 // historyMsgs 把 feishu.Log 的记录投影成桥接到频道表的历史消息。
@@ -2737,7 +3448,7 @@ func (s *Service) botInChat(ctx context.Context, appID, secret, chatID string) (
 	return false, true
 }
 
-func (s *Service) replay(cfg Config, c listedChat, now int64, answer bool) {
+func (s *Service) replay(cfg Config, c listedChat, now int64) {
 	if c.ID == "" || cfg.AppID == "" {
 		return
 	}
@@ -2793,39 +3504,29 @@ func (s *Service) replay(cfg Config, c listedChat, now int64, answer bool) {
 	if sink != nil {
 		sink.IngestHistory(c.ID, c.Name, historyMsgs(lines))
 	}
-	if kind == "" {
-		kind = "p2p"
-	}
-	// mention / off 群：补拉回来的历史照旧记进房间，但不主动接话；
-	// 只有 active 群才把未回答的历史排进队列。
-	if kind == "group" && s.groupMode(cfg, c.ID) != modeActive {
+	// 历史只落记录。重启后不把旧消息再拿去回答，只接这之后的新消息。
+}
+
+// stopCatchups 停掉同一会话里还在补答的旧消息。
+// 新消息已经来了，补答那张卡不能再停在「处理中」。
+func (s *Service) stopCatchups(chat string, keep *liveRun) {
+	if s == nil || chat == "" {
 		return
 	}
-	// 机器人不在群里（用户身份才读得到的群），只能看不能答：
-	// 排进队列只会让回答失败一次，还刷一片报错。
-	if !answer {
-		return
+	s.mu.Lock()
+	var cancel []context.CancelFunc
+	for _, run := range s.runs {
+		if run == nil || run == keep || run.closed || !run.catch || run.chat != chat {
+			continue
+		}
+		run.haltText = "这条是重启前的旧消息，不再补答"
+		if run.cancel != nil {
+			cancel = append(cancel, run.cancel)
+		}
 	}
-	for _, line := range unanswered(lines, now) {
-		t := Turn{
-			EventID:    "catch-" + line.ID,
-			ChatType:   kind,
-			MsgType:    "text",
-			Text:       line.Text,
-			MessageID:  line.ID,
-			ChatID:     c.ID,
-			ChatName:   c.Name,
-			Sender:     line.From,
-			SenderID:   line.FromID,
-			SenderType: "user",
-			At:         line.At,
-		}
-		select {
-		case s.jobs <- t:
-		default:
-			log.Printf("feishu catch-up queue full")
-			return
-		}
+	s.mu.Unlock()
+	for _, fn := range cancel {
+		fn()
 	}
 }
 

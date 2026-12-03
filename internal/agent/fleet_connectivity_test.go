@@ -37,6 +37,8 @@ func TestFleetConnectivityMatrix(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
+	// 串行跑：并发双向 ask 会触发死锁防护（A等B、B等A 环），那是正确拦截不是 bug。
+	// 提速靠 mock 流式延迟调低（MockChunkDelay），不靠并发。
 	okCount := 0
 	for i, from := range fleet {
 		for j, to := range fleet {

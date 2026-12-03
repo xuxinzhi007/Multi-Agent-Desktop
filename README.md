@@ -6,26 +6,42 @@
 
 ## 运行
 
-需要本机已安装 Git、Go 和 Node.js（生成 IPC 绑定需要 Node ≥ 22.6，或使用 Bun）。在本仓库根目录执行：
+装好之后，在项目目录里执行 `mad`。当前目录就是工作区。第一次会提示配置模型。看版本用 `mad version`，有新版本时按它写的 `mad update`。
 
-```bash
-npm install
-npm run cli                 # 以当前目录为工作区
-npm run cli -- -C ~/你的项目   # 以指定项目为工作区
+Windows（PowerShell）：
+
+```powershell
+irm https://github.com/xuxinzhi007/Multi-Agent-Desktop/releases/latest/download/install.ps1 | iex
 ```
 
-`npm run cli` 等价于 `go run . -headless`。在哪个目录启动（或用 `-C` 指定哪个目录），就以哪个目录为工作区。第一次使用会提示配置模型。
+macOS / Linux：
+
+```bash
+curl -fsSL https://github.com/xuxinzhi007/Multi-Agent-Desktop/releases/latest/download/install.sh | sh
+```
+
+装完要新开一个终端，再输入 `mad`。程序放在用户目录（Windows 是 `%LOCALAPPDATA%\mad\`，macOS / Linux 是 `~/.local/bin/`），并把这个目录写进用户 PATH。不需要管理员。当前没有代码签名，Windows 第一次打开可能被系统拦截。
 
 常用参数：
 
 ```bash
-npm run cli -- -p "解释这个函数"     # 只问一次，打完退出
-npm run cli -- -resume               # 接着当前目录最近的会话
-npm run cli -- -C ~/proj -m 2        # 换目录、换第 2 个已保存模型
-npm run cli -- -h                    # 全部参数
+mad -p "解释这个函数"     # 只问一次，打完退出
+mad -resume               # 接着当前目录最近的会话
+mad -C ~/proj -m 2        # 换目录、换第 2 个已保存模型
+mad -h                    # 全部参数
 ```
 
-可选桌面窗口（开发用 `npm run dev`，打包用 `npm run build`）。当前没有经过平台签名的安装包，自己编译的应用在别人机器上可能被系统拦截。
+在这个仓库里开发，需要本机已安装 Git、Go 和 Node.js（生成 IPC 绑定需要 Node ≥ 22.6，或使用 Bun）：
+
+```bash
+npm install
+npm run cli                 # 等价于 go run . -headless
+npm run cli -- -C ~/你的项目
+```
+
+可选桌面窗口：开发用 `npm run dev`，打包用 `npm run build`（含 NSIS 安装包）或 `npm run build:app`（仅可执行文件，跳过安装包）。当前没有经过平台签名的安装包，自己编译的应用在别人机器上可能被系统拦截。
+
+> 关于 `mygo_windows_amd64.syso`：它是 `mygo build` / `mygo dev` 在 Windows 编译前临时写进主包目录、编译后立即删除的 COFF 资源文件（图标 / manifest / 版本信息），因此被 `.gitignore` 的 `*.syso` 忽略。它不是 `go build ./...` 的输入——干净 checkout 里没有它也能直接通过 `go build`；只有要给桌面可执行文件嵌入图标与版本信息时，才由 mygo 现场生成。想从干净 checkout 一条命令产出 Windows 可执行文件（并顺带验证 Go 编译），跑 `npm run build:windows` 即可。
 
 ## 怎么用
 
@@ -55,14 +71,12 @@ npm run cli -- -h                    # 全部参数
 | 档位 | 含义 |
 |---|---|
 | `ask` | 每次写操作都询问 |
-| `auto` | 默认档。工作区内的文件编辑自动放行；命令和其他写操作仍要审批 |
-| `full` | 写文件和命令都不再询问（危险，用完请切回去） |
+| `auto` | 默认档。项目内的文件修改和命令直接执行；离开项目或 git push 仍要确认 |
 | `readonly` | 只读。写操作直接拒绝 |
-| `plan` | 只阅读并给出计划；会改环境的命令也会被拒绝 |
 
 工作目录仍是硬边界，权限档不能把它放开。危险命令始终拦截，不受档位影响。
 
-出现审批时，可以选择：拒绝、允许一次、本会话允许；有工作区根时还可以选「本项目总是允许」。没有交互终端（例如脚本里的 `-p`）时，写操作审批会被拒绝，不会偷偷放行。需要自动执行时，先把该会话设为 `auto` 或 `full`。
+出现审批时，可以选择：拒绝、允许一次、本会话允许；有工作区根时还可以选「本项目总是允许」。没有交互终端（例如脚本里的 `-p`）时，写操作审批会被拒绝，不会偷偷放行。需要自动执行时，先把该会话设为 `auto`。旧的 `full` 按 `auto` 处理，`plan` 按 `readonly` 处理。
 
 ## 数据放在哪
 
@@ -84,6 +98,6 @@ npm run cli -- -h                    # 全部参数
 
 ## 接下来
 
-贡献者、架构和已经落地的行为说明见 [docs/design.md](docs/design.md)。
+新人上手的流程图见 [docs/onboarding.md](docs/onboarding.md)。分主题流程图见 [docs/flows/README.md](docs/flows/README.md)。贡献者、架构和已经落地的行为说明见 [docs/design.md](docs/design.md)。
 
 许可证为 Apache License 2.0（见 `LICENSE`）。

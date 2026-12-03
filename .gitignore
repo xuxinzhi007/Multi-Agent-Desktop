@@ -33,8 +33,16 @@ playwright-report/
 **/.loop/
 .cache/
 
+# GoLand 检查导出，体积大，不进版本控制
+.inspect/
+
 # 临时克隆 / 实验目录
 tmp-*/
 
+# 编码/压力基准测试隔离目录（本会话自建，不进版本控制）
+_bench/
+
 # 运行时产物：loop 检查点（测试会写）
 internal/agent/.loop/
+rule-horror-game/
+multi-agent-desktop

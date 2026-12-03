@@ -50,20 +50,6 @@ func TestChangedTestFiles(t *testing.T) {
 	}
 }
 
-// lint 只在仓库真配了脚本时才跑：配了就跑，没配就跳过。
-func TestTSLintStepOnlyWhenScriptExists(t *testing.T) {
-	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"scripts":{"dev":"vite"}}`), 0o644)
-	if _, ok := tsLintStep(dir); ok {
-		t.Fatal("没有 lint 脚本时不应生成步骤")
-	}
-	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"scripts":{"lint":"eslint ."}}`), 0o644)
-	step, ok := tsLintStep(dir)
-	if !ok || step.Command != "npm run lint" {
-		t.Fatalf("step = %+v ok=%v", step, ok)
-	}
-}
-
 // 在真仓库里改一个 .go 文件后，应生成只测该包的命令。
 func TestGoTestStepFromGitStatus(t *testing.T) {
 	dir := t.TempDir()
@@ -185,5 +171,24 @@ func TestTSNativeStepsUsesLightPackageVerify(t *testing.T) {
 	}
 	if strings.Contains(joined, "npm test") {
 		t.Fatalf("已跑 scripts.verify 时不应再重复 npm test：%v", cmds)
+	}
+}
+
+// build 也要按改动收窄：改一个子包不该冷缓存重编整个模块（用户报一行改动 verify 1m+）。
+func TestGoVerifyStepsBuildScopedToChange(t *testing.T) {
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-q")
+	runGit(t, dir, "config", "user.email", "t@example.com")
+	runGit(t, dir, "config", "user.name", "t")
+	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module m\n\ngo 1.21\n"), 0o644)
+	os.MkdirAll(filepath.Join(dir, "sub"), 0o755)
+	os.WriteFile(filepath.Join(dir, "sub", "a.go"), []byte("package sub\n"), 0o644)
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-qm", "init")
+	os.WriteFile(filepath.Join(dir, "sub", "a.go"), []byte("package sub\n\nvar X = 1\n"), 0o644)
+
+	steps := goVerifySteps(dir)
+	if len(steps) == 0 || steps[0].Command != "go build ./sub" {
+		t.Fatalf("build 应收窄到改动包 ./sub，got %+v", steps)
 	}
 }

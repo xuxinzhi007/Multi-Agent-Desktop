@@ -282,7 +282,16 @@ export default function GatewayPage() {
                     <span className="c-badge">{agentStatusLabel(a.status)}</span>
                     <span style={META_STYLE}>排队 {a.queueLen}</span>
                     {a.lastError && (
-                      <span style={{ color: 'var(--danger)' }} title={a.lastError}>
+                      <span
+                        title={a.lastError}
+                        style={{
+                          flexBasis: '100%',
+                          color: 'var(--danger)',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
                         {a.lastError}
                       </span>
                     )}

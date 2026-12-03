@@ -196,8 +196,8 @@ func TestDoubaoPermissionModeMapping(t *testing.T) {
 		"ask":      "ask_always",
 		"":         "ask_always",
 		"auto":     "ask_risky",
-		"full":     "always_allow",
-		"FULL":     "always_allow",
+		"full":     "ask_risky",
+		"FULL":     "ask_risky",
 		"readonly": "ask_always",
 		"plan":     "ask_always",
 		"AUTO":     "ask_risky",
@@ -210,8 +210,8 @@ func TestDoubaoPermissionModeMapping(t *testing.T) {
 	if DoubaoPermissionMode("auto") == "always_allow" {
 		t.Fatal("auto 不得再映射成 always_allow")
 	}
-	if DoubaoPermissionMode("ask") == "always_allow" || DoubaoPermissionMode("readonly") == "always_allow" || DoubaoPermissionMode("plan") == "always_allow" {
-		t.Fatal("只有 full 可以映射成 always_allow")
+	if DoubaoPermissionMode("ask") == "always_allow" || DoubaoPermissionMode("readonly") == "always_allow" || DoubaoPermissionMode("auto") == "always_allow" {
+		t.Fatal("三档都不应映射成 always_allow")
 	}
 }
 

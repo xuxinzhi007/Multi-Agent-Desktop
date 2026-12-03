@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"multi-agent-desktop/internal/tool"
@@ -27,6 +29,11 @@ type Turn struct {
 	Calls []tool.Call
 	// Usage 是上游真实返回的 token 用量；上游没给时 Usage.Unknown 为 true。
 	Usage Usage
+	// Truncated 表示本轮输出被截断（达输出上限/断流），有工具参数不完整。
+	// 不硬失败：交给循环引导模型拆小重试（对齐 pi 的 length 恢复）。
+	Truncated bool
+	// TruncatedTools 是被截断的工具名，供循环点名提示。
+	TruncatedTools []string
 }
 
 // Delta 是流式 Turn 里已经切好的一段增量。
@@ -53,25 +60,50 @@ func NewChatModel(cfg Config) *ChatModel {
 	return &ChatModel{cfg: cfg, client: httpClient}
 }
 
-func boundChat(ctx context.Context, cfg Config) (context.Context, context.CancelFunc) {
+// streamIdle 只在上游完全没有新字节时停下。
+// 思考和长任务可以一直继续；中间只要还在出字，时限就重新计算。
+var streamIdle = 15 * time.Minute
+
+var errStreamIdle = errors.New("上游一段时间没有新输出，这次调用停了")
+
+type idleTouch struct{}
+
+func boundChat(ctx context.Context) (context.Context, context.CancelFunc) {
 	if _, ok := ctx.Deadline(); ok {
 		return ctx, func() {}
 	}
-	return context.WithTimeout(ctx, chatBudget(cfg))
+	ctx, cancel := context.WithCancelCause(ctx)
+	var mu sync.Mutex
+	stopped := false
+	timer := time.AfterFunc(streamIdle, func() { cancel(errStreamIdle) })
+	ctx = context.WithValue(ctx, idleTouch{}, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if !stopped {
+			timer.Reset(streamIdle)
+		}
+	})
+	return ctx, func() {
+		mu.Lock()
+		stopped = true
+		timer.Stop()
+		mu.Unlock()
+		cancel(context.Canceled)
+	}
 }
 
-// chatBudget 是这一轮等上游的上限。
-// 高和更高才放宽到 5 分钟。中等及以下保持 180 秒，避免普通问题空等。
-func chatBudget(cfg Config) time.Duration {
-	if !ThinkingEnabled(cfg) {
-		return 180 * time.Second
+func noteStream(ctx context.Context) {
+	fn, _ := ctx.Value(idleTouch{}).(func())
+	if fn != nil {
+		fn()
 	}
-	switch wireEffort(cfg) {
-	case "high", "xhigh", "max":
-		return 5 * time.Minute
-	default:
-		return 180 * time.Second
+}
+
+func streamStop(ctx context.Context) error {
+	if errors.Is(context.Cause(ctx), errStreamIdle) {
+		return errStreamIdle
 	}
+	return nil
 }
 
 // Effort 是这一轮的推理强度。空值和 on 都是 medium。
@@ -193,7 +225,7 @@ type wireToolCall struct {
 // 这里把 OpenAI 的 tool_calls 归一化成结构化的 Call，
 // 模型层的格式差异到此为止 —— 循环和工具层不需要知道协议细节。
 func (c *ChatModel) Turn(ctx context.Context, msgs []Message, tools []tool.Spec) (Turn, error) {
-	ctx, cancel := boundChat(ctx, c.cfg)
+	ctx, cancel := boundChat(ctx)
 	defer cancel()
 	return AnswerDespiteImages(msgs, func(msgs []Message) (Turn, error) {
 		return c.turnNow(ctx, msgs, tools)
@@ -264,7 +296,7 @@ func (c *ChatModel) turnNow(ctx context.Context, msgs []Message, tools []tool.Sp
 // 文本和推理增量通过 onDelta 立刻送出。tool_calls 按 index 拼完，
 // arguments 必须是完整 JSON，才放进返回的 Turn。拼不齐、上游报错或 ctx 取消都返回 error，不带半截参数。
 func (c *ChatModel) TurnStream(ctx context.Context, msgs []Message, tools []tool.Spec, onDelta func(Delta)) (Turn, error) {
-	ctx, cancel := boundChat(ctx, c.cfg)
+	ctx, cancel := boundChat(ctx)
 	defer cancel()
 	if onDelta == nil {
 		onDelta = func(Delta) {}
@@ -302,6 +334,12 @@ func (c *ChatModel) postChat(ctx context.Context, msgs []Message, tools []tool.S
 		req["stream"] = true
 	}
 	applyThinking(req, c.cfg)
+	// OpenAI/DeepSeek 兼容端点的服务端前缀缓存键：同一个会话稳定复用 runID，
+	// 上游按「前缀字节」命中缓存，避免每轮都从 0 重新预填充。只有 loop 路径
+	// 会填 cfg.SessionKey（见 prepareNativeLoop），普通聊天调用保持不加该字段。
+	if c.cfg.SessionKey != "" {
+		req["prompt_cache_key"] = c.cfg.SessionKey
+	}
 	if len(tools) > 0 {
 		wt := make([]wireTool, 0, len(tools))
 		for _, s := range tools {
@@ -346,8 +384,12 @@ func (c *ChatModel) postChat(ctx context.Context, msgs []Message, tools []tool.S
 
 	resp, err := do(c.client, httpReq)
 	if err != nil {
+		if stopped := streamStop(ctx); stopped != nil {
+			return nil, stopped
+		}
 		return nil, fmt.Errorf("llm: do: %w", err)
 	}
+	noteStream(ctx)
 	return resp, nil
 }
 
@@ -377,21 +419,24 @@ func foldToolDelta(acc []toolAcc, index int, id, name, args string) ([]toolAcc, 
 	return acc, freshName, nil
 }
 
-func callsFromAcc(acc []toolAcc) ([]tool.Call, error) {
+func callsFromAcc(acc []toolAcc) ([]tool.Call, []string, error) {
 	var out []tool.Call
+	var truncated []string
 	for _, tc := range acc {
 		if tc.id == "" && tc.name == "" && strings.TrimSpace(tc.args) == "" {
 			continue
 		}
 		if tc.name == "" {
-			return nil, fmt.Errorf("llm: tool call missing name")
+			return nil, nil, fmt.Errorf("llm: tool call missing name")
 		}
 		args := strings.TrimSpace(tc.args)
 		if args == "" {
 			args = "{}"
 		}
 		if !json.Valid([]byte(args)) {
-			return nil, fmt.Errorf("llm: tool %s arguments are incomplete", tc.name)
+			// 输出被截断（达上限/断流）：不硬失败整轮，记下来交给循环引导拆小重试。
+			truncated = append(truncated, tc.name)
+			continue
 		}
 		out = append(out, tool.Call{
 			ID:    tc.id,
@@ -399,7 +444,7 @@ func callsFromAcc(acc []toolAcc) ([]tool.Call, error) {
 			Input: json.RawMessage(args),
 		})
 	}
-	return out, nil
+	return out, truncated, nil
 }
 
 func readToolStream(ctx context.Context, r io.Reader, onDelta func(Delta)) (Turn, error) {
@@ -410,7 +455,11 @@ func readToolStream(ctx context.Context, r io.Reader, onDelta func(Delta)) (Turn
 	var lastUsage json.RawMessage
 	saw := false
 	for sc.Scan() {
+		noteStream(ctx)
 		if ctx.Err() != nil {
+			if stopped := streamStop(ctx); stopped != nil {
+				return Turn{}, stopped
+			}
 			return Turn{}, ctx.Err()
 		}
 		line := strings.TrimSpace(sc.Text())
@@ -474,15 +523,21 @@ func readToolStream(ctx context.Context, r io.Reader, onDelta func(Delta)) (Turn
 		}
 	}
 	if err := sc.Err(); err != nil {
+		if stopped := streamStop(ctx); stopped != nil {
+			return Turn{}, stopped
+		}
 		if ctx.Err() != nil {
 			return Turn{}, ctx.Err()
 		}
 		return Turn{}, fmt.Errorf("llm: read stream: %w", err)
 	}
 	if ctx.Err() != nil {
+		if stopped := streamStop(ctx); stopped != nil {
+			return Turn{}, stopped
+		}
 		return Turn{}, ctx.Err()
 	}
-	calls, err := callsFromAcc(acc)
+	calls, truncated, err := callsFromAcc(acc)
 	if err != nil {
 		return Turn{}, err
 	}
@@ -490,6 +545,8 @@ func readToolStream(ctx context.Context, r io.Reader, onDelta func(Delta)) (Turn
 		return Turn{}, fmt.Errorf("llm: empty stream")
 	}
 	turn.Calls = calls
+	turn.TruncatedTools = truncated
+	turn.Truncated = len(truncated) > 0
 	turn.Usage = parseUsage(lastUsage)
 	return turn, nil
 }

@@ -160,10 +160,15 @@ func (t *listNotesTool) Execute(_ context.Context, raw json.RawMessage) tool.Res
 			continue
 		}
 		title, _ := n["title"].(string)
+		id, _ := n["id"].(string)
 		if title == "" {
-			title, _ = n["id"].(string)
+			title = id
 		}
-		line := "- " + title + "（" + noteSourceLabel(n["source"]) + "）"
+		line := "- " + title + "（" + noteSourceLabel(n["source"])
+		if id != "" {
+			line += "，id " + id
+		}
+		line += "）"
 		if body, ok := n["body"].(string); ok {
 			if excerpt := noteExcerpt(body, 160); excerpt != "" {
 				line += "：" + excerpt
@@ -200,7 +205,7 @@ type saveNoteTool struct {
 func (*saveNoteTool) Name() string { return "save_note" }
 
 func (*saveNoteTool) Description() string {
-	return "把一条笔记写入知识库。不会自动挂到当前会话，也不会发布到领域频道；之后的轮次默认不会带上它，除非用户在界面里把它挂上。参数 title、body，可选 tags（逗号分隔）。不要直接改 knowledge.jsonl。"
+	return "把一条新笔记写入知识库。不会自动挂到当前会话，也不会进入下一轮提示。要挂上用 attach_note，改已有笔记用 update_note，删用 delete_note。参数 title、body，可选 tags（逗号分隔）。不要直接改 knowledge.jsonl。"
 }
 
 func (*saveNoteTool) Writes() bool { return true }
@@ -249,4 +254,212 @@ func (t *saveNoteTool) Execute(_ context.Context, raw json.RawMessage) tool.Resu
 	}
 	t.m.Emit("knowledge.changed", saved)
 	return tool.OK("已写入知识库：「" + in.Title + "」（未挂到本会话，不会自动进入下一轮提示）")
+}
+
+type updateNoteTool struct {
+	m       *Manager
+	agentID string
+}
+
+func (*updateNoteTool) Name() string { return "update_note" }
+
+func (*updateNoteTool) Description() string {
+	return "改一条已有笔记。id 必填，来自 list_notes。title、body、tags 只填要改的项；不填的保持原样。不会自动挂到当前会话。"
+}
+
+func (*updateNoteTool) Writes() bool { return true }
+
+func (*updateNoteTool) Schema() json.RawMessage {
+	return json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"id": {"type": "string"},
+			"title": {"type": "string"},
+			"body": {"type": "string"},
+			"tags": {"type": "string", "description": "逗号分隔。要改标签才填；填空字符串会清掉标签。"}
+		},
+		"required": ["id"],
+		"additionalProperties": false
+	}`)
+}
+
+func (t *updateNoteTool) Execute(_ context.Context, raw json.RawMessage) tool.Result {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return tool.Fail("cannot parse arguments: %v", err)
+	}
+	var id string
+	if err := json.Unmarshal(fields["id"], &id); err != nil || strings.TrimSpace(id) == "" {
+		return tool.Fail("id is required")
+	}
+	edit := NoteEdit{ID: strings.TrimSpace(id)}
+	if v, ok := fields["title"]; ok {
+		if err := json.Unmarshal(v, &edit.Title); err != nil {
+			return tool.Fail("cannot parse title: %v", err)
+		}
+		edit.SetTitle = true
+	}
+	if v, ok := fields["body"]; ok {
+		if err := json.Unmarshal(v, &edit.Body); err != nil {
+			return tool.Fail("cannot parse body: %v", err)
+		}
+		edit.SetBody = true
+	}
+	if v, ok := fields["tags"]; ok {
+		var tags string
+		if err := json.Unmarshal(v, &tags); err != nil {
+			return tool.Fail("cannot parse tags: %v", err)
+		}
+		edit.SetTags = true
+		for _, part := range strings.Split(tags, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				edit.Tags = append(edit.Tags, part)
+			}
+		}
+	}
+	if !edit.SetTitle && !edit.SetBody && !edit.SetTags {
+		return tool.Fail("title、body、tags 至少改一项")
+	}
+	kb := t.m.NoteBook()
+	if kb == nil {
+		return tool.Fail("知识库没有接到当前进程，不要改 knowledge.jsonl")
+	}
+	saved, err := kb.UpdateNote(edit)
+	if err != nil {
+		return tool.Fail("修改知识库失败：%v", err)
+	}
+	t.m.Emit("knowledge.changed", saved)
+	title, _ := saved["title"].(string)
+	return tool.OK("已改笔记：「" + title + "」（id " + edit.ID + "）。挂载没有变。")
+}
+
+type deleteNoteTool struct {
+	m       *Manager
+	agentID string
+}
+
+func (*deleteNoteTool) Name() string { return "delete_note" }
+
+func (*deleteNoteTool) Description() string {
+	return "从知识库删除一条笔记。id 必填，来自 list_notes。会从当前会话卸下。不要直接改 knowledge.jsonl。"
+}
+
+func (*deleteNoteTool) Writes() bool { return true }
+
+func (*deleteNoteTool) Schema() json.RawMessage {
+	return json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"id": {"type": "string"}
+		},
+		"required": ["id"],
+		"additionalProperties": false
+	}`)
+}
+
+func (t *deleteNoteTool) Execute(_ context.Context, raw json.RawMessage) tool.Result {
+	var in struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return tool.Fail("cannot parse arguments: %v", err)
+	}
+	in.ID = strings.TrimSpace(in.ID)
+	if in.ID == "" {
+		return tool.Fail("id is required")
+	}
+	kb := t.m.NoteBook()
+	if kb == nil {
+		return tool.Fail("知识库没有接到当前进程，不要改 knowledge.jsonl")
+	}
+	if err := kb.DeleteNote(in.ID); err != nil {
+		return tool.Fail("删除知识库失败：%v", err)
+	}
+	if t.agentID != "" {
+		_ = t.m.DetachNote(t.agentID, in.ID)
+		if a, ok := t.m.Get(t.agentID); ok {
+			t.m.Emit("agent.config", a.viewMap())
+		}
+	}
+	t.m.Emit("knowledge.deleted", in.ID)
+	return tool.OK("已删除笔记 " + in.ID)
+}
+
+type attachNoteTool struct {
+	m       *Manager
+	agentID string
+}
+
+func (*attachNoteTool) Name() string { return "attach_note" }
+
+func (*attachNoteTool) Description() string {
+	return "把一条已入库的笔记挂到当前会话，或卸下。挂上之后，下一轮系统提示才会带它的标题。id 必填。detach=true 时卸下。不会改笔记正文。"
+}
+
+func (*attachNoteTool) Writes() bool { return true }
+
+func (*attachNoteTool) Schema() json.RawMessage {
+	return json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"id": {"type": "string"},
+			"detach": {"type": "boolean", "description": "true 时从当前会话卸下。默认 false，挂上。"}
+		},
+		"required": ["id"],
+		"additionalProperties": false
+	}`)
+}
+
+func (t *attachNoteTool) Execute(_ context.Context, raw json.RawMessage) tool.Result {
+	var in struct {
+		ID     string `json:"id"`
+		Detach bool   `json:"detach"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return tool.Fail("cannot parse arguments: %v", err)
+	}
+	in.ID = strings.TrimSpace(in.ID)
+	if in.ID == "" {
+		return tool.Fail("id is required")
+	}
+	if t.agentID == "" {
+		return tool.Fail("没有当前会话，不能挂笔记")
+	}
+	kb := t.m.NoteBook()
+	if kb == nil {
+		return tool.Fail("知识库没有接到当前进程，不要改 knowledge.jsonl")
+	}
+	found := false
+	var title string
+	for _, n := range kb.ListNotes() {
+		id, _ := n["id"].(string)
+		if id == in.ID {
+			found = true
+			title, _ = n["title"].(string)
+			break
+		}
+	}
+	if !found {
+		return tool.Fail("没有这条笔记")
+	}
+	var err error
+	if in.Detach {
+		err = t.m.DetachNote(t.agentID, in.ID)
+	} else {
+		err = t.m.AttachNote(t.agentID, in.ID)
+	}
+	if err != nil {
+		return tool.Fail("%v", err)
+	}
+	if a, ok := t.m.Get(t.agentID); ok {
+		t.m.Emit("agent.config", a.viewMap())
+	}
+	if title == "" {
+		title = in.ID
+	}
+	if in.Detach {
+		return tool.OK("已从本会话卸下：「" + title + "」")
+	}
+	return tool.OK("已挂到本会话：「" + title + "」。下一轮提示会带上它的标题。")
 }

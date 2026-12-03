@@ -17,6 +17,7 @@ import StatusBar from './components/StatusBar'
 import GatewayPage from './components/pages/GatewayPage'
 import MemoryPage from './components/pages/MemoryPage'
 import PlanPage from './components/pages/PlanPage'
+import InspectPage from './components/InspectPage'
 import { useBackend } from './lib/useBackend'
 import { useGatewayStatus } from './lib/gateway'
 import type { AgentView as Agent } from './mygo'
@@ -249,7 +250,9 @@ export default function App() {
         onCreateOpenChange={setCreateOpen}
       />
 
-      {view === 'gateway' ? (
+      {view === 'inspect' ? (
+        <InspectPage />
+      ) : view === 'gateway' ? (
         <GatewayPage />
       ) : view === 'memory' ? (
         <MemoryPage agents={s.agents} onOpenKnowledge={openKnowledge} />
@@ -331,6 +334,7 @@ export default function App() {
           }}
           onStop={() => activeAgent && s.send('agent.stop', { id: activeAgent.id })}
           hasOlder={activeAgent ? !!s.hasOlder[activeAgent.id] : false}
+          windowStart={activeAgent ? s.windowStart[activeAgent.id] : undefined}
           onLoadOlder={() => activeAgent && s.loadOlder(activeAgent.id)}
           onShell={(command) =>
             s.send('shell.run', { agentId: activeAgent?.id ?? '', command })

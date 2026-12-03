@@ -11,9 +11,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"multi-agent-desktop/internal/diff"
 	"multi-agent-desktop/internal/proc"
@@ -43,6 +45,10 @@ type Bash struct {
 
 func (*Bash) Name() string { return "bash" }
 
+func (*Bash) Present() tool.PresentKind { return tool.PresentLog }
+
+func (*Bash) CacheClass() tool.CacheClass { return tool.CacheRerun }
+
 func (*Bash) Description() string {
 	shell := "a POSIX shell (zsh -dfc, or sh -c)"
 	if runtime.GOOS == "windows" {
@@ -55,7 +61,21 @@ func (*Bash) Description() string {
 		"pass timeout_ms to raise or lower the cap for this call. " +
 		"On timeout the process group is killed and the output so far is returned with status timeout. " +
 		"Prefer read_file/write_file/edit_file for file operations — " +
-		"they are validated and reversible."
+		"they are validated and reversible. " +
+		"Read-only commands (ls, git status, git log, curl without a request body, upload, or -o) " +
+		"should be issued together in one turn when they do not depend on each other; they run concurrently. " +
+		"Writes, POST/PUT/PATCH/DELETE, and any command that depends on a previous result stay one at a time."
+}
+
+// CallConcurrencySafe 只读查询可以跟同一轮的其它读一起跑。写命令独占。
+func (*Bash) CallConcurrencySafe(in json.RawMessage) bool {
+	var args struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(in, &args) != nil {
+		return false
+	}
+	return shellguard.IsReadOnlyQuery(args.Command)
 }
 
 func (*Bash) Writes() bool { return true }
@@ -335,6 +355,11 @@ func rootsPath(workDir string, extra []string, p string) (string, error) {
 //
 // 行号是刻意加的：模型拿到行号才能在 edit_file 里精确定位。
 // 不带行号的 read_file 会让后续编辑变成"猜位置"。
+//
+// 没写 limit 时范围是整份文件。格式化之后超过展示预算就停在完整行上，
+// 游标是没出现的第一行。显式 limit 划定的区间读完即算完整。
+const readPageReserve = 480
+
 type ReadFile struct {
 	WorkDir string
 	// ExtraDirs 是主根之外声明的工作区根。
@@ -343,10 +368,15 @@ type ReadFile struct {
 	Scope string
 }
 
-func (*ReadFile) Name() string { return "read_file" }
-func (*ReadFile) Writes() bool { return false }
+func (*ReadFile) Name() string                { return "read_file" }
+func (*ReadFile) Writes() bool                { return false }
+func (*ReadFile) Present() tool.PresentKind   { return tool.PresentSpan }
+func (*ReadFile) CacheClass() tool.CacheClass { return tool.CacheScan }
 func (*ReadFile) Description() string {
-	return "Read a text file (with line numbers) or an image file (png/jpeg/gif/webp, returned visually to multimodal models)."
+	return "Read a text file (with line numbers) or an image file (png/jpeg/gif/webp, returned visually to multimodal models). " +
+		"The text you see is one contiguous span. When the footer says 完整：否, pass cursor back to this same tool; " +
+		"cursor is the first line not in this page (0-based, same as offset). Do not call restore_observation to continue a read. " +
+		"Everything returned stays in context and is re-processed every later turn."
 }
 
 // ConcurrencySafe 显式声明：文件本身只读，版本表由互斥锁保护，可在同一轮并发执行。
@@ -357,7 +387,8 @@ func (*ReadFile) Schema() json.RawMessage {
 		"type": "object",
 		"properties": {
 			"path": {"type": "string"},
-			"offset": {"type": "integer", "minimum": 0},
+			"offset": {"type": "integer", "minimum": 0, "description": "0-based line index. Same value as cursor."},
+			"cursor": {"type": "integer", "minimum": 0, "description": "Same as offset: the first line not yet returned."},
 			"limit": {"type": "integer", "minimum": 1}
 		},
 		"required": ["path"],
@@ -369,6 +400,7 @@ func (r *ReadFile) Execute(ctx context.Context, raw json.RawMessage) tool.Result
 	var in struct {
 		Path   string `json:"path"`
 		Offset int    `json:"offset"`
+		Cursor *int   `json:"cursor"`
 		Limit  int    `json:"limit"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
@@ -406,26 +438,83 @@ func (r *ReadFile) Execute(ctx context.Context, raw json.RawMessage) tool.Result
 	}
 
 	start := in.Offset
+	if in.Cursor != nil {
+		start = *in.Cursor
+	}
+	if start < 0 {
+		start = 0
+	}
 	if start > len(lines) {
 		start = len(lines)
 	}
-	end := len(lines)
-	if in.Limit > 0 && start+in.Limit < end {
-		end = start + in.Limit
+	rangeEnd := len(lines)
+	if in.Limit > 0 && start+in.Limit < rangeEnd {
+		rangeEnd = start + in.Limit
 	}
 
+	// 按模型真正看到的字节停，停在完整行上。游标就是这里的 end。
+	// 版本提示也算在这一页里：它附在内容末尾，漏算就会让注册表再裁一次，
+	// 被裁掉的行会被当成数据行扣掉游标，下一页就重复。
+	hint := versionHintScoped(r.Scope, abs)
+	page := tool.ContentPageBytes - readPageReserve - len(hint)
+	if page < 64 {
+		page = 64
+	}
 	var sb strings.Builder
-	for i := start; i < end; i++ {
-		fmt.Fprintf(&sb, "%6d\t%s\n", i+1, lines[i])
+	end := start
+	for end < rangeEnd {
+		line := fmt.Sprintf("%6d\t%s\n", end+1, lines[end])
+		if sb.Len() == 0 && len(line) > page {
+			line = clipReadLine(line, page)
+			sb.WriteString(line)
+			end++
+			break
+		}
+		if sb.Len() > 0 && sb.Len()+len(line) > page {
+			break
+		}
+		sb.WriteString(line)
+		end++
 	}
 	if start >= end {
 		sb.WriteString("(empty range)\n")
 	}
-	if end < len(lines) {
-		fmt.Fprintf(&sb, "... (%d more lines)\n", len(lines)-end)
-	}
 	// 版本随内容一起回给模型：它必须有机会把 ifVersion 带回来。
-	return tool.OK(sb.String() + versionHintScoped(r.Scope, abs))
+	res := tool.OK(sb.String() + hint)
+	scope := "path=" + in.Path
+	if in.Limit > 0 {
+		scope += fmt.Sprintf(" offset=%d limit=%d", start, in.Limit)
+	}
+	res.Coverage = tool.Coverage{
+		Active:   true,
+		Span:     true,
+		Scope:    scope,
+		Covered:  fmt.Sprintf("第 %d–%d 行，文件共 %d 行", start+1, end, len(lines)),
+		Complete: end >= rangeEnd,
+		Cursor:   strconv.Itoa(end),
+		Skip:     start,
+	}
+	return res
+}
+
+// clipReadLine 把超长的一行收到本页预算内，并停在完整字符上。
+func clipReadLine(line string, budget int) string {
+	if budget < 8 {
+		budget = 8
+	}
+	note := " … [此行超过一页，只保留前缀]\n"
+	keep := budget - len(note)
+	if keep < 1 {
+		keep = 1
+	}
+	cut := line
+	if len(cut) > keep {
+		cut = cut[:keep]
+	}
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + note
 }
 
 // WriteFile 写入整个文件。
@@ -440,8 +529,20 @@ type WriteFile struct {
 
 func (*WriteFile) Name() string { return "write_file" }
 func (*WriteFile) Writes() bool { return true }
+func (*WriteFile) WritePaths(in json.RawMessage) []string {
+	var args struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(in, &args) != nil {
+		return nil
+	}
+	return []string{args.Path}
+}
 func (*WriteFile) Description() string {
-	return "Write content to a file, replacing it entirely. Creates parent directories."
+	return "Write content to a file, replacing it entirely. Creates parent directories. " +
+		"Use ONLY for new files or small full rewrites. To change part of an existing file, prefer edit_file " +
+		"(small unique anchor) or apply_patch (multiple small hunks) — writing a whole large file in one call " +
+		"can exceed the output limit and get truncated."
 }
 
 func (*WriteFile) Schema() json.RawMessage {
@@ -510,7 +611,7 @@ func (w *WriteFile) Execute(ctx context.Context, raw json.RawMessage) tool.Resul
 	}
 	rememberWriteScoped(w.Scope, abs)
 	content := fmt.Sprintf("wrote %d bytes to %s", len(in.Content), in.Path)
-	if note := goSyntaxNote(displayPath(in.Path), in.Content); note != "" {
+	if note := goDiagnoseNote(ctx, displayPath(in.Path), in.Content, abs); note != "" {
 		content += "\n" + note
 	}
 	res := tool.OK(content)
@@ -531,6 +632,15 @@ type EditFile struct {
 
 func (*EditFile) Name() string { return "edit_file" }
 func (*EditFile) Writes() bool { return true }
+func (*EditFile) WritePaths(in json.RawMessage) []string {
+	var args struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(in, &args) != nil {
+		return nil
+	}
+	return []string{args.Path}
+}
 func (*EditFile) Description() string {
 	return "Replace an exact string in a file. oldText must appear exactly once. " +
 		"Copy it from read_file output. If it differs from the file only in line endings, trailing whitespace " +
@@ -642,7 +752,7 @@ func (e *EditFile) Execute(ctx context.Context, raw json.RawMessage) tool.Result
 	if note := p.Hit.note(); note != "" {
 		content += "\n" + note
 	}
-	if note := goSyntaxNote(displayPath(p.Path), p.After); note != "" {
+	if note := goDiagnoseNote(ctx, displayPath(p.Path), p.After, p.Abs); note != "" {
 		content += "\n" + note
 	}
 	res := tool.OK(content)

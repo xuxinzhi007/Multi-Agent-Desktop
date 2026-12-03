@@ -44,8 +44,11 @@ func observationName(callID string) string {
 
 // SaveObservation 把原文写到 <dir>/observations/<call_id>.txt。
 //
-// 幂等：文件已存在且长度一致就不再写。同一轮里 truncate 与 mask 都会调用，
-// 重复写没有意义，也避免把更长/更短的版本互相覆盖。
+// 先写入的那一份定稿。文件里已经有内容就不再写。
+//
+// 同一轮里 truncate 与 mask 都会调用。truncate 存的是裁之前的全文，
+// mask 折叠时拿到的 Content 已经是裁过的残本。按长度比较会判错：
+// 残本加上标记，可能比刚超过预算的原文更长，后一次写入会把全文盖掉。
 func SaveObservation(dir, callID string, content []byte) (string, error) {
 	name := observationName(callID)
 	if name == "" {
@@ -59,7 +62,8 @@ func SaveObservation(dir, callID string, content []byte) (string, error) {
 		return "", err
 	}
 	path := filepath.Join(obs, name)
-	if st, err := os.Stat(path); err == nil && st.Size() == int64(len(content)) {
+	// 已有正文就定稿。空文件允许补上，避免一次写失败把这个 call_id 卡死。
+	if st, err := os.Stat(path); err == nil && st.Size() > 0 {
 		return path, nil
 	}
 	// 先写临时文件再 rename：中途崩了不会留下半截文件被 restore 读到。

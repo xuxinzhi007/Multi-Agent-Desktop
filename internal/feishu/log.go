@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 const roomCap = 200
@@ -57,9 +59,23 @@ type Log struct {
 	path  string
 	order []string
 	rooms map[string]*room
+
+	// rev 每次有实质变更就 +1。终端拿它做增量同步：
+	// 版本没变就不必把全部房间和消息再拷一遍。
+	rev uint64
+
+	// 落盘防抖。以前每加一条消息就整份序列化 + 写文件，
+	// 20 个群攒到 4000 条之后单条开销到 4ms 量级；活跃群里
+	// 连续来消息就是持续的磁盘 IO 和锁竞争。
+	// 现在合并成定时一次，退出前 Flush 兜底。
+	dirty     bool
+	flushing  bool
+	saveAfter time.Duration
 }
 
 type room struct {
+	// rev 是这个房间最后一次变更对应的 Log.rev，增量同步按它筛。
+	rev       uint64
 	Name      string
 	Kind      string
 	AgentID   string
@@ -75,8 +91,10 @@ func NewLog() *Log {
 	return &Log{rooms: map[string]*room{}}
 }
 
-// Remember 记下还挂着「停止」的那张卡片。同时可以有多张。进程掉了之后，下次连上再收掉。
-func (l *Log) Remember(id string) {
+// Remember 记下还挂着「停止」的那张卡片，并把当前已生成的正文一起落盘。
+// 正文不落盘的话，进程一重启，closeStale 只能把卡片整块覆盖成一句话，
+// 用户几分钟跑出来的内容照样丢。同时可以有多张卡片。
+func (l *Log) Remember(id, body string) {
 	if l == nil || id == "" {
 		return
 	}
@@ -86,24 +104,59 @@ func (l *Log) Remember(id string) {
 	if path == "" {
 		return
 	}
-	ids := readLive(path)
-	for _, have := range ids {
-		if have == id {
-			return
-		}
+	cards := readLive(path)
+	if _, ok := cards[id]; ok {
+		return
 	}
-	ids = append(ids, id)
-	_ = os.WriteFile(path, []byte(strings.Join(ids, "\n")+"\n"), 0o600)
+	cards[id] = body
+	writeLive(path, cards)
 }
 
-// OpenCards 返回还没收掉的卡片。
+// SetCardBody 更新一张还挂着的卡片的落盘正文。进度每次推进都调一次，
+// 保证进程随时崩溃，重启后 closeStale 也能按最后一次进度追加状态行，
+// 而不是整块覆盖。
+func (l *Log) SetCardBody(id, body string) {
+	if l == nil || id == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	path := livePath(l.path)
+	if path == "" {
+		return
+	}
+	cards := readLive(path)
+	if _, ok := cards[id]; !ok {
+		return
+	}
+	cards[id] = body
+	writeLive(path, cards)
+}
+
+// CardBody 返回一张还挂着的卡片最后一次落盘的正文；没记过或已收掉就是空。
+func (l *Log) CardBody(id string) string {
+	if l == nil || id == "" {
+		return ""
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return readLive(livePath(l.path))[id]
+}
+
+// OpenCards 返回还没收掉的卡片 id。
 func (l *Log) OpenCards() []string {
 	if l == nil {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return readLive(livePath(l.path))
+	cards := readLive(livePath(l.path))
+	ids := make([]string, 0, len(cards))
+	for id := range cards {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 // Recall 返回还没收掉的第一张卡片。
@@ -126,17 +179,13 @@ func (l *Log) Release(id string) {
 	if path == "" {
 		return
 	}
-	var keep []string
-	for _, have := range readLive(path) {
-		if have != id {
-			keep = append(keep, have)
-		}
-	}
-	if len(keep) == 0 {
+	cards := readLive(path)
+	delete(cards, id)
+	if len(cards) == 0 {
 		_ = os.Remove(path)
 		return
 	}
-	_ = os.WriteFile(path, []byte(strings.Join(keep, "\n")+"\n"), 0o600)
+	writeLive(path, cards)
 }
 
 // Forget 全部卡片都已经改完，不再补收。
@@ -153,22 +202,45 @@ func (l *Log) Forget() {
 	_ = os.Remove(path)
 }
 
-func readLive(path string) []string {
+// readLive 读还挂着的卡片映射（id -> 正文）。文件不存在或空返回空 map。
+// 兼容旧格式：历史文件是每行一个 id 的纯文本，读进来正文置空。
+func readLive(path string) map[string]string {
 	if path == "" {
 		return nil
 	}
 	buf, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		return map[string]string{}
 	}
-	var ids []string
+	cards := map[string]string{}
+	trimmed := strings.TrimSpace(string(buf))
+	if trimmed == "" {
+		return cards
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		_ = json.Unmarshal(buf, &cards)
+		return cards
+	}
 	for _, line := range strings.Split(string(buf), "\n") {
 		line = strings.TrimSpace(line)
 		if line != "" {
-			ids = append(ids, line)
+			cards[line] = ""
 		}
 	}
-	return ids
+	return cards
+}
+
+// writeLive 原子落盘卡片映射。先写临时文件再 rename，避免写一半崩溃留下坏文件。
+func writeLive(path string, cards map[string]string) {
+	buf, err := json.Marshal(cards)
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if os.WriteFile(tmp, buf, 0o600) != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
 func livePath(path string) string {
@@ -275,9 +347,24 @@ func (l *Log) Name(id, name string) {
 		return
 	}
 	l.mu.Lock()
-	l.room(id).Name = strings.TrimSpace(name)
+	r := l.room(id)
+	r.Name = strings.TrimSpace(name)
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
+}
+
+// NameOf 读这个会话当前记下的名字。没记过返回空。
+func (l *Log) NameOf(id string) string {
+	if l == nil || id == "" {
+		return ""
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if r, ok := l.rooms[id]; ok {
+		return r.Name
+	}
+	return ""
 }
 
 // Kind 记下这是群还是私聊。
@@ -292,6 +379,7 @@ func (l *Log) Kind(id, kind string) {
 		return
 	}
 	r.Kind = kind
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -302,7 +390,9 @@ func (l *Log) Bind(id, agentID string) {
 		return
 	}
 	l.mu.Lock()
-	l.room(id).AgentID = strings.TrimSpace(agentID)
+	r := l.room(id)
+	r.AgentID = strings.TrimSpace(agentID)
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -320,6 +410,7 @@ func (l *Log) SetBot(id, botID string) {
 		return
 	}
 	r.BotID = botID
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -365,6 +456,7 @@ func (l *Log) SetReadOnly(id string, v bool) {
 		return
 	}
 	r.ReadOnly = v
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -400,6 +492,7 @@ func (l *Log) SetMode(id, mode string) {
 		return
 	}
 	r.Mode = mode
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -430,6 +523,7 @@ func (l *Log) SetMuteUntil(id string, until int64) {
 		return
 	}
 	r.MuteUntil = until
+	l.bump(r)
 	l.mu.Unlock()
 	l.save()
 }
@@ -455,6 +549,7 @@ func (l *Log) addLocked(line Line) bool {
 	}
 	r.Seen[line.ID] = struct{}{}
 	r.Lines = append(r.Lines, line)
+	l.bump(r)
 	if len(r.Lines) > roomCap {
 		drop := r.Lines[:len(r.Lines)-roomCap]
 		r.Lines = r.Lines[len(r.Lines)-roomCap:]
@@ -506,6 +601,52 @@ func (l *Log) Chats() []Room {
 }
 
 // Rooms 返回给界面的完整记录。
+// Rev 返回当前版本号。只增不减，进程内唯一。
+func (l *Log) Rev() uint64 {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.rev
+}
+
+// RoomsSince 只返回版本 rev 之后有变化的部分。
+//
+// 终端每收到一条消息就要刷新面板，全量深拷贝在群多、消息密的时候是纯浪费。
+// since 传 0 就是全量；返回的 next 交给下次调用。
+//
+// 注意：这里只保证「有变化的房间整体返回」，不做单条增量——
+// 房间内消息是按时间追加的，整体返回比维护偏移量更不容易出错。
+func (l *Log) RoomsSince(since uint64) ([]Room, uint64) {
+	if l == nil {
+		return nil, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if since != 0 && since == l.rev {
+		return nil, l.rev
+	}
+	out := make([]Room, 0, len(l.order))
+	for _, id := range l.order {
+		r := l.rooms[id]
+		if since != 0 && r.rev <= since {
+			continue
+		}
+		lines := append([]Line(nil), r.Lines...)
+		out = append(out, Room{ID: id, Name: roomTitle(r), Kind: r.Kind, AgentID: r.AgentID, BotID: r.BotID, ReadOnly: r.ReadOnly, Messages: lines})
+	}
+	return out, l.rev
+}
+
+// bump 记一次变更。调用方必须已持锁。
+func (l *Log) bump(r *room) {
+	l.rev++
+	if r != nil {
+		r.rev = l.rev
+	}
+}
+
 func (l *Log) Rooms() []Room {
 	if l == nil {
 		return nil
@@ -630,7 +771,48 @@ func roomTitle(r *room) string {
 	return "飞书会话"
 }
 
+// logSaveDelay 是落盘合并窗口。飞书消息是突发来的，一秒好几条很常见；
+// 每条都整份重写会让磁盘和锁都忙起来，攒一小会儿再写毫无感知差异。
+const logSaveDelay = 500 * time.Millisecond
+
+// save 标脏并安排一次落盘。多次调用在窗口内只写一次。
 func (l *Log) save() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.dirty = true
+	if l.flushing {
+		l.mu.Unlock()
+		return
+	}
+	l.flushing = true
+	delay := l.saveAfter
+	if delay <= 0 {
+		delay = logSaveDelay
+	}
+	l.mu.Unlock()
+	time.AfterFunc(delay, l.Flush)
+}
+
+// Flush 立刻把攒着的改动写盘。进程退出、测试收尾都该调一次。
+func (l *Log) Flush() {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if !l.dirty {
+		l.flushing = false
+		l.mu.Unlock()
+		return
+	}
+	l.dirty = false
+	l.flushing = false
+	l.mu.Unlock()
+	l.writeNow()
+}
+
+func (l *Log) writeNow() {
 	l.mu.Lock()
 	path := l.path
 	rooms := make([]Room, 0, len(l.order))

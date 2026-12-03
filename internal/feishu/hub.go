@@ -19,6 +19,9 @@ type Hub struct {
 	sink  HistorySink
 	mu    sync.Mutex
 	bots  map[string]*Service
+	// inbound 是后挂的入站回调。TUI 要在构造完 Hub 之后才能拿到
+	// tea.Program，所以不能只靠 NewHub 时的 Hooks。
+	inbound func(Inbound)
 }
 
 // NewHub 构造一组飞书机器人。
@@ -32,6 +35,22 @@ func (h *Hub) SetLog(path string) {
 		return
 	}
 	h.log.SetPath(path)
+}
+
+// RoomsSince 只返回版本 since 之后有变化的房间，配合增量刷新用。
+func (h *Hub) RoomsSince(since uint64) ([]Room, uint64) {
+	if h == nil {
+		return nil, 0
+	}
+	return h.log.RoomsSince(since)
+}
+
+// Flush 把攒着的会话记录写盘。退出前调一次，别让防抖窗口里的消息丢掉。
+func (h *Hub) Flush() {
+	if h == nil {
+		return
+	}
+	h.log.Flush()
 }
 
 // SetHistorySink 挂上频道表桥接，并同步给已经建好的机器人连接。
@@ -48,6 +67,42 @@ func (h *Hub) SetHistorySink(s HistorySink) {
 	h.mu.Unlock()
 	for _, svc := range bots {
 		svc.SetHistorySink(s)
+	}
+}
+
+// SetInbound 挂上入站消息回调，并同步给已经建好的连接。
+// 终端的未读标记靠它；不挂时什么都不发生。
+func (h *Hub) SetInbound(fn func(Inbound)) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.inbound = fn
+	h.hooks.Inbound = fn
+	bots := make([]*Service, 0, len(h.bots))
+	for _, svc := range h.bots {
+		bots = append(bots, svc)
+	}
+	h.mu.Unlock()
+	for _, svc := range bots {
+		svc.SetInbound(fn)
+	}
+}
+
+// CloseLive 在进程退出前把还挂着停止按钮的卡片收成已中断。
+// 必须同步做完再退出。飞书上的卡片不会因为本进程没了自己变掉。
+func (h *Hub) CloseLive() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	bots := make([]*Service, 0, len(h.bots))
+	for _, svc := range h.bots {
+		bots = append(bots, svc)
+	}
+	h.mu.Unlock()
+	for _, svc := range bots {
+		svc.dropRun()
 	}
 }
 
@@ -205,6 +260,13 @@ func (h *Hub) BindRoom(chatID, agentID string) {
 func (h *Hub) StopRun(agentID string) {
 	for _, svc := range h.snapshot() {
 		svc.StopRun(agentID)
+	}
+}
+
+// NoteReasoning 把模型正在想的内容收成一句，写进对应机器人的卡片。
+func (h *Hub) NoteReasoning(data any) {
+	for _, svc := range h.snapshot() {
+		svc.NoteReasoning(data)
 	}
 }
 

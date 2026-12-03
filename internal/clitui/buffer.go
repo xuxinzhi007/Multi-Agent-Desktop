@@ -34,6 +34,28 @@ func (b *buffer) SetValue(text string) {
 	b.preferredCol = 0
 }
 
+func (b *buffer) Place(line, col int) {
+	if len(b.lines) == 0 {
+		b.lines = []string{""}
+	}
+	if line < 0 {
+		line = 0
+	}
+	if line >= len(b.lines) {
+		line = len(b.lines) - 1
+	}
+	runes := []rune(b.lines[line])
+	if col < 0 {
+		col = 0
+	}
+	if col > len(runes) {
+		col = len(runes)
+	}
+	b.cursorLine = line
+	b.cursorCol = col
+	b.preferredCol = col
+}
+
 func (b *buffer) Reset() {
 	b.lines = []string{""}
 	b.cursorLine = 0

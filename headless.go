@@ -39,6 +39,8 @@ func continueDesktop(headless bool, api *API) *mygo.Window {
 // 最常规的用法，不需要先"新建会话再选目录"。
 type cliArgs struct {
 	Headless bool
+	// Executor 是独立执行端：只听网关、管会话和飞书，不打开窗口，也不进终端。
+	Executor bool
 	Help     bool
 	AgentID  string
 	Dir      string
@@ -50,6 +52,8 @@ type cliArgs struct {
 	Model string
 	// OutputFormat 是一次性提问（-p / 无 TTY）的输出格式：text（默认）或 json。
 	OutputFormat string
+	// Permission 是一次性提问的审批档（--permission）：空 = 跟随会话默认。
+	Permission string
 }
 
 // parseCLI 结合可执行文件名解析参数：叫 mad / mad.exe 时默认就是 CLI 模式。
@@ -64,7 +68,7 @@ func parseCLI(argv0 string, args []string) cliArgs {
 // cliOnlyFlags 是只在 CLI 模式里有意义的参数。
 // 带了这些却没 -headless 时，旧行为是默默进桌面 GUI、挂在 runloop 上、
 // 四十秒没有任何输出——表现为「假死」，分不清是卡了还是没反应。
-var cliOnlyFlags = []string{"-p", "--prompt", "-agent", "--agent", "-resume", "--resume", "-o", "--output-format"}
+var cliOnlyFlags = []string{"-p", "--prompt", "-agent", "--agent", "-resume", "--resume", "-o", "--output-format", "-permission", "--permission"}
 
 // LooksLikeCLIInvocation 判断这组参数看起来是不是想跑 CLI，但漏了 -headless。
 func LooksLikeCLIInvocation(c cliArgs, args []string) (string, bool) {
@@ -94,6 +98,9 @@ func parseCLIArgs(args []string) cliArgs {
 		switch args[i] {
 		case "-headless", "--headless":
 			c.Headless = true
+		case "-executor", "--executor":
+			c.Executor = true
+			c.Headless = true
 		case "-agent", "--agent":
 			if i+1 < len(args) {
 				i++
@@ -121,6 +128,11 @@ func parseCLIArgs(args []string) cliArgs {
 				i++
 				c.OutputFormat = args[i]
 			}
+		case "-permission", "--permission":
+			if i+1 < len(args) {
+				i++
+				c.Permission = args[i]
+			}
 		case "--json":
 			c.OutputFormat = "json"
 		case "-h", "--help":
@@ -128,6 +140,8 @@ func parseCLIArgs(args []string) cliArgs {
 		default:
 			if strings.HasPrefix(args[i], "--output-format=") {
 				c.OutputFormat = strings.TrimPrefix(args[i], "--output-format=")
+			} else if strings.HasPrefix(args[i], "--permission=") {
+				c.Permission = strings.TrimPrefix(args[i], "--permission=")
 			} else if !strings.HasPrefix(args[i], "-") {
 				positional = append(positional, args[i])
 			}
@@ -207,6 +221,11 @@ type headlessIO struct {
 	// 收尾时如果它失败了，要说清楚「验证没过」而不是静默结束。
 	verifyFailed bool
 	verifyDetail string
+
+	// feishu 是本进程接上的飞书 Hub（可能为 nil），feishuOff 记没接上时的原因。
+	// TUI 靠它看消息；一次性 -p 不接。
+	feishu    feishuSource
+	feishuOff string
 }
 
 func (h *headlessIO) inputIsTTY() bool {
@@ -580,6 +599,9 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 	// -p：一次性提问，打印结果就退出，不进 TUI（对齐 claude -p / codex exec）。
 	// 没有 -p、也没有终端时，位置参数的任务同样按一次性处理。
 	oneShot := args.oneShot() || (args.taskText() != "" && !headlessTerminal(h))
+	if oneShot && cliRemote != nil {
+		return finishCLIResult(h, args, "", "", fmt.Errorf("执行端已在 %s，一次性提问不会在这边另跑。直接进终端界面", gatewayAddr()))
+	}
 	if oneShot {
 		if format, ferr := args.outputFormat(); ferr != nil {
 			return finishCLIResult(h, args, "", "", ferr)
@@ -594,6 +616,9 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 			return finishCLIResult(h, args, "", "", err)
 		}
 		if err := applyCLIModel(mgr, id, args.Model); err != nil {
+			return finishCLIResult(h, args, id, "", err)
+		}
+		if err := applyCLIPermission(mgr, id, args.Permission); err != nil {
 			return finishCLIResult(h, args, id, "", err)
 		}
 		waitCLIMCP(ctx, mgr)
@@ -615,6 +640,16 @@ func runHeadless(ctx context.Context, h *headlessIO, mgr *agent.Manager, args cl
 	}
 
 	if headlessTerminal(h) {
+		// 只在自己就是执行端时接飞书。接到别人的执行端时，飞书在那边。
+		if cliRemote == nil {
+			stopFeishu := startCLIFeishu(runtimeAPI, h)
+			defer stopFeishu()
+		} else {
+			if err := adoptRemoteSessions(ctx, mgr, cliRemote); err != nil && h != nil && h.errOut != nil {
+				fmt.Fprintf(h.errOut, "没能读到执行端的会话：%s\n", err.Error())
+			}
+			h.feishuOff = "飞书由正在运行的执行端接管"
+		}
 		return runTermUI(ctx, h, mgr, args.AgentID, cwd, args.Resume, args.taskText(), args.Model)
 	}
 	if err := ctx.Err(); err != nil {
@@ -703,7 +738,12 @@ func noteShutdown(step string) {
 
 func shutdownRuntime(api *API, mgr *agent.Manager, gw *gwhost.Host) {
 	if api != nil && api.bot != nil {
+		api.bot.CloseLive()
 		api.bot.Sync(nil)
+	}
+	if api != nil && api.feishuHold != nil {
+		api.feishuHold.Close()
+		api.feishuHold = nil
 	}
 	if planSvc != nil {
 		planSvc.Stop()
@@ -730,27 +770,27 @@ func shutdownRuntime(api *API, mgr *agent.Manager, gw *gwhost.Host) {
 }
 
 const cliUsage = `用法：
-  npm run cli                      在当前目录开始（已配置过模型即可直接交代任务）
-  npm run cli -- "任务"            位置参数是任务（不是目录）
-  npm run cli -- -p "问题"         只问一次，打完结果退出
-  npm run cli -- -p "问题" --output-format json
+  mad                              在当前目录开始（已配置过模型即可直接交代任务）
+  mad "任务"                       位置参数是任务（不是目录）
+  mad -p "问题"                    只问一次，打完结果退出
+  mad -p "问题" --output-format json
                                  只问一次，stdout 只打一条 JSON（适合脚本）
-  npm run cli -- -resume           接着当前目录最近的会话
-  npm run cli -- -agent <id>       指定会话
-  npm run cli -- -m <模型>         序号 / provider / provider/model
-  npm run cli -- -C <目录>         切到指定目录（默认是当前目录）
-  npm run cli -- -h                看这段
+  mad -resume                      接着当前目录最近的会话
+  mad -C <目录>                    切到指定目录（默认是当前目录）
+  mad version                      看版本。有更新时会写出 mad update
+  mad update                       换成 GitHub 上的最新版
+  mad -h                           看这段
 
 交互模式（有终端）：
-  Shift+Tab 或 /mode 切换审批档：ask → auto → full → readonly → plan
+  Shift+Tab 或 /mode 切换审批档：ask → auto → readonly
   进度、工具行、改动明细都打在 stderr；stdout 只留模型回答。
   长任务可以用 Esc 停当前这一轮，队列里没跑的会一并清掉。
 
 脚本模式（-p，没有交互终端）：
   写操作、bash 都需要审批，而无终端时审批一律按拒绝，不会偷偷放行。
   只读命令（ls / find / grep / git status / cat 等）自动放行。
-  要跑会改环境的命令，先把这个会话改成 auto 或 full：
-    npm run cli -- -p "任务" --permission full
+  要跑会改环境的命令，先把这个会话改成 auto：
+    mad -p "任务" --permission auto
   或把会话档位写进配置（会随会话保存）。
 
 退出码：
@@ -760,7 +800,7 @@ const cliUsage = `用法：
   3  被审批拒绝
   4  无交互终端且操作需要审批
 
-等价写法：go run . -headless …  或 multi-agent-desktop-app -headless …
+在仓库里开发：npm run cli（等价于 go run . -headless）。
 `
 
 // reportVerifyOutcome 在 verify 没过时说清楚。

@@ -1,6 +1,7 @@
 package builtin
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -197,10 +198,36 @@ func TestRepoMapRespectsLineBudget(t *testing.T) {
 	}
 	rm := &RepoMap{WorkDir: dir}
 	res := invoke(t, rm, `{"path":".","maxLines":40}`)
-	if res.Status != tool.StatusOK {
-		t.Fatalf("%s", res.Content)
+	if !strings.Contains(res.Content, "完整：否") {
+		t.Fatalf("超出行数预算应标明没列完：%s\n%s", res.Status, res.Content)
 	}
-	if lines := strings.Count(res.Content, "\n"); lines > 40 {
-		t.Fatalf("输出 %d 行，超过预算 40：\n%s", lines, res.Content)
+	body := res.Content
+	if i := strings.Index(body, "范围："); i >= 0 {
+		body = body[:i]
+	}
+	if lines := strings.Count(strings.TrimRight(body, "\n"), "\n") + 1; lines > 40 {
+		t.Fatalf("正文 %d 行，超过预算 40：\n%s", lines, res.Content)
+	}
+}
+
+// 每个文件只列前 12 个声明时，页脚不能写完整：是。
+func TestRepoMapSymbolCapIsNotComplete(t *testing.T) {
+	dir := t.TempDir()
+	var b strings.Builder
+	b.WriteString("package p\n\n")
+	for i := 0; i < 30; i++ {
+		fmt.Fprintf(&b, "func F%02d() {}\n", i)
+	}
+	writeFile(t, dir, "big.go", b.String())
+
+	res := invoke(t, &RepoMap{WorkDir: dir}, `{"path":"."}`)
+	if strings.Contains(res.Content, "完整：是") {
+		t.Fatalf("截掉声明后不能报完整：\n%s", res.Content)
+	}
+	if !strings.Contains(res.Content, "完整：否") || !strings.Contains(res.Content, "未列出") {
+		t.Fatalf("应写明还有声明没列：\n%s", res.Content)
+	}
+	if strings.Contains(res.Content, "cursor=") {
+		t.Fatalf("被每文件上限截掉的声明不能靠 cursor 续上：\n%s", res.Content)
 	}
 }

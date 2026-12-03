@@ -30,35 +30,34 @@ export type RoundMsg = {
 
 export type FoldedRound<T> = { item: T; sources: T[] }
 
-/** 工具回合的正文是过程句，不进对话。思考并到下一条真正的回复上。 */
+/** 有正文的助手消息各自留在对话里。没有正文的工具回合只把思考并到下一句上。 */
 export function foldAssistantTranscript<T extends RoundMsg>(messages: T[]): FoldedRound<T>[] {
   const out: FoldedRound<T>[] = []
-  let sources: T[] = []
+  let pending: T[] = []
   let reasons: string[] = []
 
-  const emitFold = () => {
-    if (sources.length === 0) return
+  const flushPending = () => {
+    if (pending.length === 0) return
     out.push({
       item: { role: 'assistant', content: '', reasoning: reasons.join('\n\n') } as T,
-      sources: sources.slice(),
+      sources: pending.slice(),
     })
-    sources = []
+    pending = []
     reasons = []
   }
 
   for (const m of messages) {
     if (m.role === 'system') {
       const text = m.content || ''
-      if (text.startsWith('运行错误：') || text.startsWith('插话：')) {
-        emitFold()
+      if (text.startsWith('运行错误：') || text.startsWith('插话：') || text.startsWith('上下文：')) {
+        flushPending()
         out.push({ item: m, sources: [m] })
       }
       continue
     }
     if (m.role === 'tool') continue
-    const fold = m.role === 'assistant' && ((m.toolCalls?.length ?? 0) > 0 || !(m.content || '').trim())
-    if (fold) {
-      sources.push(m)
+    if (m.role === 'assistant' && !(m.content || '').trim()) {
+      pending.push(m)
       if (m.reasoning) reasons.push(m.reasoning)
       continue
     }
@@ -66,15 +65,15 @@ export function foldAssistantTranscript<T extends RoundMsg>(messages: T[]): Fold
       const parts = reasons.filter((r) => r && !(m.reasoning || '').includes(r))
       if (m.reasoning) parts.push(m.reasoning)
       const reasoning = parts.join('\n\n')
-      out.push({ item: reasoning ? { ...m, reasoning } : m, sources: [...sources, m] })
-      sources = []
+      out.push({ item: reasoning ? { ...m, reasoning } : m, sources: [...pending, m] })
+      pending = []
       reasons = []
       continue
     }
-    emitFold()
+    flushPending()
     out.push({ item: m, sources: [m] })
   }
-  emitFold()
+  flushPending()
   return out
 }
 

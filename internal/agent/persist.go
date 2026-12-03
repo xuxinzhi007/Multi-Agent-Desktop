@@ -57,6 +57,18 @@ func (m *Manager) closeSQLStore() {
 	}
 }
 
+// CloseStore 关掉当前的会话库句柄，不再写盘，也不改 store 路径。
+//
+// 用途是有人要拿掉 / 删掉数据库所在目录时先松手：Windows 上开着 WAL 的
+// sqlite 文件不能被删，不放句柄就只会看到「The process cannot access the file」。
+// 正常退出走 Shutdown，它会顺手把内容刷完。
+func (m *Manager) CloseStore() {
+	m.waitSaves()
+	m.saveMu.Lock()
+	m.closeSQLStore()
+	m.saveMu.Unlock()
+}
+
 // Save 把所有 agent 序列化到磁盘。
 //
 // 同步语义：返回时，本次调用之前触发的所有异步落盘（goSave）都已落定，
@@ -220,6 +232,25 @@ func (m *Manager) Load() error {
 	return nil
 }
 
+// RefreshFromStore 把别的进程（如另一个终端的 CLI）新建并已落盘的会话
+// 补进本进程的内存名单。Load 本身幂等：已在内存的 ID 不动，只补新的。
+// 桌面与 CLI 共用 sessions.db，但各自内存名单独立——不刷新就看不见对方新建的会话。
+func (m *Manager) RefreshFromStore() int {
+	m.mu.RLock()
+	store := m.store
+	m.mu.RUnlock()
+	if store == "" {
+		return 0
+	}
+	before := len(m.List())
+	_ = m.Load()
+	after := len(m.List())
+	if after > before {
+		return after - before
+	}
+	return 0
+}
+
 // readPersisted 在已持有 saveMu 时读取当前生效的存档。
 func (m *Manager) readPersisted(store string) ([]*Agent, error) {
 	m.mu.RLock()
@@ -273,6 +304,8 @@ func hydratePersisted(saved *Agent) *Agent {
 		PermissionMode: saved.PermissionMode,
 		AllowedTools:   append([]string(nil), saved.AllowedTools...),
 		Proposal:       saved.Proposal,
+		Persona:        saved.Persona,
+		HistoryRev:     saved.HistoryRev,
 		CtxSummary:     saved.CtxSummary,
 		CtxCovered:     saved.CtxCovered,
 		queue:          make(chan PromptRequest, 32),

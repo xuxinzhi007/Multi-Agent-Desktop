@@ -55,7 +55,10 @@ func (a *Agent) executeSupervisor(m *Manager, runCtx context.Context, in turnInp
 	}
 
 	a.mu.Lock()
-	role := a.Role
+	role := a.Persona
+	if role == "" {
+		role = a.Role
+	}
 	parentTree := a.Worktree
 	parentRepo := a.WorktreeRepo
 	a.mu.Unlock()

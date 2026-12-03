@@ -182,6 +182,8 @@ function AgentLine({
         >
           <span
             style={{
+              flex: 1,
+              minWidth: 0,
               whiteSpace: 'nowrap',
               overflow: 'hidden',
               textOverflow: 'ellipsis',
@@ -202,7 +204,6 @@ function AgentLine({
               ⎇
             </span>
           )}
-          <RuntimeBadge agent={a} />
           <span
             className={`c-dot c-dot--${a.status} ${a.status === 'running' || a.status === 'queued' || a.status === 'blocked' ? 'blink' : ''}`}
             style={{ width: 5, height: 5 }}
@@ -210,13 +211,16 @@ function AgentLine({
         </div>
         <div
           style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            minWidth: 0,
             fontSize: 'var(--text-xs)',
             color: 'var(--text-disabled)',
-            whiteSpace: 'nowrap',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
           }}
         >
+          <RuntimeBadge agent={a} />
+          <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {a.busy
             ? `正在${a.busy}里回答`
             : a.status === 'blocked'
@@ -226,6 +230,7 @@ function AgentLine({
                 : a.status === 'queued'
                   ? `排队中 (${a.queueLen})`
                   : sessionLine(a)}
+          </span>
         </div>
       </div>
       <button
@@ -781,6 +786,12 @@ export default function Sidebar(p: Props) {
           label="计划"
           active={p.view === 'plan'}
           onClick={() => p.onViewChange('plan')}
+        />
+        <NavRow
+          icon="⌕"
+          label="检查"
+          active={p.view === 'inspect'}
+          onClick={() => p.onViewChange('inspect')}
         />
 
       </div>

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,16 @@ import (
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/llm"
 )
+
+func notesEditArgs() string {
+	body := "第一行\n旧的说明\n第三行\n"
+	sum := sha1.Sum([]byte(body))
+	b, _ := json.Marshal(map[string]string{
+		"path": "notes.txt", "oldText": "旧的说明", "newText": "新的说明",
+		"ifVersion": hex.EncodeToString(sum[:])[:12],
+	})
+	return string(b)
+}
 
 // editingModelServer 起一个假 OpenAI 端点：第一轮让模型调用一次 edit_file，
 // 拿到工具结果后第二轮只回一句话。用来把「真工具 → 真事件 → 终端界面」整条链跑一遍。
@@ -144,7 +156,7 @@ func TestCLIShowsDiffForDelegatedEdit(t *testing.T) {
 
 	baseURL := delegatingModelServer(t,
 		`{"mode":"write","tasks":[{"name":"改说明","task":"把 notes.txt 里的旧的说明改成新的说明"}]}`,
-		`{"path":"notes.txt","oldText":"旧的说明","newText":"新的说明"}`,
+		notesEditArgs(),
 	)
 	if err := mgr.SetAgentLLM(m.agentID, llm.Config{
 		Provider: "openai", BaseURL: baseURL, APIKey: "k", Model: "gpt-4o-mini",
@@ -220,7 +232,7 @@ func TestCLIShowsDiffForRealEditFileCall(t *testing.T) {
 	m.width, m.height = 100, 40
 	m.layout()
 
-	baseURL := editingModelServer(t, `{"path":"notes.txt","oldText":"旧的说明","newText":"新的说明"}`)
+	baseURL := editingModelServer(t, notesEditArgs())
 	if err := mgr.SetAgentLLM(m.agentID, llm.Config{
 		Provider: "openai", BaseURL: baseURL, APIKey: "k", Model: "gpt-4o-mini",
 	}); err != nil {

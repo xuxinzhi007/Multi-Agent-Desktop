@@ -2,6 +2,7 @@
 package clitui
 
 import (
+	"fmt"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -30,8 +31,8 @@ func NewEditor(width int, theme Theme) Editor {
 		buf:         newBuffer(),
 		focus:       true,
 		width:       width,
-		maxLines:    6,
-		placeholder: "输入消息，/ 查看指令，Alt+Enter 换行",
+		maxLines:    4,
+		placeholder: "写消息，/ 看指令。贴多了按 Esc 清掉",
 		prompt:      "❯ ",
 		contPrompt:  "· ",
 		histIdx:     -1,
@@ -171,7 +172,9 @@ func (m Editor) handleKey(msg tea.KeyMsg) (Editor, tea.Cmd) {
 		m.buf.DeleteToLineEnd()
 		return m, nil
 	case tea.KeyCtrlU:
-		m.buf.DeleteToLineStart()
+		m.buf.Reset()
+		m.histIdx = -1
+		m.draft = ""
 		return m, nil
 	case tea.KeyCtrlW:
 		m.buf.DeleteWordBack()
@@ -242,6 +245,42 @@ func (m Editor) Height() int {
 	return len(m.visibleLines()) + 2
 }
 
+// Click 把鼠标点进输入框。y 含上下边框，x 是整行坐标。
+func (m Editor) Click(x, y int) Editor {
+	if y <= 0 {
+		return m
+	}
+	disp, start, end := m.visibleWindow()
+	contentY := y - 1
+	shown := end - start
+	if contentY < 0 || contentY >= shown || start+contentY >= len(disp) {
+		return m
+	}
+	ln := disp[start+contentY]
+	prefix := m.contPrompt
+	if start+contentY == 0 {
+		prefix = m.prompt
+	}
+	col := x - 1 - displayWidth(prefix)
+	if col < 0 {
+		col = 0
+	}
+	runes := []rune(ln.text)
+	pos := 0
+	acc := 0
+	for i, r := range runes {
+		rw := runewidth.RuneWidth(r)
+		if acc+rw > col {
+			pos = i
+			break
+		}
+		acc += rw
+		pos = i + 1
+	}
+	m.buf.Place(ln.bufLine, ln.startCol+pos)
+	return m
+}
+
 func (m Editor) View() string {
 	w := m.width
 	if w < 10 {
@@ -284,28 +323,10 @@ func (m Editor) visibleLines() []string {
 	if text == "" {
 		return []string{" " + m.theme.Prompt.Render(m.prompt) + m.renderPlaceholder(availW-1)}
 	}
-	disp := m.buildDisplayLines(availW - 1)
-	maxVis := m.maxLines
-	if maxVis < 1 {
-		maxVis = 1
-	}
-	curIdx := m.cursorDisplayLine(disp)
-	start := 0
-	if len(disp) > maxVis {
-		start = curIdx - maxVis/2
-		if start < 0 {
-			start = 0
-		}
-		if start+maxVis > len(disp) {
-			start = len(disp) - maxVis
-		}
-	}
-	end := start + maxVis
-	if end > len(disp) {
-		end = len(disp)
-	}
+	disp, start, end := m.visibleWindow()
 	curBufLine, curBufCol := m.buf.CursorPos()
-	res := make([]string, 0, end-start)
+	curIdx := m.cursorDisplayLine(disp)
+	res := make([]string, 0, end-start+1)
 	for i := start; i < end; i++ {
 		prefix := m.contPrompt
 		if i == 0 {
@@ -317,7 +338,44 @@ func (m Editor) visibleLines() []string {
 		}
 		res = append(res, " "+m.theme.Prompt.Render(prefix)+ln)
 	}
+	if n := len(m.buf.lines); n > 1 {
+		hint := fmt.Sprintf("这段有 %d 行。按 Esc 清掉，点到哪一行就从哪改", n)
+		res = append(res, " "+m.theme.Muted.Render(hint))
+	}
 	return res
+}
+
+func (m Editor) visibleWindow() (disp []displayLine, start, end int) {
+	innerW := m.width - 2
+	if innerW < 6 {
+		innerW = 6
+	}
+	promptW := displayWidth(m.prompt)
+	availW := innerW - promptW - 1
+	if availW < 4 {
+		availW = 4
+	}
+	disp = m.buildDisplayLines(availW - 1)
+	maxVis := m.maxLines
+	if maxVis < 1 {
+		maxVis = 1
+	}
+	start = 0
+	if len(disp) > maxVis {
+		curIdx := m.cursorDisplayLine(disp)
+		start = curIdx - maxVis/2
+		if start < 0 {
+			start = 0
+		}
+		if start+maxVis > len(disp) {
+			start = len(disp) - maxVis
+		}
+	}
+	end = start + maxVis
+	if end > len(disp) {
+		end = len(disp)
+	}
+	return disp, start, end
 }
 
 func (m Editor) renderPlaceholder(availW int) string {

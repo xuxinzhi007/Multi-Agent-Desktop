@@ -11,8 +11,10 @@ import (
 //   2. 不带消息体（这条方法每 8 秒被调一次，不能把几百 KB 的历史一起拖过去）。
 func TestAgentStatesIsLightSnapshot(t *testing.T) {
 	api := newTestAPI(t)
-	for i := 0; i < 3; i++ {
-		api.CreateAgent(CreateAgentRequest{Name: "对账用", Role: "test"})
+	// 名字必须唯一（CreateAgent 现在会拒绝重名），三个会话用三个名字。
+	names := []string{"对账用甲", "对账用乙", "对账用丙"}
+	for _, n := range names {
+		api.CreateAgent(CreateAgentRequest{Name: n, Role: "test"})
 	}
 
 	states := api.AgentStates()

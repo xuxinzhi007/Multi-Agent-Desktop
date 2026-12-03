@@ -3,11 +3,13 @@ package main
 // cli_tui_submit.go 处理任务提交和运行中插入说明。
 
 import (
-	tea "github.com/charmbracelet/bubbletea"
-	"multi-agent-desktop/internal/agent"
-	"multi-agent-desktop/internal/clitui"
 	"strings"
 	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/clitui"
 )
 
 func (m *cliModel) submit(line string) (tea.Model, tea.Cmd) {
@@ -80,7 +82,7 @@ func (m *cliModel) submitPrompt(display, line string) (tea.Model, tea.Cmd) {
 	m.thinkIdx = -1
 	m.lastAssistantIdx = -1
 	m.lastErr = ""
-	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, done: true})
+	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, sent: promptText, done: true})
 	m.liveWorkAt = len(m.cells)
 	m.rebuildViewport(true)
 	m.layout()
@@ -88,6 +90,17 @@ func (m *cliModel) submitPrompt(display, line string) (tea.Model, tea.Cmd) {
 	id := m.agentID
 	mgr := m.mgr
 	ctx := m.ctx
+	if m.remote != nil {
+		// 图和字走同一条 RPC：图编成 ImageIn 塞进 PromptRequest.Images。
+		// 尺寸/格式不对时由执行端的 llm.Accept 报原文，不在终端自己编。
+		imgs := imageInputs(blocks)
+		return m, func() tea.Msg {
+			if err := m.remote.Prompt(ctx, id, promptText, imgs); err != nil {
+				return cliTurnDone{err: err}
+			}
+			return nil
+		}
+	}
 	return m, func() tea.Msg {
 		var err error
 		if len(blocks) > 0 {
@@ -116,9 +129,15 @@ func (m *cliModel) steerTurn(line string) (tea.Model, tea.Cmd) {
 	}
 	intent := agent.ClassifySteer(promptText)
 	stopNow := intent == agent.SteerStop || intent == agent.SteerStopAll
-	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, done: true, queued: !stopNow})
+	m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: userLabel, sent: promptText, done: true, queued: !stopNow})
 	m.rebuildViewport(true)
-	if err := m.mgr.Prompt(m.ctx, agent.PromptRequest{AgentID: m.agentID, Text: promptText, Blocks: blocks, Ctx: m.ctx}); err != nil {
+	var err error
+	if m.remote != nil {
+		err = m.remote.Prompt(m.ctx, m.agentID, promptText, imageInputs(blocks))
+	} else {
+		err = m.mgr.Prompt(m.ctx, agent.PromptRequest{AgentID: m.agentID, Text: promptText, Blocks: blocks, Ctx: m.ctx})
+	}
+	if err != nil {
 		m.pushError("没能插入这一轮：" + err.Error())
 	} else if stopNow {
 		m.finishLiveCells()

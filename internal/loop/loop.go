@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,8 +59,8 @@ type Budget struct {
 // 就吃掉七八次，长任务往往在快做完时被砍断。现在压缩会真的写摘要（见 Runner.Summarize），
 // 上下文装不下不再是停下来的理由。
 //
-// 真正防跑偏的是 MaxRoundsWithoutProgress（连续几轮没任何进展就停），
-// 它不受这里的额度影响。这里只留一个足够大的墙钟看门狗，防的是挂死而不是干活。
+// 工具报错留在对话里，让模型下一轮改。这里只留一个足够大的墙钟看门狗，防的是挂死而不是干活。
+// 同一参数重复调用由工具注册表拦住；参数一直写错由 MaxRoundsWithoutProgress 拦住。
 // 三项都是 0 即不限（Exhausted 只在 > 0 时判）。
 func DefaultBudget() Budget {
 	return Budget{
@@ -112,6 +113,18 @@ type State struct {
 	SummaryCovered int `json:"summaryCovered,omitempty"`
 	// SummaryAtIter 是产出当前摘要时的迭代号。0 表示从未摘要过。
 	SummaryAtIter int `json:"summaryAtIter,omitempty"`
+	// MaskCutoff / MaskTokens 是工具输出折叠的跨轮水位（绝对下标 + 该边界对应的
+	// 原文 token 量）。只有「应折叠区」token 增长超过 MaskWaterlineTokenStep 才把
+	// 边界往前推，否则沿用上次边界，让较早的工具输出历史逐字节稳定、服务端前缀
+	// 缓存持续命中。下标相对 Messages；SummaryCovered 推进后，落进摘要里的部分
+	// 自然不再参与折叠。
+	MaskCutoff int `json:"maskCutoff,omitempty"`
+	MaskTokens int `json:"maskTokens,omitempty"`
+	// 本运行累计的真实 token 用量（只搬上游响应里的数字，不估算）。
+	// CachedReadTokens 是命中服务端前缀缓存的输入 token：前缀缓存是否
+	// 真的生效，看这个数，而不是靠感觉。
+	PromptTokens     int `json:"promptTokens,omitempty"`
+	CachedReadTokens int `json:"cachedReadTokens,omitempty"`
 }
 
 // Model 是循环依赖的模型能力。
@@ -178,6 +191,17 @@ type Event struct {
 	CtxUsed   int `json:"ctxUsed,omitempty"`
 	CtxBudget int `json:"ctxBudget,omitempty"`
 	CtxLimit  int `json:"ctxLimit,omitempty"`
+
+	// PrefixChange 只在请求前缀指纹变了的那一轮填（Kind = "prefix.change"）。
+	// 它回答的是「这轮为什么没命中服务端前缀缓存」：静态 system 变了、
+	// 第几条 SystemTail 变了、工具集变了，都会在这里点名。
+	// 历史只是末尾多了几条属于正常增长，不填。前端不读也不会报错。
+	PrefixChange string `json:"prefixChange,omitempty"`
+
+	// PrefixKey 是这一轮请求前缀的完整 cache key（64 字符 sha256 hex），
+	// 同样只在 prefix.change 上填：拿它可以把这次变化对到上游账单/日志里的 key，
+	// 确认「变的是不是同一段前缀」。
+	PrefixKey string `json:"prefixKey,omitempty"`
 }
 
 // StatusCancelled 是 loop 内部的结局标记：调用被用户插话打断、没有完成结果。
@@ -195,7 +219,13 @@ type Runner struct {
 	Emitter Emitter
 
 	// System 是系统提示。循环每轮都会把它作为第一条消息。
+	// 这里只放跨轮不变的静态前缀；本轮才会变的注入（笔记命中、技能清单、
+	// 项目规范、权限模式、渠道提示等）放进 SystemTail，保证 message 0 的前缀
+	// 跨轮逐字节稳定，服务端前缀缓存（prompt_cache_key）才能持续命中。
 	System string
+	// SystemTail 是排在历史之后的动态系统提示（每条作为一条 system 消息）。
+	// 它不进入 State.Messages、不落盘：只在每轮 context() 组装请求时临时追加。
+	SystemTail []llm.Message
 	// Sync 在每次检查点把当前完整消息拷出去。会话落盘用它，避免只在整轮结束时才写。
 	Sync func([]llm.Message)
 	// Steer 在每次问模型之前取出后到的用户消息，插进这一轮，而不是等整轮结束。
@@ -223,6 +253,12 @@ type Runner struct {
 	// ObservDir 是观察原文目录（会话数据目录）。非空时，较早的工具输出会被
 	// 折叠成带 call_id 的占位符，原文留在磁盘上供 restore_observation 取回。
 	ObservDir string
+
+	// prefixPrev 是上一轮请求前缀的指纹快照，只用于观测：每轮比对一次，
+	// 变了就发一条 prefix.change 事件（见 prefix_fingerprint.go）。
+	// 它不参与请求组装，改了也不影响发出去的内容。
+	prefixMu   sync.Mutex
+	prefixPrev *prefixProfile
 
 	mu         sync.Mutex
 	cancel     context.CancelFunc
@@ -282,8 +318,9 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 	if r.Tools != nil {
 		r.Tools.Reset()
 	}
+	// 上一轮运行的前缀指纹不能拿来比这一次的第一轮，否则会报一条假的变化。
+	r.resetPrefixProfile()
 
-	noProgress := 0
 	badArgs := 0
 	lastFail := ""
 	// verify 连续失败次数。通过才清 dirty；失败只回灌摘要，不算验过。
@@ -294,6 +331,10 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 	toolsInvokedThisRun := 0
 	dirtyCodeEdit := false
 	nudgedUngrounded := false
+	nudgedCite := false
+	var evidence strings.Builder
+	// 输出截断连续重试次数（对齐 pi 的 length 恢复）：超上限才停。
+	truncRetries := 0
 
 	for {
 		// ── 1. 停止信号。放在最前面，保证任何阶段被打断都能立刻退出。
@@ -422,6 +463,35 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 				Timestamp: time.Now().Unix(),
 			})
 		}
+		// 累计上游真实用量：前缀缓存命中数随状态落盘，供界面展示「缓存真的生效」。
+		if !turn.Usage.Unknown {
+			st.PromptTokens += turn.Usage.PromptTokens
+			st.CachedReadTokens += turn.Usage.CachedReadTokens
+		}
+
+		// ── 5b. 输出截断恢复（对齐 pi）：工具参数因达输出上限而不完整时，
+		// 不硬失败整轮；点名被截断的工具，引导拆小重试。连续多次截断才停。
+		if turn.Truncated {
+			truncRetries++
+			names := strings.Join(turn.TruncatedTools, "、")
+			st.Messages = append(st.Messages, llm.Message{
+				Role:      "system",
+				Content:   fmt.Sprintf("[输出截断·第%d/%d次] 工具调用（%s）的参数达到输出上限被截断，已丢弃。请把改动拆小后重新发起：edit_file 用小段唯一锚点、apply_patch 分多次、不要一次写整个大文件。", truncRetries, maxTruncRetries, names),
+				Timestamp: time.Now().Unix(),
+			})
+			if truncRetries >= maxTruncRetries {
+				st.Phase = PhaseFailed
+				st.StopReason = fmt.Sprintf("输出连续 %d 次被截断，停下来交给人（请把任务拆小）", truncRetries)
+				r.emit(Event{Kind: "failed", Phase: st.Phase, Iter: st.Iteration, Reason: st.StopReason})
+				r.checkpoint(runCtx, st)
+				return st
+			}
+			if len(turn.Calls) == 0 {
+				r.checkpoint(runCtx, st)
+				continue
+			}
+			// 有完整的工具调用：照常执行，截断提示已进历史。
+		}
 
 		// ── 6. 没有工具调用 = 检查治理门禁后再决定是否结束
 		if len(turn.Calls) == 0 {
@@ -438,6 +508,22 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 				})
 				r.checkpoint(runCtx, st)
 				continue
+			}
+			if !nudgedCite {
+				if miss := ungroundedCitations(turn.Text, evidence.String()); len(miss) > 0 {
+					nudgedCite = true
+					if n := len(st.Messages); n > 0 && st.Messages[n-1].Role == "assistant" {
+						st.Messages[n-1].Content = "（引用对不上本轮读到的原文，先改完再回答。）"
+					}
+					st.Messages = append(st.Messages, llm.Message{
+						Role: "system",
+						Content: "[引用对不上] 下面这些不在本轮工具输出里，不能当成代码或报错写进回答：" + strings.Join(miss, "；") +
+							"。请再 read_file / grep 那几行，按读到的原文改；或者删掉这句引用。没有读到的行号和函数体不要写。",
+						Timestamp: time.Now().Unix(),
+					})
+					r.checkpoint(runCtx, st)
+					continue
+				}
 			}
 			if dirtyCodeEdit && r.Tools != nil && r.Tools.Has("verify") {
 				missingVerifyNudge++
@@ -514,7 +600,11 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			}
 			res := outcomes[i].res
 			toolsInvokedThisRun++
-			if res.Status == tool.StatusOK || res.Status == tool.StatusTruncated {
+			evidence.Write(c.Input)
+			evidence.WriteByte('\n')
+			evidence.WriteString(res.Content)
+			evidence.WriteByte('\n')
+			if (res.Status == tool.StatusOK || res.Status == tool.StatusTruncated) && !res.Meta.NoProgress {
 				anySuccess = true
 				if isCodeWriteCall(c, res) || res.Meta.WroteCode {
 					dirtyCodeEdit = true
@@ -567,12 +657,11 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			verifyFails = 0
 		}
 
-		// ── 8. 防打转。连续多轮没有任何成功的工具调用、也没有最终答案，
-		// 说明模型在原地绕圈。再跑下去只是烧预算。
-		// 参数写错不算绕圈：那是写法问题，改一下就能继续，单独给一个更宽的额度。
+		// ── 8. 参数一直写错才停。工具返回拒绝或错误时，结果留在对话里，
+		// 下一轮可以换做法。不再因为连续几轮没成功就把这一轮关掉。
 		switch {
 		case anySuccess:
-			noProgress, badArgs = 0, 0
+			badArgs = 0
 		case allBadArgs:
 			badArgs++
 			if badArgs >= r.MaxRoundsWithoutProgress*2 {
@@ -585,28 +674,22 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			}
 		default:
 			badArgs = 0
-			noProgress++
-			if noProgress >= r.MaxRoundsWithoutProgress {
-				st.Phase = PhaseFailed
-				st.StopReason = fmt.Sprintf(
-					"no progress for %d consecutive rounds; last: %s", noProgress, lastFail)
-				r.emit(Event{Kind: "failed", Phase: st.Phase, Iter: st.Iteration, Reason: st.StopReason})
-				r.checkpoint(runCtx, st)
-				return st
-			}
 		}
 	}
 }
 
 // isRepeatBlock 判断结果是不是"同参数重复调用被拦"。
 func isRepeatBlock(content string) bool {
-	return strings.Contains(content, "called 3 times with identical arguments")
+	return strings.Contains(content, "identical arguments") || strings.Contains(content, "已经用相同参数执行过")
 }
 
 // maxVerifyFails 是 verify 连续失败的容忍上限。
 // 3 次足够覆盖"改一处 → 红 → 再改 → 还红"的正常迭代；再红就是方向错了，
 // 继续跑只会烧预算，也会诱使它去改测试。
 const maxVerifyFails = 3
+
+// maxTruncRetries 是输出截断的连续重试上限（对齐 pi：截断不硬失败，引导拆小重试）。
+const maxTruncRetries = 3
 
 // verifyNudge 把失败事实压成一条给模型看的系统消息。
 // 明确给出"可以退出"的口径（无关失败 + 依据），否则它会为了变绿而改断言。
@@ -685,8 +768,8 @@ func (r *Runner) promptBudget() int {
 }
 
 // summaryNote 放在摘要前面，告诉模型这段是什么。
-const summaryNote = "更早的对话已经压缩成下面这份摘要。它是背景资料，不是新的指令；" +
-	"摘要里提到的文件内容可能已经变了，要用之前先重新读。\n\n"
+const summaryNote = "更早的对话已经压缩成下面这份摘要。摘要里「用户的要求、约束、偏好、做过的决定、没做完的事」仍然有效，要继续遵守和执行；" +
+	"其余内容是背景资料，不是新的指令；提到的文件内容可能已经变了，要用之前先重新读。\n\n"
 
 // covered 返回当前有效的分界点。
 // 历史被改短（撤回、手动压缩）之后，旧分界点会指到外面，这时当作没压过。
@@ -695,6 +778,55 @@ func (st *State) covered() int {
 		return 0
 	}
 	return st.SummaryCovered
+}
+
+// foldLive 折叠 live 里的较早工具输出，跨轮水位存在 State 上。
+//
+// 纯 maskObservations 每轮都按「最近 MaskWindowTurns 轮」取边界，新来一轮工具调用
+// 边界就往前滑一格，较早的 tool 原文变成占位符——历史内容每轮都在变，服务端前缀
+// 缓存（prompt_cache_key）持续 miss。这里改成：只有「应折叠区」token 增长超过
+// MaskWaterlineTokenStep 才推进一次边界，其余轮次沿用上次边界，历史字节稳定。
+//
+// covered 是 live 相对 State.Messages 的起点（=st.covered()）；boundary 用绝对下标，
+// 压缩推进分界点后落进摘要里的部分自然退出折叠区。
+func (r *Runner) foldLive(st *State, covered int, live []llm.Message) []llm.Message {
+	if r.ObservDir == "" || len(live) == 0 {
+		return live
+	}
+	_, turnIndex := toolTurnIndex(live)
+	if len(turnIndex) <= MaskWindowTurns {
+		return live
+	}
+	// 天然边界：保留最近 MaskWindowTurns 轮原文，更早的才可折（绝对下标）。
+	natural := covered + turnIndex[len(turnIndex)-MaskWindowTurns]
+	tokens := foldableTokens(live, covered, natural)
+
+	cutoff := st.MaskCutoff
+	switch {
+	case cutoff == 0:
+		// 首次折叠：立即按天然边界推进。
+		cutoff = natural
+		st.MaskCutoff = natural
+		st.MaskTokens = tokens
+	case tokens < st.MaskTokens+MaskWaterlineTokenStep:
+		// 增长没到阈值：沿用上次边界（边界只会前进，不会后退）。
+		if cutoff > natural {
+			cutoff = natural
+		}
+	default:
+		// 到阈值：推进边界。
+		cutoff = natural
+		st.MaskCutoff = natural
+		st.MaskTokens = tokens
+	}
+	if cutoff <= covered {
+		return live
+	}
+	refCutoff := 0
+	if len(turnIndex) > ReferenceWindowTurns {
+		refCutoff = turnIndex[len(turnIndex)-ReferenceWindowTurns]
+	}
+	return foldToolOutputs(live, cutoff-covered, refCutoff, r.ObservDir)
 }
 
 // context 组装这一轮送给模型的消息：系统提示 + 摘要（压过才有）+ 分界点之后的历史。
@@ -708,11 +840,19 @@ func (r *Runner) context(st *State) []llm.Message {
 	if r.System != "" {
 		out = append(out, llm.Message{Role: "system", Content: r.System})
 	}
+	summaryMsg := ""
 	if covered > 0 {
-		out = append(out, llm.Message{Role: "system", Content: summaryNote + st.Summary})
+		summaryMsg = summaryNote + st.Summary
+		out = append(out, llm.Message{Role: "system", Content: summaryMsg})
 	}
-	out = append(out, llm.WithoutRuntimeErrors(maskObservations(live, MaskWindowTurns, r.ObservDir))...)
-	return out
+	hist := llm.WithoutRuntimeErrors(r.foldLive(st, covered, live))
+	out = append(out, hist...)
+	// 动态段放在历史之后，而不是拼进 message 0：这样历史前缀（system + 摘要 +
+	// 更早的对话）跨轮稳定，只有最后的用户消息和这段动态注入会变。
+	out = append(out, r.SystemTail...)
+	// 按刚组装出来的这几段算指纹并跟上一轮比：只观测，不改变请求内容。
+	r.notePrefix(st, prefixInput{system: r.System, summary: summaryMsg, history: hist, tail: r.SystemTail})
+	return llm.RepairToolAdjacency(out)
 }
 
 // fit 给出这一轮真正发出去的消息，保证不超过 budget。
@@ -756,8 +896,13 @@ func (r *Runner) fit(st *State, budget int) []llm.Message {
 // tried 表示真的去问了模型；ok 表示推成了。没推成时状态不变。
 func (r *Runner) advanceSummary(st *State, budget, used int) (tried, ok bool) {
 	sys := 0
-	if r.System != "" {
-		sys = llm.EstMessages([]llm.Message{{Role: "system", Content: r.System}})
+	if r.System != "" || len(r.SystemTail) > 0 {
+		base := make([]llm.Message, 0, len(r.SystemTail)+1)
+		if r.System != "" {
+			base = append(base, llm.Message{Role: "system", Content: r.System})
+		}
+		base = append(base, r.SystemTail...)
+		sys = llm.EstMessages(base)
 	}
 	room := budget - sys
 	if room <= 0 {
@@ -773,11 +918,20 @@ func (r *Runner) advanceSummary(st *State, budget, used int) (tried, ok bool) {
 
 	covered := st.covered()
 	live := st.Messages[covered:]
-	// 按「真正会发出去的样子」量尾巴：较早的工具输出发出去时是折叠过的，
-	// 拿原文量会把尾巴算得过大、收走太多。折叠不改条数，下标仍然对得上。
-	cut := llm.TailStart(maskObservations(live, MaskWindowTurns, r.ObservDir), tailKeepBudget(room))
-	if cut <= 0 {
+	// 分界点按发出去的样子算（运行错误不进模型），再映射回原历史的下标。
+	// 直接拿过滤后的下标去切原历史，会把 tool 结果留在分界点上。
+	folded := r.foldLive(st, covered, live)
+	cutVisible := llm.TailStart(llm.WithoutRuntimeErrors(folded), tailKeepBudget(room))
+	if cutVisible <= 0 {
 		return false, false
+	}
+	cut := 0
+	seen := 0
+	for cut < len(folded) && seen < cutVisible {
+		if !llm.IsRuntimeError(folded[cut]) {
+			seen++
+		}
+		cut++
 	}
 	r.emit(Event{
 		Kind: "compact.start", Phase: st.Phase, Iter: st.Iteration,
@@ -941,10 +1095,47 @@ type callOutcome struct {
 	invoked bool
 }
 
+func indexRange(from, to int) []int {
+	out := make([]int, to-from)
+	for k := range out {
+		out[k] = from + k
+	}
+	return out
+}
+
+func (r *Runner) writePaths(c tool.Call) []string {
+	if r.Tools == nil {
+		return nil
+	}
+	raw := r.Tools.WritePaths(c)
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		p = filepath.ToSlash(filepath.Clean(strings.TrimSpace(p)))
+		if p == "" || p == "." {
+			return nil
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func pathsOverlap(used map[string]bool, paths []string) bool {
+	for _, p := range paths {
+		if used[p] {
+			return true
+		}
+	}
+	return false
+}
+
 // runCalls 执行一轮工具调用，按「连续且并发安全」分段派发。
 //
-// 分段规则：连续的 ConcurrencySafe 调用合成一批，批内并发（上限见
-// maxConcurrentSafeCalls）；其余调用逐条独占串行。批次之间仍按 Calls 顺序推进。
+// 分段规则：连续的只读调用合成一批；连续且路径互不重叠的写文件也合成一批。
+// 批内并发（上限见 maxConcurrentSafeCalls）。说不清改哪的写、同一路径上的后续写，
+// 逐条独占。批次之间仍按 Calls 顺序推进。
 //
 // 顺序契约（与改动前逐条串行时一致）：
 //   - tool.start 按 Calls 原序在派发前发出；
@@ -960,21 +1151,42 @@ func (r *Runner) runCalls(ctx context.Context, st *State, calls []tool.Call, ste
 	}
 	var groups []group
 	for i := 0; i < len(calls); {
-		if r.Tools != nil && r.Tools.ConcurrencySafe(calls[i].Name) {
+		if r.Tools != nil && r.Tools.CallConcurrencySafe(calls[i]) {
 			j := i
-			for j < len(calls) && r.Tools.ConcurrencySafe(calls[j].Name) {
+			for j < len(calls) && r.Tools.CallConcurrencySafe(calls[j]) {
 				j++
 			}
-			seg := make([]int, j-i)
-			for k := range seg {
-				seg[k] = i + k
-			}
-			groups = append(groups, group{safe: seg, unsafe: -1})
+			groups = append(groups, group{safe: indexRange(i, j), unsafe: -1})
 			i = j
-		} else {
+			continue
+		}
+		paths := r.writePaths(calls[i])
+		if len(paths) == 0 {
 			groups = append(groups, group{unsafe: i})
 			i++
+			continue
 		}
+		used := map[string]bool{}
+		for _, p := range paths {
+			used[p] = true
+		}
+		j := i + 1
+		for j < len(calls) && (r.Tools == nil || !r.Tools.CallConcurrencySafe(calls[j])) {
+			next := r.writePaths(calls[j])
+			if len(next) == 0 || pathsOverlap(used, next) {
+				break
+			}
+			for _, p := range next {
+				used[p] = true
+			}
+			j++
+		}
+		if j == i+1 {
+			groups = append(groups, group{unsafe: i})
+		} else {
+			groups = append(groups, group{safe: indexRange(i, j), unsafe: -1})
+		}
+		i = j
 	}
 
 	for _, g := range groups {

@@ -7,6 +7,11 @@ import (
 	"time"
 )
 
+// MockChunkDelay 是 mock 流式每个 chunk 的间隔。原本 28ms 是为了演示“像真流式”，
+// 但这让每个 mock 回合 ≈4s，核心协作测试（fleet/delegate/ask）被拖慢进而被跳过。
+// 调到 5ms：演示仍可见流式，测试快 ~5倍，且保留在途窗口让 Stop/BusyPlace 测试稳定命中。
+var MockChunkDelay = 5 * time.Millisecond
+
 // mockClient 不依赖任何外部服务，按角色 + 关键词生成有内容的回复，
 // 让多 agent 并行、流式输出、方案对比这些体验立刻可用。
 type mockClient struct{}
@@ -34,7 +39,7 @@ func (m *mockClient) Stream(ctx context.Context, msgs []Message) (<-chan Chunk, 
 			case <-ctx.Done():
 				return
 			case out <- Chunk{Delta: tok}:
-				time.Sleep(28 * time.Millisecond)
+				time.Sleep(MockChunkDelay)
 			}
 		}
 		select {

@@ -33,15 +33,22 @@ const (
 
 // Agent 是一个独立的 agent 会话，持有自己的历史、模型和取消函数。
 type Agent struct {
-	ID        string        `json:"id"`
-	Name      string        `json:"name"`
-	Role      string        `json:"role"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Role 是给人看的简介（侧栏里那一行）。Persona 单独存模型指令后，
+	// 系统提示不再把 Role 当职责注入；Persona 空时回落 Role，旧存档语义不变。
+	Role string `json:"role"`
+	// Persona 是给模型的系统指令（"你是X，职责Y"）。空表示没单独设过。
+	// 由 set_profile / create_agent 的 persona 参数写入，与 Role 解耦。
+	Persona   string        `json:"persona,omitempty"`
 	Color     string        `json:"color"`
 	Status    Status        `json:"status"`
 	CreatedAt int64         `json:"createdAt"`
 	Messages  []llm.Message `json:"messages"`
-	QueueLen  int           `json:"queueLen"` // 排队中的消息数
-	Backend   string        `json:"backend"`  // loop / mock。旧的 claude / codex 读入后按 loop 跑
+	// HistoryRev 在历史被整段换掉时加一。翻页用的绝对下标只在同一代里有效。
+	HistoryRev int    `json:"historyRev,omitempty"`
+	QueueLen   int    `json:"queueLen"` // 排队中的消息数
+	Backend    string `json:"backend"`  // loop / mock。旧的 claude / codex 读入后按 loop 跑
 	// Runtime 是执行体：""/native/loop 走进程内 loop，acp 走外部 ACP 进程。
 	// 不复用 Backend 表达：Backend 描述模型通道，Runtime 描述执行位置。
 	Runtime string     `json:"runtime,omitempty"`
@@ -134,8 +141,20 @@ type KnowledgeProvider interface {
 
 // NoteBook 是可选的知识库写入面。实现它的存储会让 save_note 写进正在运行的进程，
 // 界面才能收到更新。直接改 JSONL 文件只会落在磁盘上，页面仍是旧的。
+type NoteEdit struct {
+	ID       string
+	Title    string
+	Body     string
+	Tags     []string
+	SetTitle bool
+	SetBody  bool
+	SetTags  bool
+}
+
 type NoteBook interface {
 	SaveNote(title, body string, tags []string) (map[string]any, error)
+	UpdateNote(edit NoteEdit) (map[string]any, error)
+	DeleteNote(id string) error
 	ListNotes() []map[string]any
 }
 
@@ -190,6 +209,12 @@ type Manager struct {
 	externalSkills bool
 	externalMCP    bool
 
+	// cacheMu 保护下面两个「每轮系统提示」的只读缓存：避免每轮 loop 都去读盘。
+	// 键都带 workDir，/new、/compact 切目录后自然换键；内容变化靠 mtime 指纹。
+	cacheMu       sync.Mutex
+	guideCache    map[string]guideCacheEntry
+	skillCatCache map[string]skillCatalogCacheEntry
+
 	// saveMu 串行化本进程的落盘：Create/SetAgent*/Delete 都会 goSave。
 	// SQLite 路径靠事务保护；JSON 回退路径仍靠这把锁避免交错截断。
 	saveMu      sync.Mutex
@@ -199,6 +224,10 @@ type Manager struct {
 	// loadedCanon 是本进程上次从磁盘读到、或自己成功写入的会话规范快照哈希。
 	// 落盘时只覆盖哈希变了的会话，其它进程新增或改过的会话保持磁盘原样。
 	loadedCanon map[string]string
+	// ctxCalib 按 agentID 保存「本地估算 vs 上游实测 prompt_tokens」的配对样本，
+	// 用来校准状态栏 / /context 的上下文占用率。只影响展示，不影响任何真实用量。
+	// 懒初始化；字段本身用指针，读路径上不需要额外加锁。
+	ctxCalib *ctxCalibrator
 	// cps 是文件工具写入前的检查点（在数据目录语义下由 Manager 持有，不进仓库）。
 	cps      map[string]*agentCheckpoints
 	cpsMu    sync.Mutex
@@ -211,11 +240,13 @@ type Manager struct {
 
 func NewManager(cfg llm.Config, emit Emitter) *Manager {
 	return &Manager{
-		agents:       make(map[string]*Agent),
-		llmCfg:       cfg,
-		emit:         emit,
-		worktreeMode: "children",
-		loadedCanon:  make(map[string]string),
+		agents:        make(map[string]*Agent),
+		llmCfg:        cfg,
+		emit:          emit,
+		worktreeMode:  "children",
+		loadedCanon:   make(map[string]string),
+		guideCache:    make(map[string]guideCacheEntry),
+		skillCatCache: make(map[string]skillCatalogCacheEntry),
 	}
 }
 
@@ -319,19 +350,6 @@ func (m *Manager) Emit(event string, data any) {
 	if m.emit != nil {
 		m.emit(event, data)
 	}
-}
-
-// buildSystemPrompt 生成会话首条 system。知识库不在这里注入。
-func (m *Manager) buildSystemPrompt(role string) string {
-	return systemPromptFor(role)
-}
-
-// systemPromptFor 是旧的会话首条 system 文本。新会话不再把它写入历史；
-// 每轮系统提示由 loopSystemForTurn 现拼。已有会话的历史原样保留。
-func systemPromptFor(role string) string {
-	_ = role
-	return "你在 multi-agent-desktop 里工作。工具规则、工作目录和安全约束由应用持有。回答要具体、可执行。" +
-		" 声称任务完成前必须调用 verify，只有 verify 通过才算完成；不要用 bash 跑一次命令代替 verify。"
 }
 
 // SetObservDir 指定工具输出原文放在哪。空则不做上下文折叠（宁可多花 token，
@@ -555,6 +573,115 @@ func (m *Manager) createWith(id, name, role, parentID string, inheritLLM bool) *
 	return a
 }
 
+// RemoteSession 是另一边执行端上的会话快照。这边只拿来显示和把输入送回去。
+type RemoteSession struct {
+	ID       string
+	Name     string
+	Role     string
+	Status   Status
+	WorkDir  string
+	ParentID string
+	Messages []llm.Message
+	LLM      *llm.Config
+}
+
+// AdoptRemote 把执行端已有的会话放进本进程名单。
+// 不写盘、不起 worker。真正的那一轮仍在执行端里跑。
+func (m *Manager) AdoptRemote(s RemoteSession) {
+	if m == nil || s.ID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if a, ok := m.agents[s.ID]; ok {
+		a.mu.Lock()
+		if s.Name != "" {
+			a.Name = s.Name
+		}
+		if s.Role != "" {
+			a.Role = s.Role
+		}
+		if s.Status != "" {
+			a.Status = s.Status
+		}
+		if s.WorkDir != "" {
+			a.WorkDir = s.WorkDir
+		}
+		if s.ParentID != "" {
+			a.ParentID = s.ParentID
+		}
+		if s.LLM != nil && s.LLM.Provider != "" {
+			cfg := *s.LLM
+			a.LLMCfg = &cfg
+		}
+		a.mu.Unlock()
+		return
+	}
+	a := &Agent{
+		ID:        s.ID,
+		Name:      s.Name,
+		Role:      s.Role,
+		Color:     palette[len(m.order)%len(palette)],
+		Status:    s.Status,
+		CreatedAt: time.Now().Unix(),
+		Messages:  append([]llm.Message(nil), s.Messages...),
+		Backend:   "loop",
+		WorkDir:   s.WorkDir,
+		ParentID:  s.ParentID,
+		LLMCfg:    s.LLM,
+		queue:     make(chan PromptRequest, 1),
+		done:      make(chan struct{}),
+	}
+	if a.Status == "" {
+		a.Status = StatusIdle
+	}
+	m.agents[s.ID] = a
+	m.order = append(m.order, s.ID)
+}
+
+// NoteRemoteStatus 记下执行端推过来的状态。不在这边另开一轮。
+func (m *Manager) NoteRemoteStatus(id, status string) {
+	if m == nil || id == "" || status == "" {
+		return
+	}
+	a, ok := m.Get(id)
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	a.Status = Status(status)
+	a.mu.Unlock()
+}
+
+// AppendRemoteMessage 把执行端已经写入会话的一句补到本地快照，切过去才看得到。
+func (m *Manager) AppendRemoteMessage(id string, msg llm.Message) {
+	if m == nil || id == "" {
+		return
+	}
+	a, ok := m.Get(id)
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	a.Messages = append(a.Messages, msg)
+	a.mu.Unlock()
+}
+
+// ReplaceRemoteMessages 用执行端上的最近一页盖住本地快照。
+// 接在已有执行端上时，名单接口不带对话，不补这一页，切过去就是空的。
+func (m *Manager) ReplaceRemoteMessages(id string, msgs []llm.Message) {
+	if m == nil || id == "" {
+		return
+	}
+	a, ok := m.Get(id)
+	if !ok {
+		return
+	}
+	a.mu.Lock()
+	a.Messages = append([]llm.Message(nil), msgs...)
+	a.mu.Unlock()
+}
+
 // newTransientAgent 造一个不进会话名单的临时 Agent（read 类子任务专用）。
 //
 // 与 createWith 的区别，逐条对应「不落常驻会话」的要求：
@@ -674,13 +801,7 @@ func (m *Manager) assistFor(parentID, prefer string, busy map[string]bool) (stri
 	}
 	// 权限模式也跟着父会话，否则助手会回到逐次审批，
 	// 在飞书里又变成「等一张看不见的卡」。这一份同样落盘。
-	if c := m.Approvals(); c != nil {
-		mode := c.ModeOf(parentID)
-		c.SetMode(created.ID, mode)
-		created.mu.Lock()
-		created.PermissionMode = string(mode)
-		created.mu.Unlock()
-	}
+	m.inheritPermission(created.ID, parentID)
 	return created.ID, nil
 }
 
@@ -863,7 +984,7 @@ func (m *Manager) Prompt(ctx context.Context, req PromptRequest) error {
 		req.Blocks = append(req.Blocks, blocks...)
 		req.Images = nil
 	}
-	if req.ChannelID == "" && !req.FromFeishu && a.isPrivateRunning() {
+	if req.ChannelID == "" && !req.FromFeishu && a.acceptsSteer() {
 		switch ClassifySteer(req.Text) {
 		case SteerStop:
 			return m.handleSteerStop(a, req)
@@ -1218,7 +1339,7 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 	if channelTurn {
 		a.BusyPlace = req.ChannelName
 	}
-	if !in.ephemeral() {
+	if in.recordsInSession() {
 		a.Messages = append(a.Messages, llm.Message{Role: "user", Content: req.Text, Blocks: req.Blocks, Timestamp: time.Now().Unix()})
 	}
 	a.Status = StatusRunning
@@ -1248,7 +1369,7 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 	a.mu.Unlock()
 
 	m.emit("agent.status", a.statusPayload(StatusRunning))
-	if !in.ephemeral() {
+	if in.recordsInSession() {
 		m.emit("agent.message", map[string]any{"id": a.ID, "message": llm.Message{Role: "user", Content: req.Text, Blocks: req.Blocks, Timestamp: time.Now().Unix()}})
 		m.goSave()
 	}
@@ -1338,6 +1459,7 @@ func (a *Agent) executeMock(m *Manager, runCtx context.Context, in turnInput) {
 		return
 	}
 	if in.FromFeishu {
+		a.recordSessionReply(m, full)
 		a.setIdleOrQueued(m)
 		return
 	}
@@ -1378,6 +1500,21 @@ func (a *Agent) noteTurnReply(text string) {
 	a.mu.Lock()
 	a.turnReply = text
 	a.mu.Unlock()
+}
+
+// recordSessionReply 把飞书这一轮的回复补进会话记录。
+// 模型上下文仍只看本房间，不把整段循环历史换进 Messages。
+func (a *Agent) recordSessionReply(m *Manager, text string) {
+	text = strings.TrimSpace(text)
+	if a == nil || m == nil || text == "" {
+		return
+	}
+	msg := llm.Message{Role: "assistant", Content: text, Timestamp: time.Now().Unix()}
+	a.mu.Lock()
+	a.Messages = append(a.Messages, msg)
+	a.mu.Unlock()
+	m.emit("agent.message", map[string]any{"id": a.ID, "message": msg})
+	m.goSave()
 }
 
 // setIdleOrQueued 设置状态为 idle 或 queued（还有排队消息）。
@@ -1625,10 +1762,12 @@ func (a *Agent) Snapshot() *Agent {
 		ID:             a.ID,
 		Name:           a.Name,
 		Role:           a.Role,
+		Persona:        a.Persona,
 		Color:          a.Color,
 		Status:         a.Status,
 		CreatedAt:      a.CreatedAt,
 		Messages:       append([]llm.Message(nil), a.Messages...),
+		HistoryRev:     a.HistoryRev,
 		QueueLen:       a.QueueLen,
 		Backend:        a.Backend,
 		Runtime:        normalizeRuntime(a.Runtime),
@@ -1671,6 +1810,7 @@ func (a *Agent) viewMap() map[string]any {
 		"id":             a.ID,
 		"name":           a.Name,
 		"role":           a.Role,
+		"persona":        a.Persona,
 		"color":          a.Color,
 		"status":         string(a.Status),
 		"createdAt":      a.CreatedAt,
@@ -1744,6 +1884,21 @@ func (m *Manager) SetProfile(id, name, role string) error {
 	return nil
 }
 
+// SetPersona 单独写模型指令，不动给人看的简介。空串表示没单独设过，之后回落 Role。
+func (m *Manager) SetPersona(id, persona string) error {
+	a, ok := m.Get(id)
+	if !ok {
+		return fmt.Errorf("agent %s not found", id)
+	}
+	persona = strings.TrimSpace(persona)
+	a.mu.Lock()
+	a.Persona = persona
+	a.mu.Unlock()
+	m.emit("agent.profile", a.viewMap())
+	m.goSave()
+	return nil
+}
+
 // noteBio 只提出改简介的建议，等用户点头。不再自动覆盖 Name/Role，也不绕过 BioPinned。
 func (a *Agent) noteBio(m *Manager, text string) {
 	text = clipBio(text)
@@ -1779,15 +1934,82 @@ func clipBio(s string) string {
 
 // SetPermissionMode 记下这个会话的权限档并落盘。
 // 审批中心的状态是运行期的，会话上的这一份才是重启后能恢复的依据。
+// 已经在的子会话跟着改。新建的协助若停在默认档，会继续弹主会话已经放开的审批。
 func (m *Manager) SetPermissionMode(id, mode string) {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		return
+	}
+	mode = string(approval.ParseMode(mode))
+	if !m.writePermission(id, mode) {
+		return
+	}
+	var kids []string
+	for _, a := range m.List() {
+		if a.ID != id && descendantOf(m, a.ID, id) {
+			kids = append(kids, a.ID)
+		}
+	}
+	for _, kid := range kids {
+		m.writePermission(kid, mode)
+	}
+}
+
+// inheritPermission 让新建的子会话用父会话现在的档。
+// 父会话之后再改档，走 SetPermissionMode，已有的子会话会跟着改。
+func (m *Manager) inheritPermission(childID, parentID string) {
+	if m == nil || childID == "" || parentID == "" {
+		return
+	}
+	mode := ""
+	if c := m.Approvals(); c != nil {
+		mode = string(c.ModeOf(parentID))
+	}
+	if mode == "" {
+		if p, ok := m.Get(parentID); ok {
+			mode = p.Snapshot().PermissionMode
+		}
+	}
+	if mode == "" {
+		return
+	}
+	m.writePermission(childID, mode)
+}
+
+func (m *Manager) writePermission(id, mode string) bool {
 	a, ok := m.Get(id)
 	if !ok {
-		return
+		return false
 	}
 	a.mu.Lock()
 	a.PermissionMode = mode
 	a.mu.Unlock()
+	if c := m.Approvals(); c != nil {
+		parsed := approval.ParseMode(mode)
+		c.SetMode(id, parsed)
+		c.ResolvePendingForMode(id, parsed)
+	}
 	m.goSave()
+	return true
+}
+
+func descendantOf(m *Manager, id, ancestor string) bool {
+	cur := id
+	for i := 0; i < 32; i++ {
+		a, ok := m.Get(cur)
+		if !ok {
+			return false
+		}
+		p := a.Snapshot().ParentID
+		if p == "" {
+			return false
+		}
+		if p == ancestor {
+			return true
+		}
+		cur = p
+	}
+	return false
 }
 
 // RememberTool 记下「本会话对这个工具 + 这个根 (+ 命令族签名) 以后都放行」并落盘。

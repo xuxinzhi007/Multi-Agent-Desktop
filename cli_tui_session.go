@@ -28,15 +28,9 @@ func (m *cliModel) cmdNew(name string) string {
 	if err := applyCLIModel(m.mgr, a.ID, m.wantModel); err != nil {
 		return "会话建了，但模型没设上：" + err.Error()
 	}
-	m.busy = false
-	m.liveIdx = -1
-	m.thinkIdx = -1
-	m.lastAssistantIdx = -1
-	m.liveWorkAt = -1
-	m.tools = nil
-	m.approvals = m.approvals.Clear()
-	m.lastErr = ""
-	m.invalidateBannerCache()
+	// 视图必须真的切到新会话：清掉旧转录、同步状态、重排。
+	// 旧版只改了 m.agentID，界面还停在旧会话，用户以为新会话“丢了”。
+	m.switchToAgent(a)
 	return "新建会话 " + a.Snapshot().Name + "（" + shortPath(m.cwd) + "）  " + a.ID
 }
 
@@ -44,43 +38,37 @@ func (m *cliModel) cmdResume(arg string) string {
 	if m.mgr == nil {
 		return "没有会话内核"
 	}
-	list := cliSessionsInDir(m.mgr, m.cwd)
+	m.syncRemoteCatalog()
+	list := m.sessionsForSwitch()
 	if arg == "" {
 		if len(list) == 0 {
-			return "这个目录还没有会话。用 /new 新建，或先发一条任务。"
+			return "还没有会话。用 /new 新建，或先发一条任务。"
 		}
 		var b strings.Builder
-		b.WriteString("主会话（进入子会话用标签或 /agents）\n")
+		b.WriteString("会话\n")
 		for _, a := range list {
 			sn := a.Snapshot()
 			mark := " "
 			if sn.ID == m.agentID {
 				mark = "*"
 			}
+			name := sn.Name
+			if sn.ParentID != "" {
+				name = childTabPrefix + name
+			}
 			dir := shortPath(a.EffectiveWorkDir(m.mgr))
-			fmt.Fprintf(&b, "%s %-14s %-20s %-8s %s\n", mark, sn.Name, sn.ID, sn.Status, dir)
+			fmt.Fprintf(&b, "%s %-16s %-20s %-8s %s\n", mark, name, sn.ID, sn.Status, dir)
 		}
 		return strings.TrimRight(b.String(), "\n")
 	}
-	var target *agent.Agent
-	if a, ok := m.mgr.Get(arg); ok && a.Snapshot().ParentID == "" {
-		target = a
-	} else {
-		for _, a := range m.mgr.List() {
-			sn := a.Snapshot()
-			if sn.ParentID != "" {
-				continue
-			}
-			if sn.ID == arg || sn.Name == arg {
-				target = a
-				break
-			}
-		}
+	arg = strings.TrimSpace(arg)
+	if a, ok := m.mgr.Get(arg); ok {
+		return m.switchToAgent(a)
 	}
-	if target == nil {
-		return "没有这个会话：" + arg + "。进入子会话请用会话标签或 /agents <名字>。"
+	if a, err := m.mgr.FindByName(strings.TrimPrefix(arg, childTabPrefix)); err == nil {
+		return m.switchToAgent(a)
 	}
-	return m.switchToAgent(target)
+	return "没有这个会话：" + arg
 }
 
 func (m *cliModel) cmdSession() string {
@@ -165,7 +153,7 @@ func (m *cliModel) cmdModel(arg string) string {
 }
 
 func (m *cliModel) cmdStop() string {
-	if m.mgr == nil || m.agentID == "" {
+	if m.agentID == "" || (m.mgr == nil && m.remote == nil) {
 		return "还没有当前会话"
 	}
 	if m.compactCancel != nil {
@@ -174,7 +162,7 @@ func (m *cliModel) cmdStop() string {
 		m.compactCancel()
 		return "正在取消压缩，历史不会变。"
 	}
-	if !m.mgr.Stop(m.agentID) {
+	if !m.stopCurrent() {
 		return "没有正在跑的这一轮"
 	}
 	m.busy = false
@@ -332,11 +320,9 @@ func (m *cliModel) openModePicker() bool {
 		mode approval.Mode
 		hint string
 	}{
-		{approval.ModeAsk, "修改文件或执行命令前弹窗询问（推荐日常开发）"},
-		{approval.ModeAuto, "工作区内文件编辑自动放行，命令仍会询问"},
-		{approval.ModeFull, "全部放开：所有工具和命令都不再询问（危险）"},
+		{approval.ModeAsk, "修改文件或执行命令前弹窗询问"},
+		{approval.ModeAuto, "项目内的文件修改和命令直接执行；离开项目或 git push 仍要确认"},
 		{approval.ModeReadOnly, "纯只读分析，禁止任何文件修改或命令执行"},
-		{approval.ModePlan, "只阅读并给出计划，不写文件、不跑会改环境的命令"},
 	}
 	items := make([]clitui.PickerItem, 0, len(modes))
 	for _, it := range modes {
@@ -361,29 +347,62 @@ func (m *cliModel) openResumePicker() bool {
 	if m.mgr == nil {
 		return false
 	}
-	list := cliSessionsInDir(m.mgr, m.cwd)
+	m.syncRemoteCatalog()
+	list := m.sessionsForSwitch()
+	if len(list) == 0 {
+		return false
+	}
 	var items []clitui.PickerItem
 	for _, a := range list {
-		sn := a.Snapshot()
-		badge := ""
-		if sn.ID == m.agentID {
-			badge = "● 当前"
+		// 当前会话不进切换名单：选了也是原地不动，只会把数字键的第一格
+		// 占掉，按「1」想切到另一个会话时反而没反应。
+		if a.Snapshot().ID == m.agentID {
+			continue
 		}
-		dir := shortPath(a.EffectiveWorkDir(m.mgr))
-		items = append(items, clitui.PickerItem{
-			ID:      sn.ID,
-			Label:   sn.Name,
-			Badge:   badge,
-			Current: sn.ID == m.agentID,
-			Hint:    fmt.Sprintf("%s · %d 条消息", dir, len(sn.Messages)),
-		})
+		state := ""
+		if sessionBusy(a.Snapshot().Status) {
+			state = "正在跑"
+		}
+		items = append(items, m.sessionPickerItem(a, state))
 	}
 	if len(items) == 0 {
 		return false
 	}
 	m.suggest = m.suggest.Close()
-	m.picker = m.picker.Open("resume", "切换历史主对话", items)
+	m.picker = m.picker.Open("resume", "切换会话", items)
 	return true
+}
+
+func sessionBusy(st agent.Status) bool {
+	switch st {
+	case agent.StatusRunning, agent.StatusQueued, agent.StatusBlocked:
+		return true
+	}
+	return false
+}
+
+func (m *cliModel) sessionPickerItem(a *agent.Agent, state string) clitui.PickerItem {
+	sn := a.Snapshot()
+	badge := state
+	if sn.ID == m.agentID {
+		if badge != "" {
+			badge = "● " + badge
+		} else {
+			badge = "● 当前"
+		}
+	}
+	dir := shortPath(a.EffectiveWorkDir(m.mgr))
+	hint := fmt.Sprintf("%s · %d 条消息", dir, len(sn.Messages))
+	if state != "" {
+		hint = state + " · " + dir
+	}
+	return clitui.PickerItem{
+		ID:      sn.ID,
+		Label:   sn.Name,
+		Badge:   badge,
+		Current: sn.ID == m.agentID,
+		Hint:    hint,
+	}
 }
 
 func (m *cliModel) onPickerChosen(kind string, item clitui.PickerItem) {
@@ -417,7 +436,19 @@ func (m *cliModel) onPickerChosen(kind string, item clitui.PickerItem) {
 		m.pushSystem(m.cmdMode(item.ID))
 
 	case "resume":
+		if m.mgr != nil {
+			if a, ok := m.mgr.Get(item.ID); ok {
+				m.pushSystem(m.switchToAgent(a))
+				break
+			}
+		}
 		m.pushSystem(m.cmdResume(item.ID))
+	case "agents":
+		if m.mgr != nil {
+			if a, ok := m.mgr.Get(item.ID); ok {
+				m.pushSystem(m.switchToAgent(a))
+			}
+		}
 	case "undo":
 		m.pushSystem(m.cmdUndo(item.ID))
 	}
@@ -439,9 +470,19 @@ func (m *cliModel) switchToAgent(target *agent.Agent) string {
 		return "没有这个会话"
 	}
 	sn := target.Snapshot()
+	m.pullRemoteTranscript(sn.ID)
 	note := ""
 	orig := target.EffectiveWorkDir(m.mgr)
-	if orig != "" && !validDir(orig) {
+	busy := sessionBusy(sn.Status)
+	if busy {
+		if orig != "" && validDir(orig) {
+			m.cwd = orig
+			if m.mgr != nil {
+				m.mgr.SetWorkDir(orig)
+			}
+		}
+		note = "。这一轮还在跑，直接输入会并进当前这一轮"
+	} else if orig != "" && !validDir(orig) {
 		note = fmt.Sprintf("（原目录 %s 已不存在，回退到 %s）", orig, shortPath(m.cwd))
 		if m.cwd != "" {
 			_ = m.mgr.SetAgentWorkDir(sn.ID, m.cwd)
@@ -501,27 +542,103 @@ func (m *cliModel) sessionTabs() []sessionTab {
 	if m.mgr == nil {
 		return nil
 	}
-	mains := cliSessionsInDir(m.mgr, m.cwd)
 	root := m.conversationRootID()
 	var out []sessionTab
 	seen := map[string]bool{}
-	for _, a := range mains {
+	add := func(a *agent.Agent) {
+		if a == nil {
+			return
+		}
 		sn := a.Snapshot()
-		out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status)})
+		if sn.ID == "" || seen[sn.ID] {
+			return
+		}
 		seen[sn.ID] = true
-		if sn.ID == root {
-			for _, c := range childrenOf(m.mgr, sn.ID) {
-				cs := c.Snapshot()
-				out = append(out, sessionTab{ID: cs.ID, Name: cs.Name, Status: string(cs.Status), Child: true})
-				seen[cs.ID] = true
+		out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status), Child: sn.ParentID != ""})
+	}
+	if a, ok := m.mgr.Get(root); ok {
+		add(a)
+		for _, c := range childrenOf(m.mgr, root) {
+			add(c)
+		}
+	}
+	dir := m.cwd
+	if a, ok := m.mgr.Get(root); ok {
+		if d := a.EffectiveWorkDir(m.mgr); d != "" {
+			dir = d
+		}
+	}
+	for _, a := range cliSessionsInDir(m.mgr, dir) {
+		add(a)
+	}
+	for _, a := range m.mgr.List() {
+		if sessionBusy(a.Snapshot().Status) {
+			add(a)
+		}
+	}
+	if m.agentID != "" {
+		if a, ok := m.mgr.Get(m.agentID); ok {
+			add(a)
+		}
+	}
+	return out
+}
+
+// sessionsForSwitch 是切换名单：当前这一家、同一目录的主会话，然后才是别的目录。
+// 以前只列当前目录的主会话，别的目录和协助在命令行里等于没有。
+func (m *cliModel) sessionsForSwitch() []*agent.Agent {
+	if m.mgr == nil {
+		return nil
+	}
+	var out []*agent.Agent
+	seen := map[string]bool{}
+	add := func(a *agent.Agent) {
+		if a == nil {
+			return
+		}
+		sn := a.Snapshot()
+		if sn.ID == "" || seen[sn.ID] {
+			return
+		}
+		seen[sn.ID] = true
+		out = append(out, a)
+	}
+	root := m.conversationRootID()
+	if a, ok := m.mgr.Get(root); ok {
+		add(a)
+		for _, c := range childrenOf(m.mgr, root) {
+			add(c)
+		}
+	}
+	dir := m.cwd
+	if a, ok := m.mgr.Get(root); ok {
+		if d := a.EffectiveWorkDir(m.mgr); d != "" {
+			dir = d
+		}
+	}
+	for _, a := range cliSessionsInDir(m.mgr, dir) {
+		add(a)
+		for _, c := range childrenOf(m.mgr, a.Snapshot().ID) {
+			add(c)
+		}
+	}
+	var rest []*agent.Agent
+	for _, a := range m.mgr.List() {
+		sn := a.Snapshot()
+		if seen[sn.ID] {
+			continue
+		}
+		rest = append(rest, a)
+	}
+	for i := 0; i < len(rest); i++ {
+		for j := i + 1; j < len(rest); j++ {
+			if sessionActivity(rest[j]) > sessionActivity(rest[i]) {
+				rest[i], rest[j] = rest[j], rest[i]
 			}
 		}
 	}
-	if m.agentID != "" && !seen[m.agentID] {
-		if a, ok := m.mgr.Get(m.agentID); ok {
-			sn := a.Snapshot()
-			out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status), Child: sn.ParentID != ""})
-		}
+	for _, a := range rest {
+		add(a)
 	}
 	return out
 }
@@ -557,6 +674,38 @@ func (m *cliModel) sessionTabBarHeight() int {
 // 会把「data-workflow」读成「Ldata-workflow」。前面留空格，避免和下一个名字粘在一起。
 const childTabPrefix = "> "
 
+// tabLabel 是标签的纯文本（与渲染一致），供点击命中测试复用。
+func (m *cliModel) tabLabel(tab sessionTab) string {
+	label := strings.TrimSpace(tab.Name)
+	if label == "" {
+		label = tab.ID
+	}
+	if tab.Child {
+		label = childTabPrefix + label
+	}
+	switch tab.Status {
+	case string(agent.StatusRunning), string(agent.StatusQueued), string(agent.StatusBlocked):
+		label += "…"
+	}
+	if tab.ID == m.agentID {
+		label = "[" + label + "]"
+	}
+	return label
+}
+
+// tabAtX 按水平位置命中一个标签（标签间用两个空格分隔）。
+func (m *cliModel) tabAtX(x int) (sessionTab, bool) {
+	cx := 0
+	for _, tab := range m.sessionTabs() {
+		w := clitui.TextWidth(m.tabLabel(tab))
+		if x >= cx && x < cx+w {
+			return tab, true
+		}
+		cx += w + 2
+	}
+	return sessionTab{}, false
+}
+
 func (m *cliModel) sessionTabBar() string {
 	tabs := m.sessionTabs()
 	if len(tabs) == 0 || m.width <= 0 {
@@ -565,19 +714,8 @@ func (m *cliModel) sessionTabBar() string {
 	var styled []string
 	var plainParts []string
 	for _, tab := range tabs {
-		label := strings.TrimSpace(tab.Name)
-		if label == "" {
-			label = tab.ID
-		}
-		if tab.Child {
-			label = childTabPrefix + label
-		}
-		switch tab.Status {
-		case string(agent.StatusRunning), string(agent.StatusQueued), string(agent.StatusBlocked):
-			label += "…"
-		}
+		label := m.tabLabel(tab)
 		if tab.ID == m.agentID {
-			label = "[" + label + "]"
 			styled = append(styled, m.theme.Accent.Render(label))
 		} else {
 			styled = append(styled, m.theme.Muted.Render(label))
@@ -587,7 +725,7 @@ func (m *cliModel) sessionTabBar() string {
 	plain := strings.Join(plainParts, "  ")
 	hintPlain := ""
 	if len(tabs) > 1 {
-		hintPlain = "  Ctrl+PgUp/PgDn 切换"
+		hintPlain = "  Ctrl+G 面板·点击切换"
 	}
 	if clitui.TextWidth(plain+hintPlain) > m.width {
 		return fitWidth(plain, m.width)
@@ -644,6 +782,55 @@ func (m *cliModel) collaborationAgents() []*agent.Agent {
 		out = append(out, childrenOf(m.mgr, root)...)
 	}
 	return out
+}
+
+// openAgentsPicker 开一个可交互的子智能体面板：↑↓ 选择、Enter 进入、Esc 返回。
+// 取代“输 /agents <序号>”的命令式切换；每行带实时状态与正在做的事。
+func (m *cliModel) openAgentsPicker() bool {
+	list := m.collaborationAgents()
+	if len(list) == 0 {
+		return false
+	}
+	act := map[string]string{}
+	for _, c := range m.cells {
+		if c.kind != cellSubAgent {
+			continue
+		}
+		for _, it := range c.subAgents {
+			if it.Activity != "" {
+				act[it.ChildID] = it.Activity
+			}
+		}
+	}
+	var items []clitui.PickerItem
+	for _, a := range list {
+		sn := a.Snapshot()
+		badge := string(sn.Status)
+		if sn.ID == m.agentID {
+			badge = "● 当前"
+		}
+		hint := act[sn.ID]
+		if hint == "" {
+			hint = sn.LastTool
+		}
+		if hint == "" {
+			hint = sn.Role
+		}
+		label := sn.Name
+		if sn.ParentID != "" {
+			label = childTabPrefix + label
+		}
+		items = append(items, clitui.PickerItem{
+			ID:      sn.ID,
+			Label:   label,
+			Badge:   badge,
+			Current: sn.ID == m.agentID,
+			Hint:    hint,
+		})
+	}
+	m.suggest = m.suggest.Close()
+	m.picker = m.picker.Open("agents", "子智能体 · ↑↓ 选择 · Enter 进入 · Esc 返回", items)
+	return true
 }
 
 func (m *cliModel) findCollaborationAgent(arg string, list []*agent.Agent) *agent.Agent {

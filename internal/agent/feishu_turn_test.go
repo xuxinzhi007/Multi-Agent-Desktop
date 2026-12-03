@@ -48,14 +48,50 @@ func TestTurnHistoryFeishuKeepsPrivateAndFencesInput(t *testing.T) {
 		joined.WriteString(msg.Content + "\n")
 	}
 	got := joined.String()
-	for _, want := range []string{"私聊旧话题", `source="feishu"`, `trust="untrusted"`, "甲：先说", "请继续"} {
+	// 飞书回合不再拼编程会话历史：群 A、群 B、私聊共用 a.Messages 时，
+	// 在群里说的话会继承私聊聊过的东西，另一个群的上下文也会串进来。
+	// 房间记录（按 chatID 现算）本身就够用。
+	if strings.Contains(got, "私聊旧话题") {
+		t.Fatalf("飞书回合不该带编程会话历史（会说串房间）：\n%s", got)
+	}
+	for _, want := range []string{`source="feishu"`, `trust="untrusted"`, "甲：先说", "请继续"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("history missing %q:\n%s", want, got)
 		}
 	}
 }
 
-func TestFeishuTurnDoesNotPersistIntoSessionMessages(t *testing.T) {
+// 不同群的房间记录互相隔离：A 群的话不能出现在 B 群里。
+func TestFeishuRoomsAreIsolated(t *testing.T) {
+	prior := []llm.Message{{Role: "user", Content: "本地编程对话"}}
+
+	groupA := turnInput{FromFeishu: true, FeishuChatID: "oc_a",
+		Context: "来自飞书「A群」\n甲：A群的秘密", Text: "继续"}
+	groupB := turnInput{FromFeishu: true, FeishuChatID: "oc_b",
+		Context: "来自飞书「B群」\n乙：B群的事", Text: "继续"}
+
+	join := func(in turnInput) string {
+		var b strings.Builder
+		for _, m := range turnHistory(prior, in) {
+			b.WriteString(m.Content + "\n")
+		}
+		return b.String()
+	}
+
+	a, b := join(groupA), join(groupB)
+	if strings.Contains(b, "A群的秘密") {
+		t.Fatalf("B 群看到了 A 群的内容：\n%s", b)
+	}
+	if strings.Contains(a, "B群的事") {
+		t.Fatalf("A 群看到了 B 群的内容：\n%s", a)
+	}
+	if !strings.Contains(a, "A群的秘密") || !strings.Contains(b, "B群的事") {
+		t.Fatal("各自房间自己的记录必须保留")
+	}
+}
+
+func TestFeishuTurnLandsInSessionWithoutRoomDump(t *testing.T) {
+	skipSlow(t)
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	t.Cleanup(m.drainTest)
 	a := m.Create("a1", "甲", "")
@@ -81,12 +117,18 @@ func TestFeishuTurnDoesNotPersistIntoSessionMessages(t *testing.T) {
 	}
 
 	after := a.Snapshot().Messages
-	if len(after) != len(before) {
-		t.Fatalf("feishu turn wrote into Messages: before=%d after=%+v", len(before), after)
+	if len(after) != len(before)+2 {
+		t.Fatalf("飞书原话和回复应该进入会话：before=%d after=%+v", len(before), after)
+	}
+	if after[len(after)-2].Role != "user" || after[len(after)-2].Content != "飞书里请改配置" {
+		t.Fatalf("会话里应该是用户原话：%+v", after[len(after)-2])
+	}
+	if after[len(after)-1].Role != "assistant" || strings.TrimSpace(after[len(after)-1].Content) == "" {
+		t.Fatalf("会话里应该有回复：%+v", after[len(after)-1])
 	}
 	for _, msg := range after {
-		if strings.Contains(msg.Content, "飞书里请改配置") || strings.Contains(msg.Content, "值班群") || strings.Contains(msg.Content, "untrusted_context") {
-			t.Fatalf("feishu inbound leaked into coding transcript: %+v", msg)
+		if strings.Contains(msg.Content, "值班群") || strings.Contains(msg.Content, "untrusted_context") {
+			t.Fatalf("房间记录不该整段倒进会话：%+v", msg)
 		}
 	}
 }
@@ -148,9 +190,12 @@ func TestLocalTurnOmitsFeishuPromptWhenHubOn(t *testing.T) {
 			t.Fatalf("feishu room text injected as Role=system: %+v", msg)
 		}
 	}
+	// 落进会话记录里的只能是他本人那一句话和助手回复：房间原文、
+	// 不信任围栏都不能进。飞书轮本身是要记的（终端要能回看），
+	// 所以这里查的是围栏和房间上下文，而不是用户原话。
 	for _, msg := range a.Snapshot().Messages {
-		if strings.Contains(msg.Content, "飞书来的任务") || strings.Contains(msg.Content, "untrusted_context") {
-			t.Fatalf("feishu turn persisted into Messages: %+v", msg)
+		if strings.Contains(msg.Content, "untrusted_context") || strings.Contains(msg.Content, "来自飞书「设计群」") {
+			t.Fatalf("feishu room context persisting into Messages: %+v", msg)
 		}
 	}
 	m.drainTest()

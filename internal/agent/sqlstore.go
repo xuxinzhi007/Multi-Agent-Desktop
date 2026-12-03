@@ -236,7 +236,8 @@ func insertSessionsTx(tx *sql.Tx, agents []*Agent) error {
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO sessions(id, position, payload, updated_at) VALUES(?, ?, ?, ?)`,
+		if _, err := tx.Exec(`INSERT INTO sessions(id, position, payload, updated_at) VALUES(?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET position=excluded.position, payload=excluded.payload, updated_at=excluded.updated_at`,
 			a.ID, i, string(buf), now); err != nil {
 			return err
 		}

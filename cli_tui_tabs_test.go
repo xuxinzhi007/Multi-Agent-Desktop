@@ -77,6 +77,48 @@ func TestCLISessionTabsSwitchAndEnterChild(t *testing.T) {
 	}
 }
 
+func TestSessionTabKeepsFamilyWhenChildDirDiffers(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	dir := testWorkDir(t)
+	m := readyCLIModel(t, mgr, dir)
+	m.width, m.height = 120, 28
+	if err := mgr.SetProfile(m.agentID, "主会话", ""); err != nil {
+		t.Fatal(err)
+	}
+	child := mgr.Create("", "后台任务", "协助")
+	child.ParentID = m.agentID
+	other := t.TempDir()
+	if err := mgr.SetAgentWorkDir(child.ID, other); err != nil {
+		t.Fatal(err)
+	}
+	m.switchToAgent(child)
+	bar := m.sessionTabBar()
+	if !strings.Contains(bar, "主会话") || !strings.Contains(bar, "后台任务") {
+		t.Fatalf("切到另一个目录的协助后，主会话不该从标签栏消失：\n%s", bar)
+	}
+}
+
+func TestResumeListsSessionOutsideCwd(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	dir := testWorkDir(t)
+	m := readyCLIModel(t, mgr, dir)
+	away := mgr.CreateInheriting("", "别的目录", "")
+	if err := mgr.SetAgentWorkDir(away.ID, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, a := range m.sessionsForSwitch() {
+		if a.ID == away.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("别的目录的会话没有出现在切换名单里")
+	}
+}
+
 func currentTabName(m *cliModel) string {
 	for _, tab := range m.sessionTabs() {
 		if tab.ID == m.agentID {

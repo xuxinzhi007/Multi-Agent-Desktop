@@ -126,6 +126,16 @@ func TestSystemPromptStaticByteStableAcrossRuns(t *testing.T) {
 	}
 }
 
+// persona 与 role 分家：persona 有值就写进职责，空则回落 role（旧存档兼容）。
+func TestSystemPromptPersonaFallsBackToRole(t *testing.T) {
+	if got := loopSystemPromptStatic(identity{Name: "甲", ID: "a1", Role: "开发", Persona: "只做代码审查"}); !strings.Contains(got, "职责：只做代码审查。") {
+		t.Fatalf("persona 没进静态段: %q", got)
+	}
+	if got := loopSystemPromptStatic(identity{Name: "甲", ID: "a1", Role: "开发"}); !strings.Contains(got, "职责：开发。") {
+		t.Fatalf("persona 空时没回落 role: %q", got)
+	}
+}
+
 // 位置：动态内容（主目录路径、附加根基名与绝对路径、飞书提示）只能出现在动态段，
 // 静态段里一个都不许有；动态段必须包含它们。多根模式每根都带绝对路径。
 // （旧断言「多根不许出现绝对路径」随 u3 口径反转：案例 2 正是模型只看到基名

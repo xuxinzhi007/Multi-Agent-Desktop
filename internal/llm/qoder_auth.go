@@ -16,7 +16,6 @@ import (
 	"time"
 )
 
-const qoderAuthFileName = "auth.json"
 const qoderProviderID = "qoder"
 
 var (
@@ -24,8 +23,16 @@ var (
 	qoderLoginPage = "https://qoder.com/device/selectAccounts"
 )
 
-// qoderAuthPath 为空时用 ~/.pi/agent/auth.json，和 Qoder 自己的登录文件是同一份。
-var qoderAuthPath string
+// qoderAuthPath 非空时读写都走它，测试用来隔离。
+// qoderStorePath 是应用自己的登录文件。qoderImportPath 只读，默认是 pi 的登录文件。
+var (
+	qoderAuthPath   string
+	qoderStorePath  string
+	qoderImportPath string
+)
+
+// UseQoderStore 指定应用自己的登录文件。已有的 pi 登录只会读进来抄一份，不再写回去。
+func UseQoderStore(path string) { qoderStorePath = path }
 
 // qoderRefreshHook 在 access token 刷新后回调，把新 Key 交回上层写进配置。
 // 不接这个钩子时，config 里会一直躺着刷新前的旧 Key。
@@ -55,15 +62,25 @@ type qoderAuthFile struct {
 	MachineID string `json:"machineID"`
 }
 
-func qoderAuthFilePath() string {
+func qoderOwnPath() string {
 	if qoderAuthPath != "" {
 		return qoderAuthPath
+	}
+	return qoderStorePath
+}
+
+func qoderImportFilePath() string {
+	if qoderAuthPath != "" {
+		return ""
+	}
+	if qoderImportPath != "" {
+		return qoderImportPath
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".pi", "agent", qoderAuthFileName)
+	return filepath.Join(home, ".pi", "agent", "auth.json")
 }
 
 func qoderMachineID() string {
@@ -87,7 +104,20 @@ func qoderMachineID() string {
 }
 
 func readQoderCreds() (qoderCreds, bool) {
-	path := qoderAuthFilePath()
+	if c, ok := readQoderCredsAt(qoderOwnPath()); ok {
+		return c, true
+	}
+	imported, ok := readQoderCredsAt(qoderImportFilePath())
+	if !ok {
+		return qoderCreds{}, false
+	}
+	if own := qoderOwnPath(); own != "" {
+		_ = writeQoderCreds(imported)
+	}
+	return imported, true
+}
+
+func readQoderCredsAt(path string) (qoderCreds, bool) {
 	if path == "" {
 		return qoderCreds{}, false
 	}
@@ -121,9 +151,12 @@ func readQoderCreds() (qoderCreds, bool) {
 }
 
 func writeQoderCreds(c qoderCreds) error {
-	path := qoderAuthFilePath()
+	path := qoderOwnPath()
 	if path == "" {
 		return fmt.Errorf("qoder: 没有登录文件路径")
+	}
+	if imp := qoderImportFilePath(); imp != "" && path == imp {
+		return fmt.Errorf("qoder: 不写外部登录文件")
 	}
 	all := map[string]json.RawMessage{}
 	if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
@@ -194,35 +227,42 @@ func AuthorizeQoder(ctx context.Context, open func(string)) (Config, error) {
 }
 
 func qoderIdentity(apiKey string) (qoderCreds, error) {
+	apiKey = strings.TrimSpace(apiKey)
 	c, ok := readQoderCreds()
-	if !ok || c.Access == "" {
-		return qoderIdentityMiss(apiKey)
-	}
-	same := apiKey == "" || apiKey == c.Access
-	// 会话里可能还留着上一把访问令牌。登录文件已经换成新 Key 时，用新登录，不再报「没有对应的登录信息」。
-	stale := apiKey != "" && apiKey != c.Access && !strings.HasPrefix(apiKey, "pt-") && c.UserID != ""
-	if !same && !stale {
-		return qoderIdentityMiss(apiKey)
-	}
-	if !c.valid() {
-		if next, err := refreshQoder(context.Background(), c); err == nil {
-			c = next
-			_ = writeQoderCreds(c)
-			if qoderRefreshHook != nil && c.Access != "" {
-				qoderRefreshHook(c.Access)
+	if ok && c.Access != "" {
+		if !c.valid() {
+			if next, err := refreshQoder(context.Background(), c); err == nil {
+				c = next
+				_ = writeQoderCreds(c)
+				if qoderRefreshHook != nil && c.Access != "" {
+					qoderRefreshHook(c.Access)
+				}
 			}
 		}
+		if c.valid() {
+			if c.MachineID == "" {
+				c.MachineID = qoderMachineID()
+			}
+			return c, nil
+		}
+	}
+	if strings.HasPrefix(apiKey, "pt-") {
+		next, err := exchangeQoderPAT(context.Background(), apiKey)
+		if err != nil {
+			return qoderCreds{}, err
+		}
+		if err := writeQoderCreds(next); err != nil {
+			return qoderCreds{}, err
+		}
+		return next, nil
+	}
+	if !ok || c.Access == "" {
+		return qoderIdentityMiss(apiKey)
 	}
 	if c.UserID == "" {
 		return qoderCreds{}, fmt.Errorf("qoder: 登录信息不完整，请重新授权")
 	}
-	if stale && apiKey != c.Access && !c.valid() {
-		return qoderCreds{}, fmt.Errorf("qoder: 当前 Key 没有对应的登录信息，请重新授权或保存 Key")
-	}
-	if c.MachineID == "" {
-		c.MachineID = qoderMachineID()
-	}
-	return c, nil
+	return qoderCreds{}, fmt.Errorf("qoder: 当前 Key 没有对应的登录信息，请重新授权或保存 Key")
 }
 
 func qoderIdentityMiss(apiKey string) (qoderCreds, error) {
@@ -498,7 +538,13 @@ func exchangeQoderPAT(ctx context.Context, pat string) (qoderCreds, error) {
 func refreshQoder(ctx context.Context, c qoderCreds) (qoderCreds, error) {
 	parts := strings.Split(c.Refresh, "|")
 	token := parts[0]
-	if token == "" || token == "pat" {
+	if token == "pat" {
+		if len(parts) < 2 || parts[1] == "" {
+			return c, fmt.Errorf("qoder: 没有可刷新的登录")
+		}
+		return exchangeQoderPAT(ctx, parts[1])
+	}
+	if token == "" {
 		return c, fmt.Errorf("qoder: 没有可刷新的登录")
 	}
 	body, _ := json.Marshal(map[string]string{"refreshToken": token})

@@ -99,6 +99,54 @@ export function sortAgentMessages(list: Message[]): Message[] {
   return stableSortBy(list, (m) => m.timestamp)
 }
 
+export type IndexedMessage = {
+  role: string
+  content: string
+  timestamp?: number
+  viewIndex?: number
+}
+
+/** 这条在会话里的绝对下标。没有下标说明是刚到的新消息，还没经过翻页接口。 */
+export function viewIndexOf(m: { viewIndex?: number }): number | undefined {
+  return typeof m.viewIndex === 'number' && m.viewIndex >= 0 ? m.viewIndex : undefined
+}
+
+/** 历史被压缩或撤回后会加一。没带这个字段时按 0。 */
+export function historyRevOf(m: object): number {
+  const rev = (m as { rev?: number }).rev
+  return typeof rev === 'number' && rev > 0 ? rev : 0
+}
+
+/** 已加载消息里最小的绝对下标，下一页从这里往前取。 */
+export function oldestViewIndex(list: readonly object[]): number | undefined {
+  let min: number | undefined
+  for (const m of list) {
+    const i = viewIndexOf(m as { viewIndex?: number })
+    if (i === undefined) continue
+    if (min === undefined || i < min) min = i
+  }
+  return min
+}
+
+function messageIdentity(m: IndexedMessage): string {
+  const i = viewIndexOf(m)
+  if (i !== undefined) return `#${i}`
+  return `${m.role}\0${m.timestamp ?? 0}\0${m.content}`
+}
+
+/** 把更早的一页接到前面。同一下标或同一条正文只留一份。 */
+export function mergeOlderMessages<T extends IndexedMessage>(older: readonly T[], current: readonly T[]): T[] {
+  const seen = new Set(current.map(messageIdentity))
+  const fresh: T[] = []
+  for (const m of older) {
+    const key = messageIdentity(m)
+    if (seen.has(key)) continue
+    seen.add(key)
+    fresh.push(m)
+  }
+  return [...fresh, ...current]
+}
+
 /** 频道消息按 at 稳定排序。 */
 export function sortChannelMessages(list: ChannelMessage[]): ChannelMessage[] {
   return stableSortBy(list, (m) => m.at)

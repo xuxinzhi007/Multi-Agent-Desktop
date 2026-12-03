@@ -82,6 +82,24 @@ func TestCompactKeepsTailAndDropsBulk(t *testing.T) {
 	}
 }
 
+func TestRepairDropsToolResultLeftAfterSummary(t *testing.T) {
+	out := RepairToolAdjacency([]Message{
+		{Role: "system", Content: "更早的对话已经压缩成摘要"},
+		{Role: "tool", ToolID: "gone", Content: "被切下来的结果"},
+		{Role: "user", Content: "继续"},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "c1", Name: "read_file", Input: []byte(`{}`)}}},
+		{Role: "tool", ToolID: "c1", Content: "还在"},
+	})
+	for _, m := range out {
+		if m.Role == "tool" && m.ToolID == "gone" {
+			t.Fatal("孤立的 tool 结果还在")
+		}
+	}
+	if len(out) != 4 {
+		t.Fatalf("len=%d %#v", len(out), out)
+	}
+}
+
 func TestCompactKeepsLatestUserWhole(t *testing.T) {
 	latest := "当前问题" + strings.Repeat("甲", 3000)
 	system := "系统约束保持完整" + strings.Repeat("规", 40)
@@ -105,6 +123,72 @@ func TestCompactKeepsLatestUserWhole(t *testing.T) {
 	}
 	if !sawLatest || !sawSystem {
 		t.Fatalf("latest=%v system=%v out=%d", sawLatest, sawSystem, len(out))
+	}
+}
+
+// 预算只算真会发往上游的东西。历史思考链在 toWire 里被 dropStaleReasoning
+// 清空了，却全额计进窗口：占用率虚高 → 压缩提前触发 → 压缩一次就把服务端
+// 前缀缓存整段打掉，那一轮按 miss 全额计费。占位是假的，钱是真花的。
+func TestEstMessagesSkipsStaleReasoning(t *testing.T) {
+	live := Message{Role: "assistant", Content: "这一轮的答", Reasoning: "这一轮的思考"}
+	msgs := []Message{
+		{Role: "system", Content: "约束"},
+		{Role: "user", Content: "第一问"},
+		{Role: "assistant", Content: "上一轮的答", Reasoning: strings.Repeat("想", 40000)},
+		{Role: "user", Content: "第二问"},
+		live,
+	}
+	stripped := append([]Message(nil), msgs...)
+	stripped[2].Reasoning = ""
+	if got, want := EstMessages(msgs), EstMessages(stripped); got != want {
+		t.Fatalf("历史思考链被计进了预算: got=%d want=%d", got, want)
+	}
+	// 最新一条 user 之后的 reasoning 是要回传的，必须算。
+	bare := live
+	bare.Reasoning = ""
+	if EstMessages([]Message{live}) <= EstMessages([]Message{bare}) {
+		t.Fatalf("正在思考的这一轮没算进去")
+	}
+}
+
+// 挤压阈值不能被不会上行的思考链推动：历史里的思考再长，也不该触发一次
+// 压缩（压缩的代价是一整轮缓存全 miss）。
+func TestCompactNotTriggeredByStaleReasoning(t *testing.T) {
+	msgs := []Message{
+		{Role: "system", Content: "约束"},
+		{Role: "user", Content: "第一问"},
+		{Role: "assistant", Content: "第一答", Reasoning: strings.Repeat("想", 40000)},
+		{Role: "user", Content: "第二问"},
+		{Role: "assistant", Content: "第二答"},
+	}
+	if out := Compact(msgs, 2000); len(out) != len(msgs) {
+		t.Fatalf("被不会上行的思考链触发了压缩: %d → %d 条", len(msgs), len(out))
+	}
+}
+
+// 一次 run 里用户只说一句，后面几十次「助手→工具」循环。这些历史轮次的
+// 思考每轮重发一遍就是烧钱：实测一个长会话里能占窗口的三成。只有最后一条
+// 是这次请求要接续的那一轮。
+func TestOnlyLastAssistantReasoningIsLive(t *testing.T) {
+	msgs := []Message{
+		{Role: "user", Content: "把这些文件都看一遍"},
+		{Role: "assistant", Reasoning: strings.Repeat("想", 20000), ToolCalls: []ToolCall{{ID: "c1", Name: "read_file"}}},
+		{Role: "tool", ToolID: "c1", Content: "a"},
+		{Role: "assistant", Reasoning: strings.Repeat("想", 20000), ToolCalls: []ToolCall{{ID: "c2", Name: "read_file"}}},
+		{Role: "tool", ToolID: "c2", Content: "b"},
+		{Role: "assistant", Content: "看完了", Reasoning: "收尾"},
+	}
+	stripped := append([]Message(nil), msgs...)
+	stripped[1].Reasoning = ""
+	stripped[3].Reasoning = ""
+	if got, want := EstMessages(msgs), EstMessages(stripped); got != want {
+		t.Fatalf("历史工具链的思考被计进了预算: got=%d want=%d（差 %d）", got, want, got-want)
+	}
+	// 最后一条要留：它接着 tool 结果，得回传。
+	bare := append([]Message(nil), msgs...)
+	bare[5].Reasoning = ""
+	if EstMessages(msgs) <= EstMessages(bare) {
+		t.Fatalf("最后一条 assistant 的思考应该算进去")
 	}
 }
 

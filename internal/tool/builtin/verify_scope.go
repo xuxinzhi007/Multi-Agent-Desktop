@@ -115,10 +115,13 @@ func goTestStep(workDir string) (verifyStep, bool) {
 	if len(pkgs) == 0 {
 		return verifyStep{}, false
 	}
-	args := append([]string{"go", "test"}, pkgs...)
+	// -vet=off：vet 已由独立步骤全仓跑过，go test 默认再跑一遍 vet 子集是重复劳动，
+	// 还会把存量 vet 告警变成测试步骤的「[build failed]」，让归因无从下手。
+	args := append([]string{"go", "test", "-vet=off"}, pkgs...)
 	return verifyStep{
 		Kind:    "go",
-		Command: "go test " + strings.Join(pkgs, " "),
+		Check:   "test",
+		Command: "go test -vet=off " + strings.Join(pkgs, " "),
 		Direct:  args,
 	}, true
 }
@@ -206,15 +209,6 @@ func tsNativeSteps(workDir string) []verifyStep {
 	return steps
 }
 
-// tsLintStep 只在仓库里真的配了 lint 脚本时才跑。
-// 没配就别假装验过 —— 跑一条不存在的脚本只会给模型一条误导性的红。
-func tsLintStep(workDir string) (verifyStep, bool) {
-	if strings.TrimSpace(packageScripts(workDir)["lint"]) == "" {
-		return verifyStep{}, false
-	}
-	return verifyStep{Kind: "ts", Command: "npm run lint", Direct: []string{"npm", "run", "lint"}}, true
-}
-
 // changedTestFiles 是本次改动里的测试文件。
 //
 // 用途不是"禁止改测试"，而是让"测试从红变绿"这件事**可见**：
@@ -235,6 +229,16 @@ func changedTestFiles(changed []string) []string {
 // codeWorktreeFingerprint 给当前工作区里「已改动的代码文件」做一份签名。
 // bash 跑完前后各取一次，内容或集合有变就说明 shell 改了代码，要走 verify。
 // 没有 git、或拿不到状态时返回空串，前后都空则不误报。
+// WorktreeCacheStamp 是 verify 和扫描类能不能复用上一次结果的指纹。
+// HEAD 与已改动代码文件一起算。两边都空只表示当时没有可比较的变化，不能单独当成「永远没变过」。
+func WorktreeCacheStamp(workDir string) string {
+	head, err := gitOut(workDir, "rev-parse", "HEAD")
+	if err != nil {
+		head = ""
+	}
+	return strings.TrimSpace(head) + "\n" + codeWorktreeFingerprint(workDir)
+}
+
 func codeWorktreeFingerprint(workDir string) string {
 	if strings.TrimSpace(workDir) == "" {
 		return ""

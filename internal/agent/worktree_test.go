@@ -15,10 +15,15 @@ func gitRepo(t *testing.T) string {
 		t.Skip("没有 git，跳过 worktree 集成测试")
 	}
 	dir := t.TempDir()
+	// 行尾必须固定：仓库继承全局 core.autocrlf=true 时，checkout 会把 LF
+	// 换成 CRLF，工作树里的字节就和测试算的 sha1 不一致，按内容版本写入会
+	// 被判成 STALE_WRITE。测试要的是同一个字节。
 	for _, args := range [][]string{
 		{"init", "-q"},
 		{"config", "user.email", "test@example.com"},
 		{"config", "user.name", "test"},
+		{"config", "core.autocrlf", "false"},
+		{"config", "core.eol", "lf"},
 	} {
 		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 		if out, err := cmd.CombinedOutput(); err != nil {

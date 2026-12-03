@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -70,6 +71,119 @@ func TestDeviceAuthFlow(t *testing.T) {
 	}
 	if polls != 2 {
 		t.Fatalf("应当轮询两次，实际 %d", polls)
+	}
+}
+
+// scope 本身被拒（invalid_scope）才退回最小权限集，且降级请求真的少要了权限。
+func TestDeviceAuthFallsBackOnlyOnInvalidScope(t *testing.T) {
+	var scopes []string
+	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Scope string `json:"scope"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		scopes = append(scopes, in.Scope)
+		if strings.Contains(in.Scope, "wiki:wiki:readonly") {
+			w.WriteHeader(400)
+			_, _ = w.Write([]byte(`{"error":"invalid_scope","error_description":"The provided scope list contains invalid or malformed scopes.","code":20043}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"device_code":"dev-2","user_code":"WXYZ-2345","verification_uri":"https://example.test/v","expires_in":600,"interval":5}`))
+	}))
+	defer auth.Close()
+	prevAuth := authHost
+	authHost = auth.URL
+	t.Cleanup(func() { authHost = prevAuth })
+
+	d, err := StartDeviceAuth(context.Background(), "cli", "sec")
+	if err != nil {
+		t.Fatalf("StartDeviceAuth: %v", err)
+	}
+	if d.UserCode != "WXYZ-2345" {
+		t.Fatalf("应当拿到降级后的授权码：%+v", d)
+	}
+	if len(scopes) != 2 {
+		t.Fatalf("应当请求两次，实际 %d：%v", len(scopes), scopes)
+	}
+	if !strings.Contains(scopes[0], "wiki:wiki:readonly") {
+		t.Fatalf("第一次应当用完整 UserScopes：%s", scopes[0])
+	}
+	if strings.Contains(scopes[1], "wiki:wiki:readonly") || strings.Contains(scopes[1], "docx:") || strings.Contains(scopes[1], "drive:") {
+		t.Fatalf("降级后不该再带那些项：%s", scopes[1])
+	}
+	if !strings.Contains(scopes[1], "im:message:readonly") {
+		t.Fatalf("降级集至少要保住读历史：%s", scopes[1])
+	}
+}
+
+// 凭据错不是 scope 的问题，降级也修不好，必须原样报出来而不是再问一次。
+func TestDeviceAuthDoesNotFallBackOnInvalidClient(t *testing.T) {
+	var calls int
+	auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(400)
+		_, _ = w.Write([]byte(`{"error":"invalid_client","error_description":"The client secret is invalid.","code":20002}`))
+	}))
+	defer auth.Close()
+	prevAuth := authHost
+	authHost = auth.URL
+	t.Cleanup(func() { authHost = prevAuth })
+
+	_, err := StartDeviceAuth(context.Background(), "cli", "bad")
+	if err == nil {
+		t.Fatal("凭据错应当报错")
+	}
+	if !strings.Contains(err.Error(), "invalid_client") {
+		t.Fatalf("应当保留原始错误：%v", err)
+	}
+	if strings.Contains(err.Error(), "退回最小权限集") {
+		t.Fatalf("不该降级：%v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("不该重试，实际请求 %d 次", calls)
+	}
+}
+
+// UserScopes 每一项都得是「冒号分段、点号只能在段内」的合法名字。
+//
+// 下列结论来自真实请求 accounts.feishu.cn/oauth/v1/device_authorization：
+// im:chat.members:read、im:message.p2p_msg:get_as_user 这类带点号的形式合法，
+// 而把点号当段分隔符的 im.message:readonly、im.chat.members:read 会被
+// invalid_scope（code 20043）拒掉。
+func TestUserScopesFormat(t *testing.T) {
+	chars := regexp.MustCompile(`^[a-z0-9_:.]+$`)
+	for _, s := range append(append([]string{}, UserScopes...), userScopesFallback...) {
+		if strings.TrimSpace(s) != s || s == "" {
+			t.Errorf("scope %q 有多余空白或为空", s)
+			continue
+		}
+		if !chars.MatchString(s) {
+			t.Errorf("scope %q 含非法字符", s)
+			continue
+		}
+		if strings.HasPrefix(s, ":") || strings.HasSuffix(s, ":") ||
+			strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") {
+			t.Errorf("scope %q 以分隔符开头或结尾", s)
+		}
+		if strings.Contains(s, "::") || strings.Contains(s, "..") {
+			t.Errorf("scope %q 有连续分隔符", s)
+		}
+		// 点号只能出现在第一个冒号之后，也就是只能做段内的子项分隔。
+		if dot := strings.Index(s, "."); dot >= 0 {
+			if colon := strings.Index(s, ":"); colon < 0 || dot < colon {
+				t.Errorf("scope %q 把点号当成了段分隔符", s)
+			}
+		}
+	}
+	if strings.HasPrefix(strings.Join(UserScopes, " "), " ") {
+		t.Fatal("拼接后不该有前导空格")
+	}
+	// 这两条是实测被拒的写法，校验规则必须能把它们揪出来。
+	for _, bad := range []string{"im.message:readonly", "im.chat.members:read"} {
+		dot, colon := strings.Index(bad, "."), strings.Index(bad, ":")
+		if !(dot >= 0 && (colon < 0 || dot < colon)) {
+			t.Errorf("已知被拒的 %q 没被判为非法", bad)
+		}
 	}
 }
 

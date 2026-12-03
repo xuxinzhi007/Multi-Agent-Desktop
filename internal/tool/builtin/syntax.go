@@ -1,11 +1,17 @@
 package builtin
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"go/parser"
 	"go/scanner"
 	"go/token"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 // 写入即诊断：写完 .go 文件立刻解析一遍，语法错误跟着同一次工具结果回去。
@@ -56,4 +62,74 @@ func goSyntaxNote(rel, content string) string {
 		fmt.Fprintf(&b, "  (%d more not shown)\n", rest)
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+const typecheckTimeout = 8 * time.Second
+
+// goDiagnoseNote 先看语法。语法过了，并且文件落在某个 Go module 里，再对所在包做一次类型检查。
+// 类型检查超时或找不到 go，只附一句说明，不改这次写入的成功状态。
+func goDiagnoseNote(ctx context.Context, rel, content, abs string) string {
+	if note := goSyntaxNote(rel, content); note != "" {
+		return note
+	}
+	return goTypecheckNote(ctx, abs)
+}
+
+func goTypecheckNote(ctx context.Context, abs string) string {
+	if !strings.HasSuffix(abs, ".go") {
+		return ""
+	}
+	dir := filepath.Dir(abs)
+	if moduleRoot(dir) == "" {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tctx, cancel := context.WithTimeout(ctx, typecheckTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, "go", "build", ".")
+	cmd.Dir = dir
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.Stdout = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return ""
+	}
+	if tctx.Err() != nil {
+		return "TYPECHECK: timed out after " + typecheckTimeout.String() + " for " + filepath.Base(dir)
+	}
+	if _, ok := err.(*exec.Error); ok {
+		return ""
+	}
+	text := strings.TrimSpace(stderr.String())
+	if text == "" {
+		return "TYPECHECK: " + filepath.Base(abs) + ": " + err.Error()
+	}
+	var lines []string
+	for _, ln := range strings.Split(text, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		lines = append(lines, ln)
+		if len(lines) == syntaxMaxErrors {
+			break
+		}
+	}
+	return "TYPECHECK: package " + filepath.Base(dir) + " does not build after this write:\n  " + strings.Join(lines, "\n  ")
+}
+
+func moduleRoot(dir string) string {
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
 }

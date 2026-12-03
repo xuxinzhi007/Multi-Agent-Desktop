@@ -373,6 +373,7 @@ func TestLegacyAgentsJSONDefaultsNative(t *testing.T) {
 	}
 
 	m := NewManager(llm.Config{}, func(string, any) {})
+	t.Cleanup(m.drainTest)
 	if err := m.SetStore(path); err != nil {
 		t.Fatal(err)
 	}

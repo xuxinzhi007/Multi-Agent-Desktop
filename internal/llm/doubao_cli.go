@@ -66,10 +66,8 @@ var doubaoCommand = func(ctx context.Context, bin string, args ...string) *exec.
 // 切勿再把 always_allow 写死到 auto 或其他档，否则 /mode 与 Shift+Tab 对豆包无效。
 func DoubaoPermissionMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "auto":
+	case "auto", "full":
 		return "ask_risky"
-	case "full":
-		return "always_allow"
 	case "readonly", "plan", "ask", "":
 		return "ask_always"
 	default:

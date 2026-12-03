@@ -75,9 +75,6 @@ func TestCatalogEffortReplacesUnsupportedLevel(t *testing.T) {
 	if wireEffort(cfg) != "medium" || thinkingLabel(cfg) != "中" {
 		t.Fatalf("wire=%s label=%s", wireEffort(cfg), thinkingLabel(cfg))
 	}
-	if chatBudget(cfg) != 180*time.Second {
-		t.Fatalf("budget = %s", chatBudget(cfg))
-	}
 }
 
 func TestQoderResolveUsesCatalogResponse(t *testing.T) {

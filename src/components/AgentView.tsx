@@ -7,13 +7,14 @@ import { Popover } from 'radix-ui'
 import MentionPicker from './MentionPicker'
 import type { MentionTarget } from './MentionText'
 import { CopyButton, ForwardMenu, MessageBody, StreamingMarkdown } from './MessageRow'
-import { ReasoningCard, Thinking } from './ThinkRail'
+import { formatWait, ReasoningCard, Thinking } from './ThinkRail'
 import { API, type AgentRuntimeRequest, type AgentView as Agent, type Channel, type Config, type Message } from '../mygo'
 import { runtimeBadge, runtimeStateOf, splitLines, type RuntimeKind } from '../lib/runtime'
 import { indexIncoming, peerCallsOf, toolTextById, type Caller, type PeerCall } from '../lib/agent-calls'
 import type { SessionError, ShellLog } from '../lib/useBackend'
-import { parseMessage } from '../lib/message'
+import { parseMessage, viewIndexOf } from '../lib/message'
 import { foldAssistantTranscript, groupShellLogs, type ShellGroup } from '../lib/transcriptPresent'
+import { isBackgroundTool } from '../lib/tool-names'
 import {
   agentTone,
   elapsedBetween,
@@ -38,6 +39,8 @@ type Props = {
   /** 还有更早的历史没加载。为真时在顶部显示「加载更早」。 */
   hasOlder?: boolean
   onLoadOlder?: () => void
+  /** 打开会话时那一页的起始下标。更早的只在屏幕上，不进窗口条。 */
+  windowStart?: number
   onShell: (command: string) => void
   /** 打开检查器的「改动」页：对话里的改动清单点击后跳到这里看 diff */
   onOpenChanges?: () => void
@@ -46,7 +49,7 @@ type Props = {
   /** 本会话执行过的命令，直接渲染在对话流里 */
   shellLogs?: ShellLog[]
   /** 这一轮已经发生的工具步骤。思考中靠它显示在读什么、跑了什么。 */
-  steps?: { tool: string; target: string; status: 'running' | 'ok' | 'error' | 'waiting' | 'cancelled'; detail?: string; path?: string; diff?: string; output?: string }[]
+  steps?: { tool: string; target: string; status: 'running' | 'ok' | 'error' | 'waiting' | 'cancelled'; detail?: string; path?: string; diff?: string; output?: string; at?: number }[]
   /** 模型这一轮的思考文本，还没写进消息时先显示在这里。 */
   reasoning?: string
   /** 这一轮请求的等待计时。first 是到首个推理或正文的毫秒。 */
@@ -88,10 +91,13 @@ type TranscriptRow = { kind: 'msg'; m: Message; calls: PeerCall[]; idx: number }
 
 function transcriptRows(visible: Shown[], errorAt: number, error?: string): TranscriptRow[] {
   const rows: TranscriptRow[] = []
+  const already =
+    !!error &&
+    visible.some((row) => row.m.role === 'system' && (row.m.content || '') === `运行错误：${error}`)
   for (let i = 0; i < errorAt && i < visible.length; i++) {
     rows.push({ kind: 'msg', m: visible[i].m, calls: visible[i].calls, idx: i })
   }
-  if (error) rows.push({ kind: 'err', text: error })
+  if (error && !already) rows.push({ kind: 'err', text: error })
   for (let i = errorAt; i < visible.length; i++) {
     rows.push({ kind: 'msg', m: visible[i].m, calls: visible[i].calls, idx: i })
   }
@@ -189,6 +195,21 @@ function TurnChanges({
 
 // 更早的对话已经压缩成摘要时，在名字下面说一声：这些消息还在对话里，
 // 只是不再原样发给模型。没压过就什么都不显示。
+function BackgroundWait({ tool, target, since }: { tool: string; target: string; since: number }) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [since])
+  const name = target.replace(new RegExp(`^${tool}\\s+`), '').trim() || target || tool
+  const secs = Math.max(0, Math.round((now - since) / 1000))
+  return (
+    <div className="c-bg-wait" data-msg-row="background">
+      {`后台等 ${name} · 已等 ${formatWait(secs)}。上面的结论还在，这一步不占前台。`}
+    </div>
+  )
+}
+
 function CompactNote({ agent }: { agent: Agent }) {
   const covered = agent.ctxCovered ?? 0
   if (covered <= 0) return null
@@ -560,6 +581,11 @@ export default function AgentView(p: Props) {
   const turnLive = running || agent.status === 'queued' || agent.status === 'blocked' || !!p.streaming
   const hasDraft = !!input.trim() || (mode === 'chat' && images.length > 0)
   const rawMessages = p.agent.messages ?? []
+  const windowMessages = rawMessages.filter((m) => {
+    if (typeof p.windowStart !== 'number') return true
+    const i = viewIndexOf(m as { viewIndex?: number })
+    return i === undefined || i >= p.windowStart
+  })
   const visible = presentTranscript(rawMessages)
   const visibleMsgs = visible.map((row) => row.m)
   // 错误记的是出错时的原始条数。按同一套折叠规则数出可见气泡，红条跟在那一截后面。
@@ -578,6 +604,10 @@ export default function AgentView(p: Props) {
     peers,
     speakerColor: agent.color,
   }
+  const background = (p.steps ?? []).filter((s) => s.status === 'running' && isBackgroundTool(s.tool))
+  const foregroundSteps = (p.steps ?? []).filter((s) => !isBackgroundTool(s.tool))
+  const toolRunning = foregroundSteps.some((s) => s.status === 'running')
+  const thinkRail = !p.agent.busy && background.length === 0 && (toolRunning || (running && !p.streaming))
   const renderMsg = (m: Message, idx: number, calls: PeerCall[]) => (
     <Bubble
       key={idx}
@@ -656,7 +686,7 @@ export default function AgentView(p: Props) {
           <WorkDirChip agent={p.agent} onConfig={p.onConfig} />
         </div>
         <ContextMeter
-          messages={rawMessages}
+          messages={windowMessages}
           streaming={p.streaming}
           usage={p.tokenUsage}
           provider={p.agent.llm?.provider || p.connection?.provider || ''}
@@ -699,10 +729,11 @@ export default function AgentView(p: Props) {
         )}
 
         {p.hasOlder && p.onLoadOlder && (
-          <div style={{ display: 'flex', justifyContent: 'center', padding: 'var(--space-2) 0' }}>
-            <button className="c-btn c-btn--ghost c-btn--sm" onClick={p.onLoadOlder}>
-              加载更早的对话
+          <div className="c-history-more">
+            <button type="button" className="c-btn c-btn--ghost c-btn--sm" onClick={p.onLoadOlder}>
+              更早的对话
             </button>
+            <span>只在这里展开，不进入模型窗口</span>
           </div>
         )}
 
@@ -741,12 +772,10 @@ export default function AgentView(p: Props) {
           />
         )}
 
-        {running && !p.agent.busy && !p.streaming && (
-          <Thinking steps={p.steps ?? []} reasoning={p.reasoning} pace={p.pace} />
-        )}
-        {!!p.streaming && !p.agent.busy && ((p.steps?.length ?? 0) > 0 || !!p.reasoning) && (
-          <Thinking steps={p.steps ?? []} reasoning={p.reasoning} pace={p.pace} />
-        )}
+        {thinkRail && <Thinking steps={foregroundSteps} />}
+        {background.map((s) => (
+          <BackgroundWait key={`${s.tool}-${s.target}`} tool={s.tool} target={s.target} since={s.at || p.pace?.since || Date.now()} />
+        ))}
 
         {!running && <TurnChanges files={p.changes ?? []} onOpen={p.onOpenChanges} />}
 
@@ -2016,6 +2045,14 @@ function BubbleImpl({
   onRoute,
   onOpenKnowledge,
 }: BubbleProps) {
+  if (m.role === 'system' && (m.content || '').startsWith('上下文：')) {
+    return (
+      <div className="c-bg-wait" data-msg-row="context">
+        {(m.content || '').slice('上下文：'.length)}
+      </div>
+    )
+  }
+
   if (m.role === 'system' && (m.content || '').startsWith('插话：')) {
     return (
       <div className="c-msg c-msg--steer fade-up" data-msg-row="steer">
@@ -2150,11 +2187,14 @@ function BubbleImpl({
           )}
         </div>
       </div>
-      <div data-msg-body className={live ? 'markdown-body c-msg-card c-msg-card--live' : 'markdown-body c-msg-card'} style={{ fontSize: 'var(--text-md)', lineHeight: 1.7, wordBreak: 'break-word', color: 'var(--text-secondary)' }}>
-        {m.reasoning && <ReasoningCard text={m.reasoning} live={live} />}
-        <StreamingMarkdown text={displayContent} live={!!live} />
-        <PeerCallList calls={calls} agents={agents} />
-      </div>
+      {m.reasoning && <ReasoningCard text={m.reasoning} live={live} />}
+      {displayContent.trim() && (
+        <div data-msg-body className={live ? 'markdown-body c-msg-card c-msg-card--live' : 'markdown-body c-msg-card'} style={{ fontSize: 'var(--text-md)', lineHeight: 1.7, wordBreak: 'break-word', color: 'var(--text-secondary)' }}>
+          <StreamingMarkdown text={displayContent} live={!!live} />
+          <PeerCallList calls={calls} agents={agents} />
+        </div>
+      )}
+      {!displayContent.trim() && <PeerCallList calls={calls} agents={agents} />}
       {artifacts.length > 0 && (
         <div className="c-artifacts">
           {artifacts.map((a) =>
@@ -2205,21 +2245,21 @@ function ContextMeter({
   const ratio = meter.limit > 0 ? meter.used / meter.limit : 0
   const level = ratio >= 1 ? 'critical' : ratio >= 0.85 ? 'warning' : ratio >= 0.7 ? 'watch' : 'normal'
   const percent = Math.max(0, Math.round(ratio * 100))
-  const value = `上下文 ${meter.estimated ? '约 ' : ''}${formatTokens(meter.used)} / ${formatTokens(meter.limit)}`
+  const value = `窗口 ${meter.estimated ? '约 ' : ''}${formatTokens(meter.used)} / ${formatTokens(meter.limit)}`
   return (
     <div
       className={`c-context-meter c-context-meter--${level}`}
       data-level={level}
       role="meter"
-      aria-label="上下文占用"
+      aria-label="模型窗口占用"
       aria-valuemin={0}
       aria-valuemax={meter.limit}
       aria-valuenow={Math.min(meter.used, meter.limit)}
       aria-valuetext={`${value}，${percent}%`}
       title={
         meter.estimated
-          ? '模型还没返回用量，这是按文本粗估的上下文。消耗会在接口带回 token 后出现。'
-          : '上下文是最近一次请求装进窗口的量。消耗是累计输入加输出。85% 起提示接近窗口上限。'
+          ? '模型还没返回用量。这个数只估算当前窗口里的最近一页，往上翻出来的旧对话不算。'
+          : '这是最近一次请求装进模型窗口的量，不是屏幕上的全部对话。85% 起提示接近上限。'
       }
     >
       <span className="c-context-meter__value">{value}</span>

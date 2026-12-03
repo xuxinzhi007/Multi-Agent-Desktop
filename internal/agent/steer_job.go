@@ -105,13 +105,7 @@ func (m *Manager) spawnBackgroundJob(parent *Agent, req PromptRequest) (*Agent, 
 		child.ExtraDirs = append([]string(nil), extra...)
 		child.mu.Unlock()
 	}
-	if c := m.Approvals(); c != nil {
-		mode := c.ModeOf(parent.ID)
-		c.SetMode(child.ID, mode)
-		m.SetPermissionMode(child.ID, string(mode))
-	} else if from.PermissionMode != "" {
-		m.SetPermissionMode(child.ID, from.PermissionMode)
-	}
+	m.inheritPermission(child.ID, parent.ID)
 
 	batchID := m.emitAskSubtaskStart(parent.ID, child, req.Text)
 	started := time.Now()

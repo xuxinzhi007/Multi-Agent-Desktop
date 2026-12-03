@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/llm"
@@ -15,6 +16,7 @@ import (
 )
 
 func (s *API) ListAgents() []AgentView {
+	s.refreshAgentsFromStore()
 	list := s.mgr.List()
 	out := make([]AgentView, len(list))
 	for i, a := range list {
@@ -23,25 +25,48 @@ func (s *API) ListAgents() []AgentView {
 	return out
 }
 
+// refreshAgentsFromStore 限频把别的进程（CLI）新建并已落盘的会话补进名单。
+// 不刷新时桌面看不见 CLI 用 /new 建的会话（用户报“新建的会话桌面上没有”）。
+func (s *API) refreshAgentsFromStore() {
+	if s.mgr == nil {
+		return
+	}
+	s.agentRefreshMu.Lock()
+	defer s.agentRefreshMu.Unlock()
+	if time.Since(s.agentRefreshAt) < 2*time.Second {
+		return
+	}
+	s.agentRefreshAt = time.Now()
+	s.mgr.RefreshFromStore()
+}
+
+// HistoryMessage 是翻页给界面的一条。ViewIndex 是它在会话里的绝对下标。
+// 屏幕上往上翻只用这个下标，不把已加载条数再当成下标。
+type HistoryMessage struct {
+	llm.Message
+	ViewIndex int `json:"viewIndex"`
+	Rev       int `json:"rev,omitempty"`
+}
+
 // AgentMessages 返回这个会话最近的一页。磁盘上的历史不在这里截断。
-func (s *API) AgentMessages(id string, limit int) []llm.Message {
+func (s *API) AgentMessages(id string, limit int) []HistoryMessage {
 	return s.AgentMessagesBefore(id, -1, limit)
 }
 
 // AgentMessagesBefore 返回 before 位置之前的一页，用于向上翻更多历史。
 //
-// before 是绝对下标（不是倒数偏移），前端拿当前第一条的 index 传回来。
+// before 是绝对下标，取当前已加载消息里最小的 viewIndex。
 // before < 0 表示要最新的一页。
-// 只发 tail 时用户永远只能看到最近 40 条，更早的对话就永久看不到了。
-func (s *API) AgentMessagesBefore(id string, before, limit int) []llm.Message {
+func (s *API) AgentMessagesBefore(id string, before, limit int) []HistoryMessage {
 	if s.mgr == nil {
-		return []llm.Message{}
+		return []HistoryMessage{}
 	}
 	a, ok := s.mgr.Get(id)
 	if !ok {
-		return []llm.Message{}
+		return []HistoryMessage{}
 	}
-	msgs := a.Snapshot().Messages
+	snap := a.Snapshot()
+	msgs := snap.Messages
 	if limit <= 0 || limit > 80 {
 		limit = agentMessagePage
 	}
@@ -54,15 +79,31 @@ func (s *API) AgentMessagesBefore(id string, before, limit int) []llm.Message {
 		start = 0
 	}
 	if start >= end {
-		return []llm.Message{}
+		return []HistoryMessage{}
 	}
-	return append([]llm.Message(nil), msgs[start:end]...)
+	out := make([]HistoryMessage, 0, end-start)
+	for i, m := range msgs[start:end] {
+		out = append(out, HistoryMessage{Message: m, ViewIndex: start + i, Rev: snap.HistoryRev})
+	}
+	return out
 }
 
-// CreateAgent 新建一个 agent。
-func (s *API) CreateAgent(req CreateAgentRequest) AgentView {
-	a := s.mgr.CreateWithBackend("", req.Name, req.Role, "loop")
-	return toAgentView(a)
+// CreateAgent 新建一个 agent。名字必须唯一：重复会直接报错，
+// 否则防串话规则（"list_agents 里名字和你相同的才是你"）悬空，
+// 同名会话谁也说不清自己是谁。
+func (s *API) CreateAgent(req CreateAgentRequest) (AgentView, error) {
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		return AgentView{}, fmt.Errorf("名字不能为空")
+	}
+	if _, err := s.mgr.FindByName(name); err == nil {
+		return AgentView{}, fmt.Errorf("已经有叫 %s 的会话", name)
+	}
+	a := s.mgr.CreateWithBackend("", name, req.Role, "loop")
+	if p := strings.TrimSpace(req.Persona); p != "" {
+		_ = s.mgr.SetPersona(a.ID, p)
+	}
+	return toAgentView(a), nil
 }
 
 // DeleteAgent 删除一个 agent，并从所有频道成员中剔除。
@@ -185,10 +226,17 @@ func (s *API) CreateSupervisor(req SupervisorRequest) (AgentView, error) {
 	return view, nil
 }
 
-// CreateCLIAgent 新建一个 CLI backend 的 agent。
-func (s *API) CreateCLIAgent(name, role, backend string) AgentView {
+// CreateCLIAgent 新建一个 CLI backend 的 agent。同样要求名字唯一。
+func (s *API) CreateCLIAgent(name, role, backend string) (AgentView, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return AgentView{}, fmt.Errorf("名字不能为空")
+	}
+	if _, err := s.mgr.FindByName(name); err == nil {
+		return AgentView{}, fmt.Errorf("已经有叫 %s 的会话", name)
+	}
 	a := s.mgr.CreateWithBackend("", name, role, backend)
-	return toAgentView(a)
+	return toAgentView(a), nil
 }
 
 // PromptAgent 发消息并流式回流。
@@ -197,7 +245,14 @@ func (s *API) PromptAgent(ctx context.Context, req PromptRequest) error {
 }
 
 // SetAgentProfile 改给人看的名字和简介，立刻保存并显示。
+// 改名同样要求唯一：与 create_agent 工具、set_profile 工具同一道门。
 func (s *API) SetAgentProfile(id, name, role string) (AgentView, error) {
+	name = strings.TrimSpace(name)
+	if name != "" {
+		if other, err := s.mgr.FindByName(name); err == nil && other.ID != id {
+			return AgentView{}, fmt.Errorf("已经有叫 %s 的会话", name)
+		}
+	}
 	if err := s.mgr.SetProfile(id, name, role); err != nil {
 		return AgentView{}, err
 	}

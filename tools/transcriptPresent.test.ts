@@ -27,17 +27,30 @@ const folded = foldAssistantTranscript([
   { role: 'assistant', content: '接口有 7 张表。', reasoning: '可以回答了' },
   { role: 'assistant', content: '简介已改成前端。' },
 ])
-assert.equal(folded.length, 3)
-assert.equal(folded[1].item.content, '接口有 7 张表。')
-assert.equal(folded[1].item.reasoning, '先数表格\n\n可以回答了')
-assert.equal(folded[1].sources.length, 2)
-assert.equal(folded[2].item.content, '简介已改成前端。')
+assert.equal(folded.length, 4)
+assert.equal(folded[1].item.content, 'Let me count the tables.')
+assert.equal(folded[1].item.reasoning, '先数表格')
+assert.equal(folded[2].item.content, '接口有 7 张表。')
+assert.equal(folded[2].item.reasoning, '可以回答了')
+assert.equal(folded[3].item.content, '简介已改成前端。')
 const again = foldAssistantTranscript([
   { role: 'assistant', content: 'Let me count.', reasoning: '先数表格', toolCalls: [{}] },
   { role: 'assistant', content: '接口有 7 张表。', reasoning: '先数表格\n\n可以回答了' },
 ])
-assert.equal(again[0].item.reasoning, '先数表格\n\n可以回答了')
-console.log('ok tool-round narration folds into the answer')
+assert.equal(again.length, 2)
+assert.equal(again[0].item.content, 'Let me count.')
+assert.equal(again[0].item.reasoning, '先数表格')
+assert.equal(again[1].item.content, '接口有 7 张表。')
+console.log('ok each conclusion stays above the next one')
+
+const trailing = foldAssistantTranscript([
+  { role: 'user', content: '改角色' },
+  { role: 'assistant', content: '设计定案前，先核对这两条调用链。', reasoning: '先看签名', toolCalls: [{}] },
+])
+assert.equal(trailing.length, 2)
+assert.equal(trailing[1].item.content, '设计定案前，先核对这两条调用链。')
+assert.equal(trailing[1].item.reasoning, '先看签名')
+console.log('ok a conclusion beside tool calls stays on screen')
 
 const withError = foldAssistantTranscript([
   { role: 'user', content: '去做' },
@@ -58,3 +71,12 @@ assert.equal(withSteer.length, 2)
 assert.equal(withSteer[1].item.role, 'system')
 assert.ok((withSteer[1].item.content || '').startsWith('插话：'))
 console.log('ok steer ack stays visible and the role prompt does not')
+
+const withContext = foldAssistantTranscript([
+  { role: 'user', content: '继续' },
+  { role: 'system', content: '上下文：更早的 40 条已压成摘要，不再原样发给模型' },
+  { role: 'system', content: '你在工作' },
+])
+assert.equal(withContext.length, 2)
+assert.ok((withContext[1].item.content || '').startsWith('上下文：'))
+console.log('ok context note stays in the transcript')

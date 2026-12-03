@@ -345,6 +345,161 @@ func TestStopRunCancelsModel(t *testing.T) {
 	}
 }
 
+func TestPartialAnswerAndReasoningShowOnCard(t *testing.T) {
+	var got []string
+	s := New(Hooks{
+		Patch: func(_ context.Context, _, _, _, text, _ string) error {
+			got = append(got, text)
+			return nil
+		},
+	})
+	s.throttleInterval = 0
+	s.cfg = Config{AppID: "cli", AppSecret: "sec"}
+	run := &liveRun{card: "om", key: "k", activity: "正在想", started: time.Now(), header: "已在这台电脑上处理"}
+	s.runs = map[string]*liveRun{"a1": run}
+	s.NoteReasoning(map[string]any{"id": "a1", "reasoning": "先对一下发起质检的门禁"})
+	s.NoteDelta(map[string]any{"id": "a1", "delta": "质检可以分成三块。根据项目规则进行调整 喵～"})
+	if len(got) < 2 || !strings.Contains(got[0], "想到：先对一下发起质检的门禁") {
+		t.Fatalf("cards=%v", got)
+	}
+	if strings.Contains(got[1], "想到：") || strings.Contains(got[1], "质检可以分成三块") || strings.Contains(got[1], "正在写的末尾") {
+		t.Fatalf("写答案时不该把正文或思考贴在进行中的卡片上：%s", got[1])
+	}
+	if !strings.Contains(got[1], "正在写") {
+		t.Fatalf("写答案时应该能看出还在写：%s", got[1])
+	}
+}
+
+func TestParallelStepsAndPeersStayOnCard(t *testing.T) {
+	var got []string
+	s := New(Hooks{
+		Patch: func(_ context.Context, _, _, _, text, _ string) error {
+			got = append(got, text)
+			return nil
+		},
+	})
+	s.throttleInterval = 0
+	s.cfg = Config{AppID: "cli", AppSecret: "sec"}
+	s.runs = map[string]*liveRun{
+		"a1": {card: "om", key: "k", chat: "oc", header: "已在这台电脑上处理\n会话：小新\n目录：/Users/xuxinzhi/Documents/gowork/data-service", activity: "正在想", started: time.Now()},
+		"a2": {card: "om2", key: "k2", chat: "oc", header: "会话：协助1", activity: "正在查日志"},
+	}
+	s.NoteTool(map[string]any{"id": "a1", "tool": "x2_query_logs", "callId": "c1", "phase": "start"})
+	s.NoteTool(map[string]any{"id": "a1", "tool": "x2_query_logs", "callId": "c2", "phase": "start"})
+	s.NoteTool(map[string]any{"id": "a1", "tool": "x2_query_logs", "callId": "c1", "phase": "end", "content": "共命中 35 条 /Users/xuxinzhi/Documents/gowork/data-service"})
+	if len(got) < 3 {
+		t.Fatalf("cards=%v", got)
+	}
+	last := got[len(got)-1]
+	if !strings.Contains(last, "进行中") || !strings.Contains(last, "完成") || !strings.Contains(last, "/Users/xuxinzhi/Documents/gowork/data-service") {
+		t.Fatalf("并行状态或路径丢了：%s", last)
+	}
+	if !strings.Contains(last, "同时在跑") || !strings.Contains(last, "协助1") {
+		t.Fatalf("另一路没写上：%s", last)
+	}
+}
+
+func TestLateWorkingFrameDoesNotCoverAnswer(t *testing.T) {
+	var paints []struct{ text, stop string }
+	s := New(Hooks{
+		Patch: func(_ context.Context, _, _, _, text, stop string) error {
+			paints = append(paints, struct{ text, stop string }{text, stop})
+			return nil
+		},
+	})
+	s.throttleInterval = 30 * time.Millisecond
+	s.cfg = Config{AppID: "cli", AppSecret: "sec"}
+	run := &liveRun{card: "om", key: "stop-me", header: "已在这台电脑上处理", activity: "正在写", say: "不该留下的尾巴", started: time.Now()}
+	s.runs = map[string]*liveRun{"a1": run}
+	s.paintLive(run, s.cfg, run.card, run.renderCardText(), run.key)
+	time.Sleep(10 * time.Millisecond)
+	s.mu.Lock()
+	run.closed = true
+	s.mu.Unlock()
+	run.paintMu.Lock()
+	s.clearThrottle(run.card)
+	if err := s.paint(s.cfg, run.card, "这是最终回答", ""); err != nil {
+		t.Fatal(err)
+	}
+	run.paintMu.Unlock()
+	time.Sleep(80 * time.Millisecond)
+	s.flushThrottle(run.card)
+	if len(paints) == 0 {
+		t.Fatal("没有刷过卡片")
+	}
+	last := paints[len(paints)-1]
+	if last.text != "这是最终回答" || last.stop != "" {
+		t.Fatalf("旧的进行中帧盖住了答案：%+v", paints)
+	}
+	for _, p := range paints {
+		if strings.Contains(p.text, "正在写的末尾") || strings.Contains(p.text, "不该留下的尾巴") {
+			t.Fatalf("卡片上不该有正文尾巴：%+v", paints)
+		}
+	}
+}
+
+func TestWorkingCardKeepsTailAndRecentSteps(t *testing.T) {
+	var got []string
+	s := New(Hooks{
+		Patch: func(_ context.Context, _, _, _, text, _ string) error {
+			got = append(got, text)
+			return nil
+		},
+	})
+	s.throttleInterval = 0
+	s.cfg = Config{AppID: "cli", AppSecret: "sec"}
+	s.runs = map[string]*liveRun{
+		"a1": {card: "om", key: "k", header: "已在这台电脑上处理", activity: "正在想", started: time.Now()},
+	}
+	head := strings.Repeat("甲", 200)
+	s.NoteDelta(map[string]any{"id": "a1", "delta": head + "收尾这句。"})
+	if len(got) == 0 {
+		t.Fatal("没有刷卡片")
+	}
+	last := got[len(got)-1]
+	if strings.Contains(last, head) || strings.Contains(last, "收尾这句") || strings.Contains(last, "正在写的末尾") {
+		t.Fatalf("进行中的卡片不该贴结论：%s", last)
+	}
+	if !strings.Contains(last, "正在写") {
+		t.Fatalf("应该还看得见在写：%s", last)
+	}
+	for i := 0; i < 6; i++ {
+		s.NoteTool(map[string]any{"id": "a1", "tool": "bash", "callId": fmt.Sprintf("c%d", i), "phase": "end", "content": fmt.Sprintf("第%d条结果", i)})
+	}
+	last = got[len(got)-1]
+	if strings.Contains(last, "第0条") || strings.Contains(last, "第1条") || !strings.Contains(last, "第5条") {
+		t.Fatalf("只该留下最近几步：%s", last)
+	}
+}
+
+func TestActivityLineTicks(t *testing.T) {
+	run := &liveRun{activity: "正在想", started: time.Now().Add(-5 * time.Second), header: "已在这台电脑上处理\n目录：/tmp/repo"}
+	got := run.renderCardText()
+	if !strings.Contains(got, "目录：/tmp/repo") || !strings.Contains(got, "正在想 · 已 ") {
+		t.Fatalf("card=%q", got)
+	}
+	run.activity = "正在读文件"
+	got = run.activityLine(run.started.Add(8 * time.Second))
+	if got != "正在读文件 · 已 8 秒" {
+		t.Fatalf("activity=%q", got)
+	}
+}
+
+func TestWorkingTextNamesSessionAndDir(t *testing.T) {
+	s := New(Hooks{
+		Place: func(id string) (string, string) {
+			if id != "a1" {
+				t.Fatalf("place id=%s", id)
+			}
+			return "主对话", "/Users/xuxinzhi/Documents/gowork/data-service"
+		},
+	})
+	got := s.workingText("a1")
+	if !strings.Contains(got, "已在这台电脑上处理") || !strings.Contains(got, "会话：主对话") || !strings.Contains(got, "目录：/Users/xuxinzhi/Documents/gowork/data-service") {
+		t.Fatalf("working text=%q", got)
+	}
+}
+
 func TestWorkingCardThenResult(t *testing.T) {
 	var cards []string
 	s := New(Hooks{
@@ -473,7 +628,7 @@ func TestCloseStaleCard(t *testing.T) {
 		},
 	})
 	s.log.SetPath(filepath.Join(t.TempDir(), "feishu-rooms.json"))
-	s.log.Remember("om_old")
+	s.log.Remember("om_old", "")
 	s.stops = func(context.Context, string, string, string) ([]string, error) { return nil, nil }
 	s.closeStale("cli", "sec")
 	if id != "om_old" || text != droppedLine || stop != "" {
@@ -663,13 +818,26 @@ func TestScopesThenPullsKnownChat(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go s.watchScopes(ctx, "cli", "sec")
-	select {
-	case text := <-got:
-		if !strings.Contains(text, "你好呀") {
-			t.Fatalf("text=%s", text)
+	deadline := time.After(2 * time.Second)
+	for {
+		var found bool
+		for _, room := range s.log.Rooms() {
+			for _, m := range room.Messages {
+				if strings.Contains(m.Text, "你好呀") {
+					found = true
+				}
+			}
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("权限齐了之后没有拉取已有会话")
+		if found {
+			break
+		}
+		select {
+		case text := <-got:
+			t.Fatalf("旧消息不该再拿去回答：%s", text)
+		case <-deadline:
+			t.Fatal("权限齐了之后没有把已有会话记进记录")
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 }
 
@@ -707,17 +875,7 @@ func TestCatchUpRunsUnanswered(t *testing.T) {
 	s.catchUp(context.Background(), "cli", "sec")
 	select {
 	case text := <-got:
-		// 单聊也要带上本会话的对话记录，否则连发两条接不上。
-		// 群里没点名的那条不属于这个会话，不能混进来。
-		if !strings.Contains(text, "你好呀") || strings.Contains(text, "群里没点名") {
-			t.Fatalf("text=%s", text)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("没补上你好呀")
-	}
-	select {
-	case extra := <-got:
-		t.Fatalf("多跑了：%s", extra)
+		t.Fatalf("重启后不补答：%s", text)
 	case <-time.After(200 * time.Millisecond):
 	}
 	// 「只在被 @ 时回答」不该连历史都不补：群里说过的话要能在记录里看到。
@@ -799,20 +957,18 @@ func TestFreshChatReplaysEarlier(t *testing.T) {
 		EventID: "e1", ChatType: "p2p", MsgType: "text", Text: "在吗",
 		MessageID: "om_now", ChatID: "oc_p", At: now,
 	})
-	seen := map[string]bool{}
-	deadline := time.After(2 * time.Second)
-	for len(seen) < 2 {
-		select {
-		case text := <-got:
-			if strings.Contains(text, "你好呀") {
-				seen["hi"] = true
-			}
-			if strings.Contains(text, "在吗") {
-				seen["now"] = true
-			}
-		case <-deadline:
-			t.Fatalf("seen=%v", seen)
+	select {
+	case text := <-got:
+		if strings.Contains(text, "你好呀") || !strings.Contains(text, "在吗") {
+			t.Fatalf("只该回答新消息：%s", text)
 		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("新消息没有回答")
+	}
+	select {
+	case text := <-got:
+		t.Fatalf("旧消息又被回答了：%s", text)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 
@@ -1335,9 +1491,13 @@ func TestRetryReRunsOriginalPrompt(t *testing.T) {
 
 // 超长答案：卡片先显示头部 + 「展开全文」按钮，不点不露出全文；
 // 点击后同一张卡 patch 成完整答案。
-func TestLongAnswerFoldsAndExpands(t *testing.T) {
-	full := strings.Repeat("字", foldThreshold+100)
+// 超长答案不再挂「展开全文」按钮，改成拆成后续消息发出去。
+// 卡片本身有 4000 字硬上限，但消息条数没有；折叠按钮多数人不会点，
+// 表现就是回答被腰斩。
+func TestLongAnswerSplitsIntoFollowupMessages(t *testing.T) {
+	full := strings.Repeat("这是一段很长的回答内容。\n\n", 400)
 	var patches []string
+	var replies []string
 	s := New(Hooks{
 		Run: func(context.Context, RunRequest) (string, error) {
 			return full, nil
@@ -1349,27 +1509,28 @@ func TestLongAnswerFoldsAndExpands(t *testing.T) {
 			patches = append(patches, stopID+"|"+text)
 			return nil
 		},
+		Reply: func(_ context.Context, _, _, _, text string) (string, error) {
+			replies = append(replies, text)
+			return "om_followup", nil
+		},
 	})
 	s.cfg = Config{AppID: "cli", AppSecret: "sec", AgentID: "a1"}
 	s.dispatch(Turn{EventID: "e1", ChatType: "p2p", MsgType: "text", Text: "长答案", MessageID: "om"})
 
-	folded := ""
 	for _, p := range patches {
-		if strings.HasPrefix(p, expandAct+":om_card|") {
-			folded = p
+		if strings.HasPrefix(p, expandAct+":") {
+			t.Fatalf("长答案不该再挂展开按钮：%q", p)
 		}
 	}
-	if folded == "" {
-		t.Fatalf("超长答案缺展开按钮：%v", patches)
+	if len(replies) == 0 {
+		t.Fatal("长答案应当拆成后续消息发出")
 	}
-	if strings.Contains(folded, full) {
-		t.Fatal("折叠卡露出了全文")
+	var joined strings.Builder
+	for _, r := range replies {
+		joined.WriteString(r)
 	}
-
-	s.dispatch(Turn{EventID: "act", MsgType: "card.action", Action: expandAct, ActionID: "om_card"})
-	last := patches[len(patches)-1]
-	if !strings.Contains(last, full) {
-		t.Fatalf("展开后卡片不是全文：%q", last)
+	if !strings.Contains(joined.String(), "（续 1/") {
+		t.Fatalf("续篇应当标明序号：%v", replies)
 	}
 }
 

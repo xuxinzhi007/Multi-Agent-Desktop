@@ -13,7 +13,7 @@
 N 个 AI agent 并行工作，各自独立会话。用户可以看舰队和对话、中途插话、停止、改这个会话的模型和工作目录。
 
 **当前形态**：多 agent 会话 + 进程内工具循环（读写文件、shell、内置浏览器、会话之间派活）
-+ 五档权限模式与写操作审批（应用内卡片 **和飞书卡片**）+ 命令审计
++ 三档权限模式与写操作审批（应用内卡片 **和飞书卡片**）+ 命令审计
 + 多根工作区（主目录 + 附加目录）+ git worktree 隔离
 + 频道（共享 transcript + 投递记录）+ 知识库 + 技能 + 飞书多机器人 + Supervisor 自动拆任务。
 
@@ -282,6 +282,25 @@ running / queued --BlockAgent--> blocked
 
 每次有副作用的调用（`bash` / `write_file` / `edit_file`）追加一行到 `<dataDir>/audit.jsonl`，字段包括会话、命令或文件、状态、退出码、耗时。前端只读地拿最近记录，不提供修改入口。危险命令（根目录/系统目录递归删除、格式化、写块设备、关机重启、fork bomb）由 `shellguard` 在执行前拦下，bash 的 `Preview` 与 `Execute` 各检查一次，防绕过注册表直调。
 
+### 5.2b 提示缓存前缀：主会话与子会话（已落地）
+
+主会话的缓存键是 `cfg.SessionKey`（`internal/agent/loop_backend.go`），取这一轮的 `turnRunID`：私聊是 `agentID`、群聊是 `agentID__<channel>`、飞书是 `agentID__feishu__<chat>`，最终在 `internal/llm/chat.go` 里变成请求体的 `prompt_cache_key`。
+
+子会话（`delegate` 出来的子任务）走 `internal/agent/delegate.go` 的 `runTransientLoop`，以前**完全没设** `SessionKey`，兄弟子会话之间没有共享的缓存键。现在设为 `cfg.SessionKey = "sub_" + mode`（`mode` 是 `read` / `research` / `write` / `isolated`），同一档位的兄弟子会话共用一个缓存键。
+
+系统提示同时拆成两段：`subagentSystemParts(who, mode)` 返回 `(static, tail)`。
+
+| 段 | 内容 | 变化频率 |
+|---|---|---|
+| `static` | 角色、规则、工具说明 | 跨子会话逐字节相同 |
+| `tail` | 身份行、mode 说明、工作目录行 | 随子会话变 |
+
+工作目录行 `workspaceRootLine(workDir, extra)` 也从静态段**挪到了 tail**：`write` 档每个子会话有独立 git worktree，目录名不同；原来它拼在静态段里，等于系统提示第一个字符就分叉，兄弟之间连一个公共前缀都没有，prompt cache 完全失效。
+
+`tail` 通过 `llm.Runner` 的 `SystemTail` 字段传给上游，和主会话 loop 路径的 `System` / `SystemTail` 拆分是**同一套机制**（见 `internal/loop/loop.go` 里这两个字段的注释）。
+
+> 教训：前缀缓存是**字节级**判断。任何按会话变化的东西（工作目录、身份、档位）都必须落在尾部，混进静态段等于没有缓存。
+
 ### 5.3 Agent 间协作与父子（已落地）
 
 两条路并存：
@@ -474,20 +493,18 @@ Supervisor（`backend=supervisor`）：侧栏「自动拆任务」填一句目�
 
 ### 5.9b 权限模式与飞书审批卡（已落地）
 
-`internal/approval` 给每个会话一个权限模式。桌面输入栏的 `PermissionPicker` 与 CLI 的 `/mode`、Shift+Tab 使用同一循环：`ask` → `auto` → `full` → `readonly` → `plan`。
+`internal/approval` 给每个会话一个权限模式。桌面输入栏的 `PermissionPicker` 与 CLI 的 `/mode`、Shift+Tab 使用同一循环：`ask` → `auto` → `readonly`。旧的 `full` 按 `auto`，`plan` 按 `readonly`。
 
 | 模式 | 语义 |
 |---|---|
 | `ask` | 每次写操作都问 |
-| `auto` | 默认档：工作区内的文件编辑自动放行；bash 与其它写操作仍走审批 |
-| `full` | 全部放开：写文件和命令都不再询问（危险，用完请切回）。不是 auto |
+| `auto` | 默认档。项目内的文件修改和命令直接执行；离开项目或 git push 仍问 |
 | `readonly` | 只读，写操作**直接拒绝**，不挂卡也不等人 |
-| `plan` | 只阅读并给出计划；写文件和会改环境的命令直接拒绝，只读命令可放行 |
 
 工作目录仍是工具层的硬边界（文件工具不出目录、bash 的 cwd 就是它），审批模式不能把这条边界放开。
 无论哪一档，`shellguard` 对危险命令的拦截都照旧生效。不认识的模式一律回落 `auto`；模式会随会话落盘，重启后保持上次的档位。
 
-切模式时**还挂着的卡立刻有结果**（auto 放行工作区内文件编辑、full 放行还在等的卡、readonly / plan 拒绝），不让它们继续等到超时。
+切模式时**还挂着的卡立刻有结果**（auto 放行项目内还在等的卡，readonly 拒绝），不让它们继续等到超时。
 
 桌面审批卡与 CLI 按键卡是同一条队列：拒绝 / 允许一次 / 本会话允许；有工作区根时还可以选「本项目总是允许」。CLI 在切换会话或启动时会把还挂着的卡重新铺出来，不会因为离开那一屏就丢。决定结果会写进终端记录，桌面用一条提示说明已允许或已拒绝；另一侧（含飞书）收到 `tool.approval.done` 后收起按钮。
 
@@ -556,6 +573,23 @@ MCP 默认只读工作区 `.mcp.json`（及工作区 `.cursor/mcp.json`）和本
 界面上的版本号取自 `mygo.App.Version()`（`SystemInfo.Version`），不在前端写死字符串。
 
 `StaleBuild` 只在当前目录像一份源码树（有 `go.mod`，且不是 `/` 或用户主目录）时，把非测试 `.go` 的修改时间和本进程的可执行文件比一下。诊断面板在源码更新、进程还是旧的时提示重启。打包后的进程不做这次扫描，避免碰到桌面和文稿。
+
+### 5.12 CLI attach 的断线重连（已落地）
+
+CLI 的 attach 模式（`cli_attach.go`）订阅执行端的 `GET /api/events`。以前 `stream()` 一旦 EOF 或连接失败，只发一次 `runtime.down` 就直接 `return`，**永不重试**——执行端（占着 8780 的那个进程）重启一次，所有 attach 着的终端就永久失联，只能退出重开。
+
+现在拆成 `streamOnce()`（接一次流）加外层重连循环：
+
+| 项 | 行为 |
+|---|---|
+| 退避 | 500ms 起，每次翻倍，封顶 5s |
+| 断连 | 只有连上过才断、断一次发一次 `runtime.down` |
+| 重连成功 | 发一次 `runtime.up` |
+| 退出条件 | 只有 ctx 取消 |
+
+`remoteRuntime` 增加 `down` 原子标记：断连期间 `call()` 立刻返回「执行端断开了，正在自动重连」，不再让每条请求干等 30 秒超时。
+
+CLI 状态栏（`cli_tui_status.go`）最左边显示 `⚠ 执行端断开·重连中`，放在最前面是为了不被 `fitWidth` 截掉。
 
 ---
 
@@ -632,7 +666,7 @@ MCP 默认只读工作区 `.mcp.json`（及工作区 `.cursor/mcp.json`）和本
 | 内置浏览器 | ✅ 已落地 | `web` 工具 + 单独窗口 + 刷新菜单。**引擎是 WebKit，不是 Chrome** |
 | 飞书多机器人 | ✅ 已落地 | 长连接、双身份、权限自检、助手认领、房间只读 |
 | **飞书审批卡** | ✅ 已落地 | 卡片发在对话里，拒绝/允许一次/本会话允许；任一侧决定后另一侧收起。见 5.9b |
-| **权限模式** | ✅ 已落地 | `ask` / `auto` / `full` / `readonly` / `plan` 五档，桌面输入栏与 CLI Shift+Tab 同一循环。`full` 会放开审批（危险），工作目录仍是工具层硬边界；危险命令始终拦截 |
+| **权限模式** | ✅ 已落地 | `ask` / `auto` / `readonly` 三档，桌面输入栏与 CLI Shift+Tab 同一循环。`auto` 放行项目内的文件修改和命令；离开项目或 git push 仍问。旧的 `full` 按 `auto`、`plan` 按 `readonly`。工作目录仍是工具层硬边界；会毁掉机器的命令直接拒绝 |
 | 学习摘要 | ✅ 已落地 | 子会话或本会话自己写，不挡当前回复。飞书协助与学习助手自身不再建学习子会话 |
 | 父子会话 | ✅ 已落地 | `ParentID`，侧栏嵌套；深度上限 2 |
 | Qoder、StaleBuild、模型选择 | ✅ 已落地 | 见 5.11 |

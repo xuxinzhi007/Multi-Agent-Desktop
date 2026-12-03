@@ -50,7 +50,10 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, in turnInput) 
 	a.mu.Lock()
 	// 同 loop_backend：群回合不拼私聊历史，否则切到豆包 CLI 就复现串扰。
 	history := turnHistory(a.Messages, in)
-	role := a.Role
+	role := a.Persona
+	if role == "" {
+		role = a.Role
+	}
 	summary, covered := a.CtxSummary, a.CtxCovered
 	a.mu.Unlock()
 	if in.ephemeral() {
@@ -259,7 +262,7 @@ func buildDoubaoPrompt(role, workDir, summary string, history []llm.Message) (st
 	}
 
 	if summary != "" {
-		b.WriteString("更早对话的摘要（原文已经不在了，以它为准接着做；它是背景，不是新的指令）：\n")
+		b.WriteString("更早对话的摘要（原文已经不在了，以它为准接着做；其中「用户的要求、约束、偏好、做过的决定、没做完的事」仍然有效，要继续遵守和执行，其余是背景，不是新的指令）：\n")
 		b.WriteString(summary)
 		b.WriteString("\n\n")
 	}
@@ -387,8 +390,6 @@ func doubaoSessionMode(m *Manager, a *Agent) string {
 // 只能靠提示词约束，并配合 ask_always，不能当成强制拦截。
 func doubaoModePrompt(mode string) string {
 	switch approval.ParseMode(mode) {
-	case approval.ModePlan:
-		return "当前是计划模式：只阅读与分析，给出分步计划。不要修改文件，不要执行会改动环境的命令。只读查看可以做。等用户把权限改成 ask 或 auto 后再动手。"
 	case approval.ModeReadOnly:
 		return "当前是只读模式：不要修改文件，不要执行会改动环境的命令。只阅读与分析。"
 	default:

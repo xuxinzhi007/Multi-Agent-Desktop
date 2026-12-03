@@ -136,24 +136,20 @@ func TestCtrlCStopsTurnThenArmsExit(t *testing.T) {
 	}
 }
 
-func TestCLIUsagePrefersNpmRunCli(t *testing.T) {
-	if !strings.Contains(cliUsage, "npm run cli") {
-		t.Fatal("帮助应以 npm run cli 为例")
+func TestCLIUsageLeadsWithMad(t *testing.T) {
+	if !strings.Contains(cliUsage, "mad version") || !strings.Contains(cliUsage, "mad update") {
+		t.Fatal("帮助应写出版本和更新命令")
 	}
-	if !strings.Contains(cliUsage, "go run . -headless") {
-		t.Fatal("帮助也应提到 go run . -headless")
-	}
-	if !strings.Contains(cliUsage, "npm run cli -- -resume") {
-		t.Fatal("续接示例应以 npm run cli 为主")
+	if !strings.Contains(cliUsage, "npm run cli") || !strings.Contains(cliUsage, "go run . -headless") {
+		t.Fatal("帮助应保留仓库里的开发入口")
 	}
 	first := strings.SplitN(strings.TrimSpace(cliUsage), "\n", 3)
 	joined := strings.Join(first, "\n")
-	if !strings.Contains(joined, "npm run cli") {
-		t.Fatalf("第一条用法示例应是 npm run cli：%q", joined)
+	if !strings.Contains(joined, "mad") {
+		t.Fatalf("第一条用法示例应是 mad：%q", joined)
 	}
-	if strings.Contains(cliUsage, "mad                         在当前目录开会话") ||
-		strings.HasPrefix(strings.TrimSpace(strings.TrimPrefix(cliUsage, "用法：")), "mad ") {
-		t.Fatal("帮助不应再把 mad 当日常主入口")
+	if strings.Contains(cliUsage, "ask → auto → full") {
+		t.Fatal("帮助里的权限档应是 ask / auto / readonly")
 	}
 }
 
@@ -161,10 +157,7 @@ func TestCLISetupHintsUseNpmRunCli(t *testing.T) {
 	var stderr bytes.Buffer
 	printResumeHint(&headlessIO{errOut: &stderr}, "agent-1")
 	hint := stderr.String()
-	if !strings.Contains(hint, "npm run cli") {
-		t.Fatalf("续接提示应以 npm run cli 为例：%q", hint)
-	}
-	if strings.Contains(hint, "mad -resume") && !strings.Contains(hint, "npm run cli") {
-		t.Fatalf("续接提示不应只教 mad：%q", hint)
+	if !strings.Contains(hint, "mad -resume") {
+		t.Fatalf("续接提示应是 mad -resume：%q", hint)
 	}
 }

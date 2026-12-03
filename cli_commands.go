@@ -154,36 +154,45 @@ func (m *cliModel) applyResolvedContextWindow() {
 }
 
 func (m *cliModel) formatContextStatusBadge() string {
-	st := m.ctxStats
-	if st.WindowLimitTok <= 0 {
-		m.refreshContextStats()
-		st = m.ctxStats
+	used, limit := 0, 0
+	if u, l, ok := m.loopContext(); ok {
+		// 与自动压缩同源：循环报多少就显示多少。
+		used, limit = u, l
+	} else {
+		st := m.ctxStats
+		if st.WindowLimitTok <= 0 {
+			m.refreshContextStats()
+			st = m.ctxStats
+		}
+		if st.WindowLimitTok <= 0 {
+			return "ctx 0%"
+		}
+		used, limit = st.EstimatedTok, st.WindowLimitTok
 	}
-	if st.WindowLimitTok <= 0 {
-		return "ctx 0%"
+	pct := 0
+	if limit > 0 {
+		pct = (used * 100) / limit
 	}
 	prefix := "ctx"
-	if st.Percent >= 85 {
+	if used > limit {
+		prefix = "⚠ ctx 超出"
+	} else if pct >= 85 {
 		prefix = "⚠ ctx"
 	}
 	return fmt.Sprintf("%s %d%% (%s/%s)",
 		prefix,
-		st.Percent,
-		formatCompactTokens(st.EstimatedTok),
-		formatCompactTokens(st.WindowLimitTok),
+		pct,
+		formatCompactTokens(used),
+		formatCompactTokens(limit),
 	)
 }
 
 func permissionModeNotice(mode approval.Mode) string {
 	switch mode {
-	case approval.ModePlan:
-		return "权限模式 → plan：只读并做计划，写文件和会改环境的命令会被拒绝。切回 ask 或 auto 再动手。"
 	case approval.ModeReadOnly:
 		return "权限模式 → readonly：只读，写操作会直接拒绝，不会再询问。"
-	case approval.ModeFull:
-		return "权限模式 → full：全部放开，所有工具和命令都会直接执行、不再询问。此档危险，用完请切回 ask 或 auto。"
 	case approval.ModeAuto:
-		return "权限模式 → auto：工作区内的文件编辑可自动放行，命令和其他写操作仍可能要问。"
+		return "权限模式 → auto：项目内的文件修改和命令直接执行。离开项目或 git push 仍要确认。"
 	case approval.ModeAsk:
 		return "权限模式 → ask：谨慎模式，写操作和命令执行前都会先确认。"
 	default:
@@ -465,6 +474,10 @@ func (m *cliModel) cmdContext() string {
 	// 分两条指令只会让人少看一半。
 	fmt.Fprintf(&b, "  估算       窗口约 %s / %s tokens（%d%% · %d 条消息）\n",
 		formatCompactTokens(st.EstimatedTok), formatCompactTokens(st.WindowLimitTok), st.Percent, st.Messages)
+	// 缓存明细也挂在这里（/cost 已并进本指令）：命中率背后到底是
+	// 「压缩导致的预期重建」还是「意外失效」，只有分段才看得出。
+	b.WriteString(m.cmdUsage())
+	b.WriteString("\n")
 	return strings.TrimRight(b.String(), "\n")
 }
 
@@ -549,24 +562,28 @@ func (m *cliModel) onCompactDone(msg cliCompactDoneMsg) {
 		}
 		m.refreshContextStats()
 		var b strings.Builder
-		fmt.Fprintf(&b, "✓ 已压缩上下文：%d 条消息 → 摘要 1 份 + 最近 %d 条原文（模型用时 %s，当前窗口占用 %d%%）\n",
+		fmt.Fprintf(&b, "✓ 已压缩：%d 条 → 摘要 + 最近 %d 条原文（%s，窗口 %d%%）",
 			msg.res.Before, msg.res.After-1, humanDuration(msg.took), m.ctxStats.Percent)
 		if msg.res.Backup != "" {
-			fmt.Fprintf(&b, "压缩前的完整记录已另存：%s\n", msg.res.Backup)
+			fmt.Fprintf(&b, "\n完整记录已备份：%s", filepath.Base(msg.res.Backup))
 		}
-		b.WriteString("摘要全文（之后模型就靠它接着做，写漏了可以直接告诉它补上）：\n")
-		b.WriteString(msg.res.Summary)
+		// 摘要已注入上下文供模型接续，不在对话流里全文灌屏（原来整份摘要刷一屏噪音）。
+		if n := len([]rune(strings.TrimSpace(msg.res.Summary))); n > 0 {
+			fmt.Fprintf(&b, "\n摘要 %d 字已注入上下文；写漏了直接告诉模型补上。", n)
+		}
 		m.pushSystem(b.String())
 	}
 	m.refreshContextStats()
 	m.layout()
 }
 func (m *cliModel) startFeishu(arg string) (tea.Model, tea.Cmd) {
-	cmd, rest := splitSlash(arg)
+	cmd, _ := splitSlash(arg)
 	if cmd == "" {
 		cmd = "status"
 	}
 	switch cmd {
+	case "inbox", "msgs", "消息":
+		return m.openFeishu()
 	case "status":
 		m.pushSystem(feishuStatusText())
 		m.layout()
@@ -615,19 +632,118 @@ func (m *cliModel) startFeishu(arg string) (tea.Model, tea.Cmd) {
 			return cliFeishuDoneMsg{text: "飞书个人身份已生效：" + name}
 		}
 	default:
-		m.pushSystem("用法：/feishu status | login | logout。多余参数：" + rest)
+		m.pushSystem(feishuUsage(cmd))
 		m.layout()
 		return m, nil
 	}
 }
 
-func feishuStatusText() string {
-	tools := feishu.AgentTools(feishuAccountBook{cliSettings})
-	if len(tools) == 0 {
-		return "飞书工具没有装上。"
+// feishuUsage 是输错子命令时的提示。
+//
+// 不只说「不认识」，还要把可选值连解释一起摆出来：用户输错的场合，
+// 十有八九是不知道到底有哪几个。
+func feishuUsage(bad string) string {
+	var b strings.Builder
+	if bad != "" {
+		fmt.Fprintf(&b, "没有 /feishu %s 这个子命令。\n\n", bad)
 	}
-	res := tools[0].Execute(context.Background(), nil)
-	return res.Content
+	b.WriteString("用法：/feishu <子命令>\n")
+	b.WriteString("  inbox    看飞书新消息（主会话不受影响，等同 ^F）\n")
+	b.WriteString("  status   当前飞书身份、令牌什么时候过期（默认）\n")
+	b.WriteString("  login    在浏览器登录个人身份\n")
+	b.WriteString("  logout   退出个人身份，之后走应用身份")
+	return b.String()
+}
+
+// feishuStatusText 是 /feishu status 在终端里的样子。
+//
+// 不复用工具返回值：那段文案是给模型读的，堆在终端里既没对齐也没重点。
+// 终端这里只回答三个问题：我是谁、还能用多久、过期了该怎么办。
+func feishuStatusText() string {
+	acc, ok := feishuAccountBook{cliSettings}.Account()
+	if !ok || acc.AppID == "" {
+		return "还没有配置飞书应用。\n" +
+			"  · 在桌面端设置里填 App ID / App Secret\n" +
+			"  · 或设置环境变量 FEISHU_APP_ID / FEISHU_APP_SECRET\n" +
+			"配好后 /feishu login 拿个人身份。"
+	}
+
+	var b strings.Builder
+	b.WriteString("飞书接入\n")
+	fmt.Fprintf(&b, "  应用     %s\n", acc.AppID)
+
+	// 身份：有未过期的个人令牌就是 user，否则只能以机器人身份发消息。
+	now := time.Now().Unix()
+	userReady := acc.Access != "" && (acc.Expire <= 0 || acc.Expire > now)
+	if userReady {
+		// 名字存在凭据库里（/feishu login 时从 WhoAmI 拿的），配置里不一定有。
+		// 拿不到就不把 open_id 拉到括号里：下一行已经列了，写两遍只是噪音。
+		if who := userDisplayName(acc.AppID, acc.Name); who != "" {
+			fmt.Fprintf(&b, "  身份     个人（%s）\n", who)
+		} else {
+			b.WriteString("  身份     个人\n")
+		}
+	} else {
+		b.WriteString("  身份     机器人（应用身份）\n")
+	}
+
+	switch {
+	case acc.Expire <= 0:
+		b.WriteString("  令牌     无个人令牌\n")
+	case acc.Expire <= now:
+		fmt.Fprintf(&b, "  令牌     已过期（%s）\n", shortTime(acc.Expire))
+	default:
+		fmt.Fprintf(&b, "  令牌     %s 到期（还剩 %s）\n", shortTime(acc.Expire), humanLeft(acc.Expire-now))
+	}
+
+	if acc.OpenID != "" {
+		fmt.Fprintf(&b, "  open_id  %s\n", acc.OpenID)
+	}
+
+	b.WriteString("\n")
+	if userReady {
+		b.WriteString("  看新消息    /feishu inbox（或 ^F）\n")
+		b.WriteString("  换回机器人  /feishu logout\n")
+	} else {
+		b.WriteString("  现在只能以机器人身份说话，收不到发给你的私聊。\n")
+		b.WriteString("  运行 /feishu login 用个人身份（会打开浏览器授权）。")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// userDisplayName 找出当前登录用户的显示名。
+// 配置里没有时回退到凭据库：/feishu login 会把 WhoAmI 拿到的名字存进去。
+func userDisplayName(appID, fromConfig string) string {
+	if s := strings.TrimSpace(fromConfig); s != "" {
+		return s
+	}
+	for _, acc := range feishu.ReadAllMCPAccounts(feishu.DefaultMCPStorePath()) {
+		if acc.AppID == appID && strings.TrimSpace(acc.Name) != "" {
+			return strings.TrimSpace(acc.Name)
+		}
+	}
+	return ""
+}
+
+// shortTime 把 Unix 秒排成本地时间，不带上时区尾巴。
+func shortTime(unix int64) string {
+	return time.Unix(unix, 0).Format("2006-01-02 15:04")
+}
+
+// humanLeft 把剩余秒数说成人话。
+func humanLeft(sec int64) string {
+	switch {
+	case sec <= 0:
+		return "已过期"
+	case sec < 60:
+		return fmt.Sprintf("%d 秒", sec)
+	case sec < 3600:
+		return fmt.Sprintf("%d 分钟", sec/60)
+	case sec < 86400:
+		return fmt.Sprintf("%d 小时", sec/3600)
+	default:
+		return fmt.Sprintf("%d 天", sec/86400)
+	}
 }
 
 func feishuLogout() string {

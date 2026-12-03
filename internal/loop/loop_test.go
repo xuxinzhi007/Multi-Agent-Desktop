@@ -343,14 +343,16 @@ func TestRepeatedToolCallsBlocked(t *testing.T) {
 		{Calls: []tool.Call{tc("t")}},
 	}}
 	r, em := newRunner(m, textTool())
+	b := DefaultBudget()
+	b.MaxIterations = 4
 
-	st := r.Run(context.Background(), &State{ID: "s6", Budget: DefaultBudget()})
+	st := r.Run(context.Background(), &State{ID: "s6", Budget: b})
 
-	// 第 3 次被拦截 → 该轮无成功工具 → 触发「no progress」终止
-	if st.Phase != PhaseFailed {
-		t.Fatalf("phase = %q, want failed", st.Phase)
+	// 重复调用会被注册表拦住，但不再因为连续几轮没成功就结束这一轮。
+	if st.Phase != PhaseBudget {
+		t.Fatalf("phase = %q, want budget", st.Phase)
 	}
-	if !strings.Contains(st.StopReason, "no progress") {
+	if strings.Contains(st.StopReason, "no progress") {
 		t.Fatalf("reason = %q", st.StopReason)
 	}
 	var sawRepeat bool
@@ -377,13 +379,15 @@ func TestNoProgressTerminates(t *testing.T) {
 		{Calls: []tool.Call{tc("t")}},
 	}}
 	r, _ := newRunner(m, reg)
-	st := r.Run(context.Background(), &State{ID: "s7", Budget: DefaultBudget()})
+	b := DefaultBudget()
+	b.MaxIterations = 4
+	st := r.Run(context.Background(), &State{ID: "s7", Budget: b})
 
-	if st.Phase != PhaseFailed {
-		t.Fatalf("phase = %q", st.Phase)
+	if st.Phase != PhaseBudget {
+		t.Fatalf("phase = %q reason %q", st.Phase, st.StopReason)
 	}
-	if !strings.Contains(st.StopReason, "no progress") {
-		t.Fatalf("reason = %q", st.StopReason)
+	if strings.Contains(st.StopReason, "no progress") {
+		t.Fatalf("tool errors must stay in the turn, got %q", st.StopReason)
 	}
 }
 
@@ -697,20 +701,32 @@ func TestBadArgumentsGetMoreRoundsThanRealFailures(t *testing.T) {
 	}
 }
 
-// 失败理由要带上最后一次错误，界面上才知道为什么停。
-func TestStopReasonCarriesTheLastError(t *testing.T) {
+// 工具报错留在对话里，不再把这一轮判死。
+func TestToolErrorStaysInTheTurn(t *testing.T) {
 	reg := tool.NewRegistry()
 	reg.Register(&fakeTool{name: "t", err: true})
 	m := &scriptedModel{turns: []llm.Turn{
 		{Calls: []tool.Call{tc("t")}},
 		{Calls: []tool.Call{tc("t")}},
 		{Calls: []tool.Call{tc("t")}},
-		{Calls: []tool.Call{tc("t")}},
+		{Text: "改用别的办法"},
 	}}
 	r, _ := newRunner(m, reg)
 	st := r.Run(context.Background(), &State{ID: "s-reason", Budget: DefaultBudget()})
-	if !strings.Contains(st.StopReason, "boom") {
-		t.Fatalf("reason = %q, want the tool error in it", st.StopReason)
+	if st.Phase != PhaseDone {
+		t.Fatalf("phase = %q reason %q", st.Phase, st.StopReason)
+	}
+	if strings.Contains(st.StopReason, "no progress") {
+		t.Fatalf("reason = %q", st.StopReason)
+	}
+	var saw bool
+	for _, msg := range st.Messages {
+		if strings.Contains(msg.Content, "boom") {
+			saw = true
+		}
+	}
+	if !saw {
+		t.Fatal("tool error should remain in the conversation")
 	}
 }
 

@@ -29,26 +29,18 @@ func TestPermissionModeSwitchExplainsItself(t *testing.T) {
 	m.layout()
 
 	// 还没有会话时 Shift+Tab 也要切，并写下说明，而不是静默无效。
-	// 默认档是 auto，下一档是 full。
+	// 默认档是 auto，下一档是 readonly。
 	m.cyclePermissionMode()
 	m.layout()
 	view := m.View()
-	if !strings.Contains(view, "权限模式 → full") {
+	if !strings.Contains(view, "权限模式 → readonly") {
 		t.Fatalf("切换后应在输入框上方给出模式说明：\n%s", view)
 	}
-	if !strings.Contains(view, "全部放开") || !strings.Contains(view, "不再询问") || !strings.Contains(view, "危险") {
-		t.Fatalf("说明必须写出 full 的含义和危险性，不能只换一个名字：\n%s", view)
+	if !strings.Contains(view, "只读") || !strings.Contains(view, "直接拒绝") {
+		t.Fatalf("说明必须写出 readonly 的含义：\n%s", view)
 	}
-	if m.pendingMode != approval.ModeFull {
+	if m.pendingMode != approval.ModeReadOnly {
 		t.Fatalf("无会话时切换应记到 pendingMode，got %q", m.pendingMode)
-	}
-
-	m.applyPermissionMode(approval.ModePlan)
-	m.showPermissionModeNotice(approval.ModePlan)
-	m.layout()
-	view = m.View()
-	if !strings.Contains(view, "只读并做计划") || !strings.Contains(view, "切回 ask 或 auto") {
-		t.Fatalf("plan 的说明不对：\n%s", view)
 	}
 
 	m.applyPermissionMode(approval.ModeReadOnly)

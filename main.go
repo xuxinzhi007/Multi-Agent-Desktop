@@ -43,18 +43,25 @@ import (
 
 // API 是暴露给前端的全部能力。`mygo generate` 据此生成 typed TS client。
 // 这是单进程应用的后端服务层，所有方法通过 mygo.Bind 直接被前端调用。
+// runtimeAPI 是这次启动造出来的会话入口。终端接飞书时用它，不另做一套。
+var runtimeAPI *API
+
+// executorLock 把独立执行端独占住。界面进程不拿这把锁。
+var executorLock *feishu.Holder
+
 type API struct {
-	mgr       *agent.Manager
-	runner    *pty.Runner
-	channels  *channel.Manager
-	kb        knowledge.Store
-	settings  *config.Store
-	bot       *feishu.Hub
-	gw        *gwhost.Host
-	win       *mygo.Window
-	imageDir  string
-	shellMu   sync.Mutex
-	shellBusy map[string]bool
+	mgr        *agent.Manager
+	runner     *pty.Runner
+	channels   *channel.Manager
+	kb         knowledge.Store
+	settings   *config.Store
+	bot        *feishu.Hub
+	feishuHold *feishu.Holder
+	gw         *gwhost.Host
+	win        *mygo.Window
+	imageDir   string
+	shellMu    sync.Mutex
+	shellBusy  map[string]bool
 	// 设备授权是两段式：先拿验证码给用户看，再等他确认。
 	authMu sync.Mutex
 	auths  map[string]feishu.DeviceAuth
@@ -64,6 +71,10 @@ type API struct {
 	// 图片下载结果缓存一小会儿，避免界面反复轮询重复下载。
 	mediaMu sync.Mutex
 	media   map[string]mediaBlob
+	// 跨进程会话刷新去抖：桌面与 CLI 共用 sessions.db，别的进程新建的
+	// 会话要刷新才进得了本进程名单；每次 ListAgents 都读库太重，限频。
+	agentRefreshMu sync.Mutex
+	agentRefreshAt time.Time
 	// feishuPick 记每个飞书会话上次由哪个 agent 处理。
 	// 连发消息时复用同一个执行体，否则历史会散在不同 agent 上，用户看到的就是接不上。
 	feishuPick struct {
@@ -106,6 +117,8 @@ type ShellRequest struct {
 type CreateAgentRequest struct {
 	Name string `json:"name"`
 	Role string `json:"role"`
+	// Persona 是写进系统提示的职责指令；空则回落 Role。
+	Persona string `json:"persona,omitempty"`
 }
 
 // AgentRuntimeRequest 是设置会话运行时的参数。
@@ -1383,8 +1396,19 @@ func toAgentMessage(data any) (MessageEvent, bool) {
 		return MessageEvent{}, false
 	}
 	id, _ := m["id"].(string)
-	msg, ok := m["message"].(llm.Message)
-	if id == "" || !ok {
+	var msg llm.Message
+	switch raw := m["message"].(type) {
+	case llm.Message:
+		msg = raw
+	case map[string]any:
+		buf, err := json.Marshal(raw)
+		if err != nil || json.Unmarshal(buf, &msg) != nil {
+			return MessageEvent{}, false
+		}
+	default:
+		return MessageEvent{}, false
+	}
+	if id == "" {
 		return MessageEvent{}, false
 	}
 	evt := MessageEvent{ID: id, Message: msg}
@@ -1629,7 +1653,11 @@ func (r planRunner) Run(ctx context.Context, task *scheduler.Task) error {
 }
 
 func main() {
+	removeStaleBinary()
 	cli := parseCLI(os.Args[0], os.Args[1:])
+	if cmd := cli.releaseCommand(); cmd != "" {
+		os.Exit(runReleaseCommand(cmd))
+	}
 	// 带了 CLI 专属参数却没 -headless：旧行为是默默进 GUI、挂着不输出，
 	// 看起来就是假死。直接报参数错比让人等四十秒好。
 	if flag, ok := LooksLikeCLIInvocation(cli, os.Args[1:]); ok {
@@ -1642,7 +1670,6 @@ func main() {
 		fmt.Print(cliUsage)
 		return
 	}
-
 	cfg := llm.Config{}
 	var mgr *agent.Manager
 	var win *mygo.Window
@@ -1655,10 +1682,13 @@ func main() {
 	// emitter 把 agent 事件转成 MyGo Event 发给前端
 	var chMgr *channel.Manager
 	emit := func(event string, data any) {
-		if api != nil && api.bot != nil && (event == "agent.tool" || event == "agent.delta") {
-			if event == "agent.tool" {
+		if api != nil && api.bot != nil && (event == "agent.tool" || event == "agent.delta" || event == "agent.reasoning") {
+			switch event {
+			case "agent.tool":
 				api.bot.NoteTool(data)
-			} else {
+			case "agent.reasoning":
+				api.bot.NoteReasoning(data)
+			default:
 				api.bot.NoteDelta(data)
 			}
 		}
@@ -1716,6 +1746,7 @@ func main() {
 	// 持久化到用户数据目录
 	dataDir := mustDataDir()
 	_ = os.MkdirAll(dataDir, 0o755)
+	llm.UseQoderStore(filepath.Join(dataDir, "qoder-auth.json"))
 
 	// 会话事件日志：单文件 SQLite，生命周期跟随桌面。打不开只降级，不阻断启动。
 	if ms, memErr := memory.Open(filepath.Join(dataDir, "memory.db")); memErr != nil {
@@ -1815,43 +1846,71 @@ func main() {
 	channels := channel.NewManager()
 	chMgr = channels
 
+	if cli.Executor {
+		if gatewayAlive(gatewayBase()) {
+			log.Printf("执行端已在 %s", gatewayAddr())
+			os.Exit(0)
+		}
+		holder, err := feishu.AcquireHub(filepath.Join(dataDir, "executor.lock"))
+		if err != nil {
+			log.Printf("执行端已经有了：%v", err)
+			os.Exit(0)
+		}
+		executorLock = holder
+	} else if attachableUI(cli) {
+		if err := ensureDetachedExecutor(); err != nil {
+			log.Printf("独立执行端没起来，这个进程暂时自己承担：%v", err)
+		}
+	}
+	if cli.Headless && !cli.Executor && gatewayAlive(gatewayBase()) {
+		cliRemote = newRemoteRuntime(gatewayBase())
+		log.Printf("执行端在 %s，终端只作界面，退出不会停掉它", gatewayAddr())
+	}
+	if !cli.Headless && !cli.Executor && os.Getenv("MYGO_GENERATE") == "" && gatewayAlive(gatewayBase()) {
+		desktopRemote = true
+		log.Printf("执行端在 %s，这个窗口只作界面，退出不会停掉它", gatewayAddr())
+	}
 	var img string
-	if err := os.MkdirAll(dataDir, 0755); err == nil {
-		img = filepath.Join(dataDir, "images")
-		_ = os.MkdirAll(img, 0o755)
-		mgr.SetImageDir(img)
-		// 工具输出原文：折叠后靠它还原，所以必须和会话数据在一起。
-		mgr.SetObservDir(filepath.Join(dataDir, "observ"))
-		if err := mgr.SetStore(filepath.Join(dataDir, "agents.json")); err != nil {
-			log.Printf("load agents: %v", err)
-		}
-		// 会话读回来之后，把落盘的权限档装回审批中心。
-		// 不做这一步，用户上次选的「自动」就白选了。
-		migrateRemovedLocalSessions(mgr)
-		mgr.RestorePermissions()
+	if cliRemote == nil && !desktopRemote {
+		if err := os.MkdirAll(dataDir, 0755); err == nil {
+			img = filepath.Join(dataDir, "images")
+			_ = os.MkdirAll(img, 0o755)
+			mgr.SetImageDir(img)
+			// 工具输出原文：折叠后靠它还原，所以必须和会话数据在一起。
+			mgr.SetObservDir(filepath.Join(dataDir, "observ"))
+			if err := mgr.SetStore(filepath.Join(dataDir, "agents.json")); err != nil {
+				log.Printf("load agents: %v", err)
+			}
+			// 会话读回来之后，把落盘的权限档装回审批中心。
+			// 不做这一步，用户上次选的「自动」就白选了。
+			migrateRemovedLocalSessions(mgr)
+			mgr.RestorePermissions()
 
-		// 外部 MCP Server：后台拉起。首次 uv 可能要装依赖（几十秒），
-		// 所以不能阻塞启动；失败只记进状态，不影响应用起不来。
-		mcpMgr := mcp.NewManager()
-		mgr.SetMCP(mcpMgr)
-		initWD, _ := os.Getwd()
-		mcpServers := discoverEcosystemMCPServers(initWD, toMCPServers(effective.MCP.Servers), effective.ImportExternalMCP)
-		if feishuConfigured(settings) {
-			mcpServers = withoutFeishuMCP(mcpServers)
-		}
-		if len(mcpServers) > 0 {
-			markDone := mcpMgr.BeginStart()
-			go func() {
-				defer markDone()
-				hydrateFeishuCredsBeforeMCP(context.Background(), settings)
-				mcpMgr.StartAll(context.Background(), mcpServers)
-				log.Printf("mcp 就绪：%s", mcpMgr.Describe())
-			}()
-		} else {
-			go hydrateFeishuCredsBeforeMCP(context.Background(), settings)
-		}
-		if err := channels.SetStore(filepath.Join(dataDir, "channels.json")); err != nil {
-			log.Printf("load channels: %v", err)
+			// 外部 MCP Server：后台拉起。首次 uv 可能要装依赖（几十秒），
+			// 所以不能阻塞启动；失败只记进状态，不影响应用起不来。
+			mcpMgr := mcp.NewManager()
+			mgr.SetMCP(mcpMgr)
+			initWD, _ := os.Getwd()
+			mcpServers := discoverEcosystemMCPServers(initWD, toMCPServers(effective.MCP.Servers), effective.ImportExternalMCP)
+			if feishuConfigured(settings) {
+				mcpServers = withoutFeishuMCP(mcpServers)
+			}
+			if len(mcpServers) > 0 {
+				markDone := mcpMgr.BeginStart()
+				go func() {
+					defer markDone()
+					if feishuConfigured(settings) {
+						hydrateFeishuCredsBeforeMCP(context.Background(), settings)
+					}
+					mcpMgr.StartAll(context.Background(), mcpServers)
+					log.Printf("mcp 就绪：%s", mcpMgr.Describe())
+				}()
+			} else if feishuConfigured(settings) {
+				go hydrateFeishuCredsBeforeMCP(context.Background(), settings)
+			}
+			if err := channels.SetStore(filepath.Join(dataDir, "channels.json")); err != nil {
+				log.Printf("load channels: %v", err)
+			}
 		}
 	}
 
@@ -1880,45 +1939,33 @@ func main() {
 		return pm.Tools(workDir, agentID)
 	})
 	mgr.SetExtraTools(func(string, string) []tool.Tool {
+		if !feishuConfigured(settings) {
+			return nil
+		}
 		return feishu.AgentTools(feishuAccountBook{settings})
 	})
 
 	api = &API{mgr: mgr, runner: runner, channels: channels, kb: kbStore, settings: settings, imageDir: img}
+	runtimeAPI = api
 	roster := &channelFeed{ch: channels, api: api}
 	mgr.SetChannels(roster)
 	cliSettings = settings
-
-	// 飞书 Hub、内嵌网关、计划心跳只属于桌面路径。
-	// CLI（npm run cli / go run . -headless）不应走进这套装配。
-	if !cli.Headless {
-		attachFeishuHub(api, dataDir)
-		api.syncFeishu()
+	// 界面不接过会话。执行端退出后由 ensureDetachedExecutor 再拉起同一个独立进程。
+	if cli.Headless && cliRemote == nil {
+		_ = listenGateway(api, mgr, dataDir, &gwHost)
+	}
+	if !cli.Headless && desktopRemote {
+		go watchExecutor()
+	}
+	if !cli.Headless && !desktopRemote {
+		if feishuConfigured(settings) {
+			attachFeishuHub(api, dataDir)
+			api.syncFeishu()
+		}
 
 		// 内嵌网关：桌面进程直接挂 HTTP/SSE。初始化或监听失败只记日志，
 		// 绝不能阻断桌面启动；失败时网关指针为 nil，前端显示「未启用」。
-		gwAddr := strings.TrimSpace(os.Getenv("MAD_GATEWAY_ADDR"))
-		if gwAddr == "" {
-			gwAddr = "127.0.0.1:8780"
-		}
-		host, gwErr := gwhost.New(gwhost.Deps{
-			Manager:   mgr,
-			Approvals: mgr.Approvals(),
-			DataDir:   dataDir,
-			// 网页端走 /api/rpc 时复用同一份方法表：反射到 *API，
-			// 不另写一套端点，桌面与浏览器因此不会出现「一边有、一边没有」。
-			Invoke: gateway.RPCInvoker(api),
-		})
-		if gwErr != nil {
-			log.Printf("gateway: init failed: %v", gwErr)
-		} else {
-			if err := host.Start(gwAddr, os.Getenv("MAD_GATEWAY_TOKEN")); err != nil {
-				log.Printf("gateway: listen %s failed, desktop continues: %v", gwAddr, err)
-			} else {
-				log.Printf("gateway: listening on %s", gwAddr)
-			}
-			gwHost.Store(host)
-		}
-		api.gw = gwHost.Load()
+		_ = listenGateway(api, mgr, dataDir, &gwHost)
 
 		// 心跳在窗口创建前启动；任务只入队 Prompt，仍走现有审批与队列。
 		if planSvc != nil {
@@ -1927,7 +1974,18 @@ func main() {
 	}
 
 	if cli.Headless {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		if cli.Executor {
+			if feishuConfigured(settings) {
+				attachFeishuHub(api, dataDir)
+				api.syncFeishu()
+			}
+			log.Printf("执行端在 %s。关掉桌面或终端都不会停掉这里", gatewayAddr())
+			<-ctx.Done()
+			stop()
+			shutdownRuntime(api, mgr, gwHost.Load())
+			return
+		}
 		err := runCLI(ctx, settings, mgr, cli)
 		stop()
 		shutdownRuntime(api, mgr, gwHost.Load())
@@ -1959,35 +2017,76 @@ func main() {
 	}
 }
 
-// attachFeishuHub 只在桌面路径调用。CLI 启动不得构造 Hub。
+// listenGateway 让本进程成为执行端。地址已被占用就保持界面，不再绑第二次。
+func listenGateway(api *API, mgr *agent.Manager, dataDir string, gwHost *atomic.Pointer[gwhost.Host]) error {
+	if api == nil || mgr == nil || gwHost == nil {
+		return errors.New("gateway: missing deps")
+	}
+	host, gwErr := gwhost.New(gwhost.Deps{
+		Manager:   mgr,
+		Approvals: mgr.Approvals(),
+		DataDir:   dataDir,
+		Invoke:    gateway.RPCInvoker(api),
+	})
+	if gwErr != nil {
+		log.Printf("gateway: init failed: %v", gwErr)
+		return gwErr
+	}
+	err := host.Start(gatewayAddr(), os.Getenv("MAD_GATEWAY_TOKEN"))
+	if err != nil {
+		log.Printf("gateway: listen %s failed: %v", gatewayAddr(), err)
+	} else {
+		log.Printf("gateway: listening on %s", gatewayAddr())
+	}
+	gwHost.Store(host)
+	api.gw = gwHost.Load()
+	return err
+}
+
+func watchExecutor() {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for range t.C {
+		if gatewayAlive(gatewayBase()) {
+			continue
+		}
+		if err := ensureDetachedExecutor(); err != nil {
+			log.Printf("执行端还没回来：%v", err)
+			continue
+		}
+		log.Printf("执行端已重新拉起，这个窗口仍然只是界面")
+	}
+}
+
+// attachFeishuHub 只在执行端调用。已经有执行端时，这边不拨飞书。
 func attachFeishuHub(api *API, dataDir string) {
+	holdFeishuHub(api, dataDir, feishu.DefaultLockPath())
+}
+
+// holdFeishuHub 拿到长连接锁才拨号。锁在别的进程（通常是已经打开的终端）上时不连，
+// 避免两个进程同时收同一条飞书消息。
+func holdFeishuHub(api *API, dataDir, lockPath string) {
 	if api == nil {
 		return
 	}
-	api.bot = feishu.NewHub(feishu.Hooks{
-		Run:     api.runFeishu,
-		Show:    api.showFeishu,
-		Sees:    api.agentSees,
-		Reply:   feishu.ReplyText,
-		Working: feishu.ReplyWorking,
-		Patch:   feishu.PatchCard,
-		Dial:    feishu.Dial,
-		React:   feishu.React,
-		Claim:   api.claimFeishu,
-		Roster:  api.feishuRoster,
-		Root: func(id string) string {
-			if api.mgr == nil {
-				return id
-			}
-			return api.mgr.RootID(id)
-		},
-		Actions: feishu.ReplyActions,
-		Decide:  api.decideFeishu,
-	})
+	holder, err := feishu.AcquireHub(lockPath)
+	if err != nil {
+		log.Printf("feishu: %v", err)
+		return
+	}
+	api.feishuHold = holder
+	api.bot = feishu.NewHub(feishuRuntimeHooks(api))
 	api.bot.SetLog(filepath.Join(dataDir, "feishu-rooms.json"))
 }
 
 func openDesktopWindow(api *API) *mygo.Window {
+	return openDesktopWindowAt(api, "/")
+}
+
+func openDesktopWindowAt(api *API, url string) *mygo.Window {
+	if url == "" {
+		url = "/"
+	}
 	w := mygo.NewWindow(mygo.WindowOptions{
 		Title:           "Multi-Agent Desktop",
 		Width:           1200,
@@ -1996,7 +2095,7 @@ func openDesktopWindow(api *API) *mygo.Window {
 		MinHeight:       600,
 		BackgroundColor: "#0a0c10",
 		StateKey:        "main",
-		URL:             "/",
+		URL:             url,
 	})
 	if api != nil {
 		api.win = w
@@ -2004,6 +2103,9 @@ func openDesktopWindow(api *API) *mygo.Window {
 	// 页面用不到摄像头、麦克风和定位。不挂这个回调时，
 	// WebView 对应用自己的页面默认放行，安装后就会弹这些权限。
 	denyPagePermissions(w)
+	w.Page().OnDidFailLoad(func(e *mygo.LoadError) {
+		log.Printf("页面没有打开：%s (%d) %s", e.URL, e.Code, e.Description)
+	})
 	return w
 }
 
@@ -2047,6 +2149,20 @@ func mustHome() string {
 		return "."
 	}
 	return home
+}
+
+// mcpBinRunnable 报告 bin 目录里的 -mcp 文件能不能当入口程序用。
+//
+// Unix 上看执行位；Windows 没有执行位这个概念，os.Stat 对普通 .exe/.bat
+// 一律返回 0，按位判会把所有本机 MCP 全部当成不可执行而默默跳过。
+func mcpBinRunnable(fi os.FileInfo) bool {
+	if fi == nil || fi.IsDir() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return fi.Mode()&0o111 != 0
 }
 
 // mustDataDir 返回用户数据目录（跨平台）。
@@ -2112,6 +2228,59 @@ func (k *knowledgeProvider) SaveNote(title, body string, tags []string) (map[str
 		return nil, err
 	}
 	return noteToMap(saved), nil
+}
+
+func (k *knowledgeProvider) UpdateNote(edit agent.NoteEdit) (map[string]any, error) {
+	if k == nil || k.store == nil {
+		return nil, fmt.Errorf("知识库未初始化")
+	}
+	id := strings.TrimSpace(edit.ID)
+	if id == "" {
+		return nil, fmt.Errorf("缺少笔记 id")
+	}
+	var found knowledge.Note
+	ok := false
+	for _, n := range k.store.Query(knowledge.Query{}) {
+		if n.ID == id {
+			found = n
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		return nil, fmt.Errorf("没有这条笔记")
+	}
+	if edit.SetTitle {
+		found.Title = strings.TrimSpace(edit.Title)
+	}
+	if edit.SetBody {
+		found.Body = strings.TrimSpace(edit.Body)
+	}
+	if edit.SetTags {
+		found.Tags = edit.Tags
+	}
+	if strings.TrimSpace(found.Title) == "" || strings.TrimSpace(found.Body) == "" {
+		return nil, fmt.Errorf("标题和正文不能空")
+	}
+	saved, err := k.store.Upsert(found)
+	if err != nil {
+		return nil, err
+	}
+	return noteToMap(saved), nil
+}
+
+func (k *knowledgeProvider) DeleteNote(id string) error {
+	if k == nil || k.store == nil {
+		return fmt.Errorf("知识库未初始化")
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("缺少笔记 id")
+	}
+	if !k.store.Delete(id) {
+		return fmt.Errorf("没有这条笔记")
+	}
+	return nil
 }
 
 func (k *knowledgeProvider) ListNotes() []map[string]any {
@@ -2372,7 +2541,7 @@ func discoverEcosystemMCPServers(cwd string, base []mcp.ServerConfig, includeFor
 			}
 			full := filepath.Join(binDir, e.Name())
 			fi, serr := os.Stat(full)
-			if serr != nil || fi.IsDir() || (fi.Mode()&0o111) == 0 {
+			if serr != nil || fi.IsDir() || !mcpBinRunnable(fi) {
 				continue
 			}
 			shortName := strings.TrimSuffix(e.Name(), "-mcp")

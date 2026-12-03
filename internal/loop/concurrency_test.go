@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -255,4 +256,169 @@ func TestUnsafeToolDoesNotOverlapSafeTools(t *testing.T) {
 			t.Fatalf("不安全工具 %v 与安全工具 %s %v 重叠执行", slow, n, iv)
 		}
 	}
+}
+
+// 同一个 bash：两条只读查询一起跑，后面的写请求等它们结束再独占。
+func TestReadQueriesInOneTurnRunTogether(t *testing.T) {
+	var mu sync.Mutex
+	var trace []struct {
+		id         string
+		start, end time.Time
+	}
+	reg := tool.NewRegistry()
+	reg.Register(&queryTool{d: 80 * time.Millisecond, mu: &mu, trace: &trace})
+	calls := []tool.Call{
+		{ID: "1", Name: "bash", Input: json.RawMessage(`{"a":"get1"}`)},
+		{ID: "2", Name: "bash", Input: json.RawMessage(`{"a":"get2"}`)},
+		{ID: "3", Name: "bash", Input: json.RawMessage(`{"a":"post"}`)},
+	}
+	m := &scriptedModel{turns: []llm.Turn{{Calls: calls}, {Text: "done"}}}
+	r, _ := newRunner(m, reg)
+	st := r.Run(context.Background(), &State{ID: "query", Budget: DefaultBudget()})
+	if st.Phase != PhaseDone {
+		t.Fatalf("phase = %q reason %q", st.Phase, st.StopReason)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	byID := map[string]struct {
+		id         string
+		start, end time.Time
+	}{}
+	for _, s := range trace {
+		byID[s.id] = s
+	}
+	g1, g2, post := byID["get1"], byID["get2"], byID["post"]
+	if g1.id == "" || g2.id == "" || post.id == "" {
+		t.Fatalf("没跑全：%+v", byID)
+	}
+	if !g1.start.Before(g2.end) || !g2.start.Before(g1.end) {
+		t.Fatalf("两条查询没有重叠：%v %v", g1, g2)
+	}
+	if post.start.Before(g1.end) || post.start.Before(g2.end) {
+		t.Fatalf("写请求不该跟查询重叠：post %v get %v %v", post, g1, g2)
+	}
+}
+
+type queryTool struct {
+	d     time.Duration
+	mu    *sync.Mutex
+	trace *[]struct {
+		id         string
+		start, end time.Time
+	}
+}
+
+func (*queryTool) Name() string        { return "bash" }
+func (*queryTool) Description() string { return "query" }
+func (*queryTool) Writes() bool        { return true }
+func (*queryTool) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","properties":{"a":{"type":"string"}}}`)
+}
+func (q *queryTool) CallConcurrencySafe(in json.RawMessage) bool {
+	return strings.Contains(string(in), "get")
+}
+func (q *queryTool) Execute(ctx context.Context, in json.RawMessage) tool.Result {
+	var args struct {
+		A string `json:"a"`
+	}
+	_ = json.Unmarshal(in, &args)
+	s := time.Now()
+	select {
+	case <-time.After(q.d):
+	case <-ctx.Done():
+		return tool.Fail("cancelled")
+	}
+	e := time.Now()
+	q.mu.Lock()
+	*q.trace = append(*q.trace, struct {
+		id         string
+		start, end time.Time
+	}{id: args.A, start: s, end: e})
+	q.mu.Unlock()
+	return tool.OK("ok")
+}
+
+func TestDisjointFileWritesRunTogether(t *testing.T) {
+	var mu sync.Mutex
+	var trace []struct {
+		id         string
+		start, end time.Time
+	}
+	reg := tool.NewRegistry()
+	reg.Register(&fileWrite{d: 80 * time.Millisecond, mu: &mu, trace: &trace})
+	calls := []tool.Call{
+		{ID: "1", Name: "write_file", Input: json.RawMessage(`{"path":"a.go"}`)},
+		{ID: "2", Name: "write_file", Input: json.RawMessage(`{"path":"b.go"}`)},
+		{ID: "3", Name: "write_file", Input: json.RawMessage(`{"path":"./a.go"}`)},
+	}
+	m := &scriptedModel{turns: []llm.Turn{{Calls: calls}, {Text: "done"}}}
+	r, _ := newRunner(m, reg)
+	st := r.Run(context.Background(), &State{ID: "writes", Budget: DefaultBudget()})
+	if st.Phase != PhaseDone {
+		t.Fatalf("phase = %q reason %q", st.Phase, st.StopReason)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	byID := map[string]struct {
+		id         string
+		start, end time.Time
+	}{}
+	for _, s := range trace {
+		byID[s.id] = s
+	}
+	a, b, again := byID["a.go"], byID["b.go"], byID["./a.go"]
+	if a.id == "" || b.id == "" || again.id == "" {
+		t.Fatalf("没跑全：%+v", byID)
+	}
+	if !a.start.Before(b.end) || !b.start.Before(a.end) {
+		t.Fatalf("不同文件没有并行：%v %v", a, b)
+	}
+	if again.start.Before(a.end) {
+		t.Fatalf("同一文件的第二次写入不该跟第一次重叠：%v %v", a, again)
+	}
+}
+
+type fileWrite struct {
+	d     time.Duration
+	mu    *sync.Mutex
+	trace *[]struct {
+		id         string
+		start, end time.Time
+	}
+}
+
+func (*fileWrite) Name() string        { return "write_file" }
+func (*fileWrite) Description() string { return "write" }
+func (*fileWrite) Writes() bool        { return true }
+func (*fileWrite) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)
+}
+func (*fileWrite) WritePaths(in json.RawMessage) []string {
+	var args struct {
+		Path string `json:"path"`
+	}
+	if json.Unmarshal(in, &args) != nil || strings.TrimSpace(args.Path) == "" {
+		return nil
+	}
+	return []string{args.Path}
+}
+func (f *fileWrite) Execute(ctx context.Context, in json.RawMessage) tool.Result {
+	var args struct {
+		Path string `json:"path"`
+	}
+	_ = json.Unmarshal(in, &args)
+	s := time.Now()
+	select {
+	case <-time.After(f.d):
+	case <-ctx.Done():
+		return tool.Fail("cancelled")
+	}
+	e := time.Now()
+	f.mu.Lock()
+	*f.trace = append(*f.trace, struct {
+		id         string
+		start, end time.Time
+	}{id: args.Path, start: s, end: e})
+	f.mu.Unlock()
+	return tool.OK("ok")
 }

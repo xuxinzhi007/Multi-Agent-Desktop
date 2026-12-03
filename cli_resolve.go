@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/llm"
 )
 
@@ -310,15 +311,16 @@ func pickBestCLIProvider(providers []llm.Config) (llm.Config, bool) {
 	return llm.Config{}, false
 }
 
-// resolvedCLIModel 给出开场和状态栏该用的模型：已有会话时用该会话的配置，
-// 否则用已保存厂商里就绪的默认项，再退到全局 LLMConfig。不因此创建会话。
+// resolvedCLIModel 给出开场和状态栏该用的模型。
+// 已经有会话时只看这个会话自己的模型，没有就显示未选，不用另一份默认模型顶上。
+// 还没有会话时，才用已保存厂商里就绪的默认项。不因此创建会话。
 func resolvedCLIModel(mgr *agent.Manager, agentID string) (llm.Config, bool) {
 	if mgr == nil {
 		return llm.Config{}, false
 	}
 	if agentID != "" {
-		if cfg, ok := displayableCLIModel(mgr.LLMConfigFor(agentID)); ok {
-			return cfg, true
+		if _, exists := mgr.Get(agentID); exists {
+			return displayableCLIModel(mgr.LLMConfigFor(agentID))
 		}
 	}
 	if best, ok := pickBestCLIProvider(mgr.Providers()); ok {
@@ -443,4 +445,21 @@ func applyCLIModel(mgr *agent.Manager, id, want string) error {
 		return err
 	}
 	return mgr.SetAgentLLM(id, cfg)
+}
+
+// applyCLIPermission 把 CLI 传入的审批档（--permission）落到刚建好的会话上。
+// 空串不动作；非法值经 approval.ParseMode 回落 auto，与 ModeOf 的默认一致。
+func applyCLIPermission(mgr *agent.Manager, id, want string) error {
+	want = strings.TrimSpace(want)
+	if want == "" || mgr == nil || id == "" {
+		return nil
+	}
+	switch strings.ToLower(want) {
+	case "ask", "auto", "readonly", "full", "plan":
+	default:
+		return fmt.Errorf("未知权限档 %q（可选：ask / auto / readonly）", want)
+	}
+	m := approval.ParseMode(want)
+	mgr.SetPermissionMode(id, string(m))
+	return nil
 }

@@ -33,15 +33,20 @@ type RepoMap struct {
 	Request string
 }
 
-func (*RepoMap) Name() string          { return "repo_map" }
-func (*RepoMap) Writes() bool          { return false }
-func (*RepoMap) ConcurrencySafe() bool { return true }
+func (*RepoMap) Name() string                { return "repo_map" }
+func (*RepoMap) Writes() bool                { return false }
+func (*RepoMap) ConcurrencySafe() bool       { return true }
+func (*RepoMap) Present() tool.PresentKind   { return tool.PresentList }
+func (*RepoMap) CacheClass() tool.CacheClass { return tool.CacheScan }
 
 func (*RepoMap) Description() string {
 	return "List declarations (functions, types, consts) of Go/TS files under a directory with their line numbers, " +
-		"so you can navigate without reading whole files and pass the line to read_file as offset. " +
+		"so you can navigate without reading whole files. Line numbers are 1-based; read_file offset is the 0-based line index, so pass line-1 as offset. " +
 		"Files and declarations named in the current request, or edited earlier in this session, come first. " +
-		"Capped at ~200 lines."
+		"Each file lists at most 12 declarations. When some are omitted the footer says 完整：否; " +
+		"use focus or read_file for the rest — another page with cursor does not bring those declarations back. " +
+		"When the footer says 完整：否 and gives a cursor, pass that cursor back to continue a listing that ran out of lines. " +
+		"This is a fresh scan each call, not a stored index."
 }
 
 func (*RepoMap) Schema() json.RawMessage {
@@ -50,7 +55,8 @@ func (*RepoMap) Schema() json.RawMessage {
 		"properties": {
 			"path": {"type": "string", "description": "Directory to scan, relative to the working directory. Defaults to '.'."},
 			"focus": {"type": "string", "description": "Optional keyword; files and symbols matching it are listed first."},
-			"maxLines": {"type": "integer", "minimum": 40, "maximum": 400, "description": "Output line budget, default 220."}
+			"maxLines": {"type": "integer", "minimum": 40, "maximum": 400, "description": "Output line budget, default 220."},
+			"cursor": {"type": "integer", "minimum": 0, "description": "Skip this many lines already shown and continue the same listing."}
 		},
 		"additionalProperties": false
 	}`)
@@ -91,7 +97,11 @@ type repoFile struct {
 	rel     string
 	mod     time.Time
 	symbols []repoSymbol
-	score   int
+	// symsTotal 是 rank 截断前的声明总数。地图每个文件只列前
+	// repoMapMaxSyms 个，不把这个数记下来，页脚就只能报截断后的数，
+	// 模型会以为「这个文件一共就 12 个声明」。
+	symsTotal int
+	score     int
 }
 
 type repoSymbol struct {
@@ -108,6 +118,7 @@ func (r *RepoMap) Execute(ctx context.Context, raw json.RawMessage) tool.Result 
 		Path     string `json:"path"`
 		Focus    string `json:"focus"`
 		MaxLines int    `json:"maxLines"`
+		Cursor   int    `json:"cursor"`
 	}
 	if err := json.Unmarshal(raw, &in); err != nil {
 		res := tool.Fail("cannot parse arguments: %v", err)
@@ -132,32 +143,89 @@ func (r *RepoMap) Execute(ctx context.Context, raw json.RawMessage) tool.Result 
 	var b strings.Builder
 	lines := 0
 	shown := 0
-	// 每一行写入前都查预算：maxLines 是硬上限，输出不能是 N+1 行。
+	stopped := false
+	skipped := 0
+	page := tool.ContentPageBytes - 200
+	if page < 64 {
+		page = 64
+	}
+	skip := in.Cursor
+	if skip < 0 {
+		skip = 0
+	}
+	writeLine := func(line string) bool {
+		if skipped < skip {
+			skipped++
+			return true
+		}
+		if lines >= budget || (b.Len() > 0 && b.Len()+len(line)+1 > page) {
+			stopped = true
+			return false
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+		lines++
+		return true
+	}
+	// 每一行写入前都查预算：行数和字节都是硬上限，输出不能多出半行。
 	for _, f := range files {
-		if lines >= budget {
+		if !writeLine(f.rel) {
 			break
 		}
-		fmt.Fprintf(&b, "%s\n", f.rel)
-		lines++
 		shown++
 		for _, s := range f.symbols {
-			if lines >= budget {
-				break
-			}
 			line := fmt.Sprintf("  %d: %s %s", s.line, s.kind, s.name)
 			if s.doc != "" {
 				line += "  // " + s.doc
 			}
-			b.WriteString(line + "\n")
-			lines++
+			if !writeLine(line) {
+				break
+			}
+		}
+		if stopped {
+			break
 		}
 	}
-	if lines < budget {
-		fmt.Fprintf(&b, "\n(%d files shown, %d symbols, %dms)",
-			shown, countSymbols(files[:shown]), time.Since(start).Milliseconds())
-	}
-
 	res := tool.OK(b.String())
+	cov := tool.Coverage{
+		Active: true,
+		Scope:  "path=" + displayPath(in.Path),
+		Skip:   skip,
+	}
+	shownSyms := 0
+	totalSyms := 0
+	if shown > 0 {
+		shownSyms = countSymbols(files[:shown])
+		for _, f := range files[:shown] {
+			totalSyms += f.symsTotal
+		}
+	}
+	omitted := totalSyms - shownSyms
+	if stopped {
+		cov.Complete = false
+		cov.Cursor = fmt.Sprintf("%d", skip+lines)
+		cov.Covered = fmt.Sprintf("本页 %d 行", lines)
+		if omitted > 0 {
+			cov.Covered += fmt.Sprintf("，已列出的文件另有 %d 个声明未进入地图", omitted)
+			cov.Continue = fmt.Sprintf(
+				"同一工具，cursor=%s。被每文件上限截掉的声明不会出现在下一页，用 focus 点名或 read_file。",
+				cov.Cursor)
+		}
+	} else if omitted > 0 {
+		fmt.Fprintf(&b, "\n(%d files shown, %d/%d symbols, %dms)\n每个文件最多列 %d 个声明，另有 %d 个未列出。",
+			shown, shownSyms, totalSyms, time.Since(start).Milliseconds(), repoMapMaxSyms, omitted)
+		res.Content = b.String()
+		cov.Complete = false
+		cov.Covered = fmt.Sprintf("列出 %d/%d 个声明", shownSyms, totalSyms)
+		cov.Continue = "用 focus 点名要找的声明，或 read_file 读那个文件。不要把这一页当成这些文件的全部声明。"
+	} else {
+		fmt.Fprintf(&b, "\n(%d files shown, %d/%d symbols, %dms)",
+			shown, shownSyms, totalSyms, time.Since(start).Milliseconds())
+		res.Content = b.String()
+		cov.Complete = true
+		cov.Covered = fmt.Sprintf("%d files shown", shown)
+	}
+	res.Coverage = cov
 	res.Meta.DurationMS = int(time.Since(start).Milliseconds())
 	return res
 }
@@ -254,6 +322,7 @@ func (f *repoFile) rank(focus string, asked map[string]bool, written bool) {
 	}
 	// 稳定排序：命中的在前，其余保持源码顺序。
 	sort.SliceStable(f.symbols, func(i, j int) bool { return f.symbols[i].hit && !f.symbols[j].hit })
+	f.symsTotal = len(f.symbols)
 	if len(f.symbols) > repoMapMaxSyms {
 		f.symbols = f.symbols[:repoMapMaxSyms]
 	}

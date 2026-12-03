@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -48,6 +49,41 @@ func (m *memNotes) SaveNote(title, body string, tags []string) (map[string]any, 
 	m.items = append(m.items, n)
 	return n, nil
 }
+
+func (m *memNotes) UpdateNote(edit NoteEdit) (map[string]any, error) {
+	for i, n := range m.items {
+		id, _ := n["id"].(string)
+		if id != edit.ID {
+			continue
+		}
+		if edit.SetTitle {
+			n["title"] = edit.Title
+		}
+		if edit.SetBody {
+			n["body"] = edit.Body
+		}
+		if edit.SetTags {
+			n["tags"] = edit.Tags
+		}
+		m.items[i] = n
+		return n, nil
+	}
+	return nil, errNoNote
+}
+
+func (m *memNotes) DeleteNote(id string) error {
+	for i, n := range m.items {
+		got, _ := n["id"].(string)
+		if got != id {
+			continue
+		}
+		m.items = append(m.items[:i], m.items[i+1:]...)
+		return nil
+	}
+	return errNoNote
+}
+
+var errNoNote = errors.New("没有这条笔记")
 
 func (m *memNotes) ListNotes() []map[string]any { return m.items }
 
@@ -181,5 +217,35 @@ func TestListNotesDefaultsToAttached(t *testing.T) {
 	all := (&listNotesTool{m: m, agentID: a.ID}).Execute(context.Background(), []byte(`{"all":true}`))
 	if !strings.Contains(all.Content, "已挂约定") || !strings.Contains(all.Content, "全库噪音") || !strings.Contains(all.Content, "自动") {
 		t.Fatalf("all=true should search the library and label source: %s", all.Content)
+	}
+	if !strings.Contains(got.Content, "id n1") {
+		t.Fatalf("列表要带 id，否则改不了删不了: %s", got.Content)
+	}
+}
+
+func TestUpdateDeleteAndAttachNote(t *testing.T) {
+	var events []string
+	m := NewManager(llm.Config{}, func(event string, _ any) {
+		events = append(events, event)
+	})
+	a := m.Create("a", "甲", "r")
+	kb := &memNotes{items: []map[string]any{{"id": "n1", "title": "旧标题", "body": "旧正文", "source": "manual"}}}
+	m.SetKnowledge(kb)
+
+	upd := (&updateNoteTool{m: m, agentID: a.ID}).Execute(context.Background(), []byte(`{"id":"n1","body":"新正文"}`))
+	if upd.Status != tool.StatusOK || kb.items[0]["body"] != "新正文" || kb.items[0]["title"] != "旧标题" {
+		t.Fatalf("update: %s items=%v", upd.Content, kb.items)
+	}
+	att := (&attachNoteTool{m: m, agentID: a.ID}).Execute(context.Background(), []byte(`{"id":"n1"}`))
+	if att.Status != tool.StatusOK || len(a.Snapshot().Knowledge) != 1 {
+		t.Fatalf("attach: %s knowledge=%v", att.Content, a.Snapshot().Knowledge)
+	}
+	del := (&deleteNoteTool{m: m, agentID: a.ID}).Execute(context.Background(), []byte(`{"id":"n1"}`))
+	if del.Status != tool.StatusOK || len(kb.items) != 0 || len(a.Snapshot().Knowledge) != 0 {
+		t.Fatalf("delete: %s items=%v knowledge=%v", del.Content, kb.items, a.Snapshot().Knowledge)
+	}
+	joined := strings.Join(events, ",")
+	if !strings.Contains(joined, "knowledge.changed") || !strings.Contains(joined, "knowledge.deleted") || !strings.Contains(joined, "agent.config") {
+		t.Fatalf("events: %s", joined)
 	}
 }

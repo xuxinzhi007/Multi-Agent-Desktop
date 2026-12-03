@@ -123,6 +123,10 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 	case "/mode":
 		m.pushSystem(m.cmdMode(arg))
 	case "/agents":
+		if strings.TrimSpace(arg) == "" && m.openAgentsPicker() {
+			m.layout()
+			return m, nil
+		}
 		m.pushSystem(m.cmdAgents(arg))
 	case "/logs":
 		out, prompt := m.cmdLogs(arg)
@@ -294,11 +298,9 @@ func slashArgItems(cmds []slashCmd) map[string][]clitui.SuggestItem {
 		{Name: "init", Args: "<名>", Hint: "生成一个可执行插件脚手架", Kind: "子命令"},
 	}
 	arg["/mode"] = []clitui.SuggestItem{
-		{Name: "ask", Hint: "写文件或跑命令前询问（推荐日常）", Kind: "模式"},
-		{Name: "auto", Hint: "工作区内文件编辑自动放行，命令仍会询问", Kind: "模式"},
-		{Name: "full", Hint: "全部放开：所有工具和命令都不再询问（危险）", Kind: "模式"},
+		{Name: "ask", Hint: "写文件或跑命令前询问", Kind: "模式"},
+		{Name: "auto", Hint: "项目内的文件修改和命令直接执行", Kind: "模式"},
 		{Name: "readonly", Hint: "纯只读，禁止修改", Kind: "模式"},
-		{Name: "plan", Hint: "只阅读并给出计划，不写文件、不跑会改环境的命令", Kind: "模式"},
 	}
 	arg["/worktree"] = []clitui.SuggestItem{
 		{Name: "merge", Hint: "把隔离工作树合回主仓当前分支，成功后删除工作树和分支", Kind: "子命令"},
@@ -306,6 +308,17 @@ func slashArgItems(cmds []slashCmd) map[string][]clitui.SuggestItem {
 	}
 	arg["/paste"] = []clitui.SuggestItem{{Name: "clear", Hint: "清空待发送的附图", Kind: "子命令"}}
 	arg["/add-dir"] = []clitui.SuggestItem{{Name: "clear", Hint: "清空所有附加目录", Kind: "子命令"}}
+	arg["/feishu"] = []clitui.SuggestItem{
+		{Name: "inbox", Hint: "看飞书新消息（主会话不受影响）", Kind: "子命令"},
+		{Name: "status", Hint: "当前用的是哪个飞书身份、令牌什么时候过期", Kind: "子命令"},
+		{Name: "login", Hint: "在浏览器重新登录个人身份（浏览器授权）", Kind: "子命令"},
+		{Name: "logout", Hint: "退出个人身份，之后走应用身份", Kind: "子命令"},
+	}
+	arg["/undo"] = []clitui.SuggestItem{
+		{Name: "chat", Hint: "只撤回对话记录，保留文件改动", Kind: "子命令"},
+		{Name: "files", Hint: "只回退文件改动，保留对话", Kind: "子命令"},
+		{Name: "both", Hint: "对话和文件都撤回", Kind: "子命令"},
+	}
 	return arg
 }
 

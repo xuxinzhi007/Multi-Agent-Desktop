@@ -17,6 +17,7 @@ import (
 	"sort"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Status 是工具调用的结局。必须让模型能区分这几种情况 ——
@@ -43,6 +44,9 @@ type Meta struct {
 	// BadArgs 表示这次失败是参数不合 schema，模型改一下写法就能重试。
 	// 防打转要把它和「页面上真的做不到」分开，否则三次写错参数就把任务判死。
 	BadArgs bool `json:"badArgs,omitempty"`
+	// NoProgress 表示这次结果没有带来新的覆盖（重放的页、工作区未变的 verify）。
+	// 循环不能把它当成一轮有进展。
+	NoProgress bool `json:"noProgress,omitempty"`
 	// Path 是这次写操作改的文件（相对工作目录），Diff 是统一 diff 文本。
 	// 只在文件写工具上有值，用来给审批卡和检查器看"到底改了什么"。
 	Path string `json:"path,omitempty"`
@@ -95,11 +99,12 @@ type Call struct {
 
 // Result 是一次调用的结局。
 type Result struct {
-	CallID  string `json:"callId"`
-	Status  Status `json:"status"`
-	Content string `json:"content"`
-	Image   []byte `json:"-"`
-	Meta    Meta   `json:"meta"`
+	CallID   string   `json:"callId"`
+	Status   Status   `json:"status"`
+	Content  string   `json:"content"`
+	Image    []byte   `json:"-"`
+	Meta     Meta     `json:"meta"`
+	Coverage Coverage `json:"-"`
 }
 
 // OK 构造成功结果。
@@ -128,10 +133,14 @@ type Tool interface {
 // 所有治理逻辑集中在这里：查表、校验、去重、预算、审批、超时、截断。
 // 任何绕过 Registry 直接调 Tool.Execute 的代码都等于绕过治理。
 type Registry struct {
-	mu      sync.RWMutex
-	tools   map[string]Tool
-	seen    map[string]*seenEntry // 幂等键 -> 首个调用的结果与完成信号
-	repeats map[string]int        // 幂等键 -> 连续重复次数
+	mu    sync.RWMutex
+	tools map[string]Tool
+	// specsCache 是 Specs() 的稳定快照：Register 后清空，Specs() 按需重算。
+	// loop 每轮都会要工具声明去组 prompt，重新生成 + 排序是纯 CPU 浪费，
+	// 而且让 postChat 每轮重新 marshal 出完全相同的 tools 数组。
+	specsCache []Spec
+	seen       map[string]*seenEntry // 幂等键 -> 首个调用的结果与完成信号
+	repeats    map[string]int        // 幂等键 -> 连续重复次数
 
 	// Approver 在写操作执行前被调用。为 nil 表示不需要审批。
 	Approver Approver
@@ -139,8 +148,12 @@ type Registry struct {
 	// 用途：把"谁要改哪些文件"广播出去，让并行的会话/界面在覆盖发生前就能看见。
 	// 它不阻塞、失败不影响执行——观测永远不该让业务失败。
 	OnWrite func(call Call)
-	// MaxResultBytes 限制回填给模型的文本长度。0 表示用默认值。
+	// MaxResultBytes 限制回填给模型的文本长度。0 表示用展示预算（ContentPageBytes）。
 	MaxResultBytes int
+	// WorktreeStamp 返回 HEAD 和工作区代码指纹。verify 与扫描类用它决定能不能复用。
+	// 为空时指纹按空串计，同一进程里仍会记住没走完的游标。
+	WorktreeStamp func() string
+	open          map[string]openScan
 	// ObservDir 是观察原文的目录（会话数据目录）。非空时，被截断的输出会先
 	// 原样落盘，模型之后能用 restore_observation 取回。空则退回「裁了就没了」。
 	ObservDir string
@@ -161,8 +174,18 @@ type seenEntry struct {
 	done  bool
 }
 
+// openScan 记住某个范围还没扫完时的游标。下一次不带游标不能从第一项重扫。
+type openScan struct {
+	cursor string
+	stamp  string
+}
+
 const (
-	DefaultMaxResultBytes = 8 << 10 // 8KB
+	// DefaultMaxResultBytes 保留给仍写死 8KB 的旧注释对照。展示预算以 ContentPageBytes 为准。
+	DefaultMaxResultBytes = 8 << 10
+	// ContentPageBytes 是一次放进上下文的展示预算。
+	// 它不限制扫描是否继续。超长时注册表按完整行切开，并写明没扫完。
+	ContentPageBytes = 48 << 10
 	// DefaultTimeout 与命令默认超时（proc.DefaultTimeout）同值，
 	// 留给想给注册表显式加帽的调用方。注册表本身默认不再套这个上限。
 	DefaultTimeout = 120 * time.Second
@@ -183,7 +206,8 @@ func NewRegistry() *Registry {
 		tools:          map[string]Tool{},
 		seen:           map[string]*seenEntry{},
 		repeats:        map[string]int{},
-		MaxResultBytes: DefaultMaxResultBytes,
+		open:           map[string]openScan{},
+		MaxResultBytes: ContentPageBytes,
 	}
 }
 
@@ -192,6 +216,8 @@ func (r *Registry) Register(t Tool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.tools[t.Name()] = t
+	// 工具表变了，Specs 快照作废，下一轮 Specs() 重新生成。
+	r.specsCache = nil
 }
 
 func (r *Registry) Has(name string) bool {
@@ -213,6 +239,18 @@ func (r *Registry) Len() int {
 	return len(r.tools)
 }
 
+// CallConcurrencySaver 可选：同一个工具里，有的调用能并发，有的必须独占。
+// bash 就是这样：只读查询可以跟别的读一起跑，写命令不行。
+type CallConcurrencySaver interface {
+	CallConcurrencySafe(in json.RawMessage) bool
+}
+
+// WriteTarget 报告这一次调用会改哪些路径。
+// 返回空表示说不清（bash、未知工具）。说不清的写必须独占，不能跟别的写并行。
+type WriteTarget interface {
+	WritePaths(in json.RawMessage) []string
+}
+
 // ConcurrencySafe 报告名为 name 的工具是否可在同一轮内与其它调用并发执行。
 // 工具不存在、或未显式实现 ConcurrencySafe() 一律返回 false ——
 // 安全是白名单，不是「不是写操作就算只读」。
@@ -229,10 +267,64 @@ func (r *Registry) ConcurrencySafe(name string) bool {
 	return false
 }
 
+// CallConcurrencySafe 按这一次调用的参数决定能不能进并发批。
+// 工具实现了 CallConcurrencySaver 就以它为准，否则退回按工具名的白名单。
+func (r *Registry) CallConcurrencySafe(c Call) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	t, ok := r.tools[c.Name]
+	r.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	if cs, ok := t.(CallConcurrencySaver); ok {
+		return cs.CallConcurrencySafe(c.Input)
+	}
+	if cs, ok := t.(ConcurrencySaver); ok {
+		return cs.ConcurrencySafe()
+	}
+	return false
+}
+
+// WritePaths 返回这一次调用声明的写入路径。没实现或解析不出时是空。
+func (r *Registry) WritePaths(c Call) []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	t, ok := r.tools[c.Name]
+	r.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	wt, ok := t.(WriteTarget)
+	if !ok {
+		return nil
+	}
+	return wt.WritePaths(c.Input)
+}
+
 // Specs 返回所有工具的定义，供组装模型上下文时描述可用能力。
+//
+// 结果按名字排序并缓存：工具表在两次 Register 之间不变时，Specs 与排序结果也
+// 逐字节不变，没必要每轮重新调 Name()/Description()/Schema() 再排一遍。返回副本，
+// 调用方怎么改都不影响缓存与后续调用。
 func (r *Registry) Specs() []Spec {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
+	if r.specsCache != nil {
+		out := append([]Spec(nil), r.specsCache...)
+		r.mu.RUnlock()
+		return out
+	}
+	r.mu.RUnlock()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.specsCache != nil {
+		return append([]Spec(nil), r.specsCache...)
+	}
 	out := make([]Spec, 0, len(r.tools))
 	for _, t := range r.tools {
 		out = append(out, Spec{
@@ -242,7 +334,8 @@ func (r *Registry) Specs() []Spec {
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
+	r.specsCache = out
+	return append([]Spec(nil), out...)
 }
 
 // Spec 是给模型看的工具声明。
@@ -280,7 +373,28 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 		return done(c, res, start)
 	}
 
+	class := cacheClassOf(t)
+	stamp := ""
+	if r.WorktreeStamp != nil && (class == CacheStamp || class == CacheScan) {
+		stamp = r.WorktreeStamp()
+	}
 	fp := fingerprint(c)
+	if class == CacheStamp || class == CacheScan {
+		fp += ":" + sha256Sum([]byte(stamp))
+	}
+	cursor := argCursor(c.Input)
+	scope := scopeKey(c)
+	if class == CacheScan && cursor == "" {
+		r.mu.Lock()
+		prev, held := r.open[scope]
+		r.mu.Unlock()
+		if held && prev.stamp == stamp && prev.cursor != "" {
+			res := Fail("这个范围还没扫完，不要从头再扫。继续请带 cursor=%s", prev.cursor)
+			res.Meta.NoProgress = true
+			return done(c, res, start)
+		}
+	}
+
 	r.mu.Lock()
 	for {
 		entry, hit := r.seen[fp]
@@ -294,27 +408,43 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 			n := r.repeats[fp]
 			if n >= repeatLimit {
 				r.mu.Unlock()
+				if class == CacheRerun {
+					return done(c, Fail(
+						"%s 已经用相同参数执行过 %d 次。用对话里上一次的输出，不要再跑。",
+						c.Name, n-1), start)
+				}
 				return done(c, Fail(
 					"%s was called %d times with identical arguments and returned the same result. "+
 						"Repeating it will not produce new information — change your approach or finish.",
 					c.Name, n), start)
 			}
+			if class == CacheRerun {
+				entry.done = false
+				entry.res = Result{}
+				entry.ready = make(chan struct{})
+				break
+			}
 			r.mu.Unlock()
-			// 第 2 次没到拦截线：返回缓存结果，但附一句提示
 			prev := entry.res
 			prev.Meta.Repeated = true
 			prev.CallID = c.ID
-			prev.Content = prev.Content + "\n\n(note: you already called this with the same arguments; result is identical)"
+			switch class {
+			case CacheStamp:
+				prev.Meta.NoProgress = true
+				prev.Content += "\n\n工作区未变，这是上一次 verify 的重放。"
+			case CacheScan:
+				prev.Meta.NoProgress = true
+				prev.Content += "\n\n工作区未变，重放上一页。"
+			default:
+				prev.Content += "\n\n(note: you already called this with the same arguments; result is identical)"
+			}
 			return done(c, prev, start)
 		}
-		// 首个同参数调用还在跑：占位期不能把空 Result{} 交出去。
-		// 挂在完成信号上等它落定，再回到判定循环走「重复调用」逻辑。
 		ready := entry.ready
 		r.mu.Unlock()
 		select {
 		case <-ready:
 		case <-ctx.Done():
-			// 等待期间运行被取消：未跑完的调用不伪造成功，按既有失败风格回填。
 			return done(c, Fail("cancelled"), start)
 		}
 		r.mu.Lock()
@@ -380,17 +510,33 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 	}
 
 	res.CallID = c.ID
-	res = r.truncate(res)
+	if class == CacheScan && cursor != "" {
+		r.mu.Lock()
+		prev, held := r.open[scope]
+		r.mu.Unlock()
+		if held && prev.stamp != stamp && presentKindOf(t) == PresentList {
+			res.Coverage.Rescan = true
+		}
+	}
+	res = r.present(t, res)
 
 	r.mu.Lock()
 	entry := r.seen[fp]
-	if res.Status == StatusOK || res.Status == StatusTimeout {
+	keep := res.Status == StatusOK || res.Status == StatusTimeout || res.Status == StatusTruncated
+	if keep {
 		if entry == nil {
 			entry = &seenEntry{ready: make(chan struct{})}
 			r.seen[fp] = entry
 		}
 		entry.res = res
 		entry.done = true
+		if class == CacheScan && res.Coverage.Active {
+			if res.Coverage.Complete {
+				delete(r.open, scope)
+			} else if res.Coverage.Cursor != "" {
+				r.open[scope] = openScan{cursor: res.Coverage.Cursor, stamp: stamp}
+			}
+		}
 	} else {
 		delete(r.seen, fp)
 		delete(r.repeats, fp)
@@ -407,37 +553,44 @@ func (r *Registry) Invoke(ctx context.Context, c Call) Result {
 	return done(c, res, start)
 }
 
-// truncate 把超长结果裁到头尾各半。
-//
-// 为什么是头尾而不是只留头：工具输出（尤其是编译日志、报错）
-// 结论往往在末尾，只截头会把最关键的信息扔掉。
-func (r *Registry) truncate(res Result) Result {
-	limit := r.MaxResultBytes
-	if limit <= 0 {
-		limit = DefaultMaxResultBytes
+func (r *Registry) saveObservation(res Result) bool {
+	if r.ObservDir == "" || res.CallID == "" {
+		return false
 	}
-	raw := len(res.Content)
-	res.Meta.BytesRaw = raw
-	if raw <= limit {
-		res.Meta.BytesSent = raw
-		return res
+	if _, err := SaveObservation(r.ObservDir, res.CallID, []byte(res.Content)); err != nil {
+		log.Printf("tool: 留存观察原文失败 call=%s: %v", res.CallID, err)
+		return false
 	}
-	// 先留存完整原文，再裁。顺序不能反：裁过之后 head/tail 之外的内容就找不回来了。
-	if r.ObservDir != "" && res.CallID != "" {
-		if _, err := SaveObservation(r.ObservDir, res.CallID, []byte(res.Content)); err != nil {
-			log.Printf("tool: 留存观察原文失败 call=%s: %v", res.CallID, err)
-		}
+	return true
+}
+
+// clipPrefixBytes 取前 n 个字节，并退回到完整的 UTF-8 字符。
+func clipPrefixBytes(s string, n int) string {
+	if n >= len(s) {
+		return s
 	}
-	half := limit / 2
-	head := res.Content[:half]
-	tail := res.Content[raw-half:]
-	marker := fmt.Sprintf(
-		"\n\n... [%d bytes omitted; output truncated] ...\n\n", raw-limit)
-	res.Content = head + marker + tail
-	res.Status = StatusTruncated
-	res.Meta.Truncated = true
-	res.Meta.BytesSent = len(res.Content)
-	return res
+	if n < 0 {
+		n = 0
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// clipSuffixBytes 取后 n 个字节，并前进到完整的 UTF-8 字符。
+func clipSuffixBytes(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	i := len(s) - n
+	if i < 0 {
+		i = 0
+	}
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	return s[i:]
 }
 
 func done(c Call, res Result, start time.Time) Result {
@@ -473,6 +626,7 @@ func (r *Registry) Reset() {
 	defer r.mu.Unlock()
 	r.seen = map[string]*seenEntry{}
 	r.repeats = map[string]int{}
+	r.open = map[string]openScan{}
 }
 
 // statusFromContext 把 ctx 的结束原因收成工具结局：超时是超时，取消是已停止。
