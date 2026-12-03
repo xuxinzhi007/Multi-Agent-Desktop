@@ -6,23 +6,37 @@
 
 ## 运行
 
-需要本机已安装 Git、Go 和 Node.js（生成 IPC 绑定需要 Node ≥ 22.6，或使用 Bun）。在本仓库根目录执行：
+装好之后，在项目目录里执行 `mad`。当前目录就是工作区。第一次会提示配置模型。看版本用 `mad version`，有新版本时按它写的 `mad update`。
 
-```bash
-npm install
-npm run cli                 # 以当前目录为工作区
-npm run cli -- -C ~/你的项目   # 以指定项目为工作区
+Windows（PowerShell）：
+
+```powershell
+irm https://github.com/xuxinzhi007/Multi-Agent-Desktop/releases/latest/download/install.ps1 | iex
 ```
 
-`npm run cli` 等价于 `go run . -headless`。在哪个目录启动（或用 `-C` 指定哪个目录），就以哪个目录为工作区。第一次使用会提示配置模型。
+macOS / Linux：
+
+```bash
+curl -fsSL https://github.com/xuxinzhi007/Multi-Agent-Desktop/releases/latest/download/install.sh | sh
+```
+
+装完要新开一个终端，再输入 `mad`。程序放在用户目录（Windows 是 `%LOCALAPPDATA%\mad\`，macOS / Linux 是 `~/.local/bin/`），并把这个目录写进用户 PATH。不需要管理员。当前没有代码签名，Windows 第一次打开可能被系统拦截。
 
 常用参数：
 
 ```bash
-npm run cli -- -p "解释这个函数"     # 只问一次，打完退出
-npm run cli -- -resume               # 接着当前目录最近的会话
-npm run cli -- -C ~/proj -m 2        # 换目录、换第 2 个已保存模型
-npm run cli -- -h                    # 全部参数
+mad -p "解释这个函数"     # 只问一次，打完退出
+mad -resume               # 接着当前目录最近的会话
+mad -C ~/proj -m 2        # 换目录、换第 2 个已保存模型
+mad -h                    # 全部参数
+```
+
+在这个仓库里开发，需要本机已安装 Git、Go 和 Node.js（生成 IPC 绑定需要 Node ≥ 22.6，或使用 Bun）：
+
+```bash
+npm install
+npm run cli                 # 等价于 go run . -headless
+npm run cli -- -C ~/你的项目
 ```
 
 可选桌面窗口：开发用 `npm run dev`，打包用 `npm run build`（含 NSIS 安装包）或 `npm run build:app`（仅可执行文件，跳过安装包）。当前没有经过平台签名的安装包，自己编译的应用在别人机器上可能被系统拦截。

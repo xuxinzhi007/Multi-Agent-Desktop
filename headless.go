@@ -770,27 +770,27 @@ func shutdownRuntime(api *API, mgr *agent.Manager, gw *gwhost.Host) {
 }
 
 const cliUsage = `用法：
-  npm run cli                      在当前目录开始（已配置过模型即可直接交代任务）
-  npm run cli -- "任务"            位置参数是任务（不是目录）
-  npm run cli -- -p "问题"         只问一次，打完结果退出
-  npm run cli -- -p "问题" --output-format json
+  mad                              在当前目录开始（已配置过模型即可直接交代任务）
+  mad "任务"                       位置参数是任务（不是目录）
+  mad -p "问题"                    只问一次，打完结果退出
+  mad -p "问题" --output-format json
                                  只问一次，stdout 只打一条 JSON（适合脚本）
-  npm run cli -- -resume           接着当前目录最近的会话
-  npm run cli -- -agent <id>       指定会话
-  npm run cli -- -m <模型>         序号 / provider / provider/model
-  npm run cli -- -C <目录>         切到指定目录（默认是当前目录）
-  npm run cli -- -h                看这段
+  mad -resume                      接着当前目录最近的会话
+  mad -C <目录>                    切到指定目录（默认是当前目录）
+  mad version                      看版本。有更新时会写出 mad update
+  mad update                       换成 GitHub 上的最新版
+  mad -h                           看这段
 
 交互模式（有终端）：
-  Shift+Tab 或 /mode 切换审批档：ask → auto → full → readonly → plan
+  Shift+Tab 或 /mode 切换审批档：ask → auto → readonly
   进度、工具行、改动明细都打在 stderr；stdout 只留模型回答。
   长任务可以用 Esc 停当前这一轮，队列里没跑的会一并清掉。
 
 脚本模式（-p，没有交互终端）：
   写操作、bash 都需要审批，而无终端时审批一律按拒绝，不会偷偷放行。
   只读命令（ls / find / grep / git status / cat 等）自动放行。
-  要跑会改环境的命令，先把这个会话改成 auto 或 full：
-    npm run cli -- -p "任务" --permission full
+  要跑会改环境的命令，先把这个会话改成 auto：
+    mad -p "任务" --permission auto
   或把会话档位写进配置（会随会话保存）。
 
 退出码：
@@ -800,7 +800,7 @@ const cliUsage = `用法：
   3  被审批拒绝
   4  无交互终端且操作需要审批
 
-等价写法：go run . -headless …  或 multi-agent-desktop-app -headless …
+在仓库里开发：npm run cli（等价于 go run . -headless）。
 `
 
 // reportVerifyOutcome 在 verify 没过时说清楚。

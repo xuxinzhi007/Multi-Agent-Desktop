@@ -1653,7 +1653,11 @@ func (r planRunner) Run(ctx context.Context, task *scheduler.Task) error {
 }
 
 func main() {
+	removeStaleBinary()
 	cli := parseCLI(os.Args[0], os.Args[1:])
+	if cmd := cli.releaseCommand(); cmd != "" {
+		os.Exit(runReleaseCommand(cmd))
+	}
 	// 带了 CLI 专属参数却没 -headless：旧行为是默默进 GUI、挂着不输出，
 	// 看起来就是假死。直接报参数错比让人等四十秒好。
 	if flag, ok := LooksLikeCLIInvocation(cli, os.Args[1:]); ok {

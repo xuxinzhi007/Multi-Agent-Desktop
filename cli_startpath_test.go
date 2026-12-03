@@ -228,11 +228,8 @@ func TestCLIOpeningWithoutProvidersShowsNoModel(t *testing.T) {
 	if !strings.Contains(err.Error(), "还没有配置模型") {
 		t.Fatalf("应保留向导/未配置错误：%v", err)
 	}
-	if !strings.Contains(err.Error(), "npm run cli") {
-		t.Fatalf("未配置报错应以 npm run cli 为例：%v", err)
-	}
-	if strings.Contains(err.Error(), "运行 mad") {
-		t.Fatalf("未配置报错不应把 mad 当主入口：%v", err)
+	if !strings.Contains(err.Error(), "运行 mad") {
+		t.Fatalf("未配置报错应让人运行 mad：%v", err)
 	}
 }
 

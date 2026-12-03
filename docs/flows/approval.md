@@ -5,11 +5,11 @@
 ```mermaid
 flowchart TD
   start["工具要写文件或跑命令"] --> mode{"这一档怎么处理？"}
-  mode -->|"只读 / 计划且会改环境"| deny["直接拒绝"]
-  mode -->|自动放行| ok["放行并执行"]
-  mode -->|需要询问| ask["弹出审批"]
-  ask -->|允许| ok
-  ask -->|拒绝| deny
+  mode -->|readonly| deny["直接拒绝"]
+  mode -->|auto| ok["项目内放行"]
+  mode -->|ask| card["弹出审批"]
+  card -->|允许| ok
+  card -->|拒绝| deny
 ```
 
 默认档是 `auto`：项目内的文件修改和命令直接执行。离开项目或 `git push` 仍要问。`ask` 每次都问。`readonly` 拒绝会改环境的操作。会毁掉机器的命令直接拒绝，不弹审批。审批可以选择允许本次、本会话记住，或拒绝；没有交互终端时（例如 `-p`），写操作审批会被拒绝，不会偷偷放行。

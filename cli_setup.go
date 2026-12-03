@@ -24,7 +24,7 @@ func rejectBroadCLIDir(dir string) error {
 		return nil
 	}
 	if workdir.TooBroad(dir) {
-		return fmt.Errorf("%s\n请先进入一个项目目录再运行 npm run cli，例如：cd 你的仓库 && npm run cli", workdir.RejectReason)
+		return fmt.Errorf("%s\n请先进入一个项目目录再运行 mad，例如：cd 你的仓库 && mad", workdir.RejectReason)
 	}
 	return nil
 }
@@ -37,7 +37,7 @@ func printResumeHint(h *headlessIO, agentID string) {
 	if h != nil && h.errOut != nil {
 		w = h.errOut
 	}
-	fmt.Fprintln(w, "接着上次会话：npm run cli -- -resume")
+	fmt.Fprintln(w, "接着上次会话：mad -resume")
 }
 
 func ensureCLIModelConfigured(h *headlessIO, mgr *agent.Manager) error {
@@ -55,7 +55,7 @@ func ensureCLIModelConfigured(h *headlessIO, mgr *agent.Manager) error {
 		return nil
 	}
 	if h == nil || !h.inputIsTTY() {
-		return errors.New("还没有配置模型。在终端运行 npm run cli，按提示填写厂商、API Key 和模型。")
+		return errors.New("还没有配置模型。在终端运行 mad，按提示填写厂商、API Key 和模型。")
 	}
 	return guideCLISetup(h, cliSettings, mgr)
 }

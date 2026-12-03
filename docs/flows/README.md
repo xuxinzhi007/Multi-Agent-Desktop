@@ -2,7 +2,7 @@
 
 每个主题一份短文档：先看流程图，再对照几个源文件。总览仍在 [docs/onboarding.md](../onboarding.md)。
 
-日常入口是 `npm run cli`（等价于 `go run . -headless`）。文档与代码不符时以代码为准。
+日常入口是 `mad`。在仓库里开发用 `npm run cli`（等价于 `go run . -headless`）。文档与代码不符时以代码为准。
 
 - [系统怎么拼在一起](architecture.md)
 - [一条请求怎么走完](request-turn.md)
