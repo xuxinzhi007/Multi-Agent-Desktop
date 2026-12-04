@@ -148,8 +148,8 @@ func TestCLIUsageLeadsWithMad(t *testing.T) {
 	if !strings.Contains(joined, "mad") {
 		t.Fatalf("第一条用法示例应是 mad：%q", joined)
 	}
-	if !strings.Contains(cliUsage, "ask → auto → full → readonly") {
-		t.Fatal("帮助里的权限档应包含 full")
+	if !strings.Contains(cliUsage, "ask → auto → readonly") || !strings.Contains(cliUsage, "/mode full") {
+		t.Fatal("帮助里 Shift+Tab 不应经过 full，full 只能写明用 /mode full")
 	}
 }
 

@@ -493,7 +493,7 @@ Supervisor（`backend=supervisor`）：侧栏「自动拆任务」填一句目�
 
 ### 5.9b 权限模式与飞书审批卡（已落地）
 
-`internal/approval` 给每个会话一个权限模式。桌面输入栏的 `PermissionPicker` 与 CLI 的 `/mode`、Shift+Tab 使用同一循环：`ask` → `auto` → `full` → `readonly`。旧的 `plan` 按 `readonly`。
+`internal/approval` 给每个会话一个权限模式。桌面菜单可以选 `full`。CLI 的 Shift+Tab 只在 `ask` → `auto` → `readonly` 里转，`full` 用 `/mode full` 进入。旧的 `plan` 按 `readonly`。
 
 | 模式 | 语义 |
 |---|---|

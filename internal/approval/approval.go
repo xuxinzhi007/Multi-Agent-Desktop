@@ -106,9 +106,10 @@ func ParseMode(s string) Mode {
 	}
 }
 
-// CycleModes 是 Shift+Tab 的顺序：ask → auto → full → readonly，再回到 ask。
+// CycleModes 是 Shift+Tab 的顺序：ask → auto → readonly，再回到 ask。
+// full 不在这一圈里。它会放行所有命令，只能用 /mode full 显式进入。
 func CycleModes() []Mode {
-	return []Mode{ModeAsk, ModeAuto, ModeFull, ModeReadOnly}
+	return []Mode{ModeAsk, ModeAuto, ModeReadOnly}
 }
 
 // NextMode 返回循环里的下一档。不认识的值按 ParseMode 落到 auto 再往下切。

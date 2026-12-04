@@ -309,8 +309,8 @@ func TestModeFullAllowsWritesAndCommandsWithoutPrompt(t *testing.T) {
 	}
 }
 
-func TestModeCycleOrderIncludesFull(t *testing.T) {
-	want := []Mode{ModeAsk, ModeAuto, ModeFull, ModeReadOnly}
+func TestModeCycleSkipsFull(t *testing.T) {
+	want := []Mode{ModeAsk, ModeAuto, ModeReadOnly}
 	if got := CycleModes(); len(got) != len(want) {
 		t.Fatalf("CycleModes=%v want %v", got, want)
 	}
@@ -319,8 +319,11 @@ func TestModeCycleOrderIncludesFull(t *testing.T) {
 			t.Fatalf("CycleModes[%d]=%q want %q", i, got, m)
 		}
 	}
-	if NextMode(ModeAsk) != ModeAuto || NextMode(ModeAuto) != ModeFull || NextMode(ModeFull) != ModeReadOnly || NextMode(ModeReadOnly) != ModeAsk {
-		t.Fatalf("循环不对：ask→%s auto→%s full→%s readonly→%s", NextMode(ModeAsk), NextMode(ModeAuto), NextMode(ModeFull), NextMode(ModeReadOnly))
+	if NextMode(ModeAsk) != ModeAuto || NextMode(ModeAuto) != ModeReadOnly || NextMode(ModeReadOnly) != ModeAsk {
+		t.Fatalf("循环不对：ask→%s auto→%s readonly→%s", NextMode(ModeAsk), NextMode(ModeAuto), NextMode(ModeReadOnly))
+	}
+	if NextMode(ModeFull) != ModeAuto {
+		t.Fatalf("full 不在 Shift+Tab 里，下一档应回到 auto，实际 %s", NextMode(ModeFull))
 	}
 }
 

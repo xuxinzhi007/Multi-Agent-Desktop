@@ -782,7 +782,7 @@ const cliUsage = `用法：
   mad -h                           看这段
 
 交互模式（有终端）：
-  Shift+Tab 或 /mode 切换审批档：ask → auto → full → readonly
+  Shift+Tab 或 /mode 切换审批档：ask → auto → readonly。全部放开用 /mode full
   进度、工具行、改动明细都打在 stderr；stdout 只留模型回答。
   长任务可以用 Esc 停当前这一轮，队列里没跑的会一并清掉。
 
