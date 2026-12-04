@@ -91,7 +91,7 @@ func (s *API) AgentPermission(agentID string) string {
 //	auto     默认档：工作区根内的文件编辑直接执行；命令仍走审批
 //	full     全部放开：写文件和命令都不再询问。不是 auto。工作目录边界和危险命令拦截仍然有效
 //	readonly 只读，写操作直接拒绝
-//	plan     旧档，按 readonly 处理
+//	plan     计划：只读命令可以执行，写文件和会改环境的命令直接拒绝
 //
 // 工作目录是工具层的硬边界，任何一档都放不开它；
 // shellguard 对危险命令的拦截也不受模式影响。
@@ -108,6 +108,7 @@ func (s *API) SetAgentPermission(agentID, mode string) (string, error) {
 	m := approval.ParseMode(mode)
 	c.SetMode(agentID, m)
 	s.mgr.SetPermissionMode(agentID, string(m))
+	rememberUserPermission(string(m))
 	// 改档后还挂着的卡按新档位收口：readonly 一律拒绝；
 	// auto 只放行挂卡时就已经符合自动档的文件编辑（工作区根内）；
 	// 命令卡留着。full 把还挂着的卡全部放行。

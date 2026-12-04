@@ -95,7 +95,8 @@ func (s *API) feishuSetMode(agentID, mode string) (bool, string) {
 	default:
 		return false, ""
 	}
-	s.mgr.Approvals().SetMode(agentID, next)
+	s.mgr.SetPermissionMode(agentID, string(next))
+	rememberUserPermission(string(next))
 	return true, string(next)
 }
 

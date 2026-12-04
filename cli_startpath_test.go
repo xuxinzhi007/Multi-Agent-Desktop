@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/clitui"
 	"multi-agent-desktop/internal/llm"
 )
@@ -164,6 +165,31 @@ func TestCLIOpeningShowsSavedModelWithoutSession(t *testing.T) {
 	got := mgr.LLMConfigFor(m.agentID)
 	if got.Provider != "deepseek" || got.Model != "deepseek-chat" {
 		t.Fatalf("新建会话未用开场显示的默认模型：%+v", got)
+	}
+}
+
+func TestCLIOpeningKeepsLastModeAndModel(t *testing.T) {
+	cwd := testWorkDir(t)
+	mgr := agent.NewManager(llm.Config{Provider: "qoder", Model: "GLM-5.3-Flash"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	mgr.SetProviders([]llm.Config{{Provider: "deepseek", APIKey: "sk-test", Model: "deepseek-chat"}})
+	mgr.SetApprovals(approval.New(func(string, any) {}))
+	mgr.SetPreferredPermission(string(approval.ModeFull))
+
+	m := newCLIModel(context.Background(), mgr, "", cwd, false)
+	m.width, m.height = 120, 28
+	m.layout()
+	line := m.statusLine()
+	if !strings.Contains(line, "qoder/GLM-5.3-Flash") || !strings.Contains(line, "full") {
+		t.Fatalf("开场应带上次的模型和审批档：%q", line)
+	}
+	_, _ = m.submit("做一件事")
+	got := mgr.LLMConfigFor(m.agentID)
+	if got.Provider != "qoder" || got.Model != "GLM-5.3-Flash" {
+		t.Fatalf("新建会话没用上次的模型：%+v", got)
+	}
+	if mgr.Approvals().ModeOf(m.agentID) != approval.ModeFull {
+		t.Fatalf("新建会话没用上次的审批档：%s", mgr.Approvals().ModeOf(m.agentID))
 	}
 }
 

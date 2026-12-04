@@ -29,6 +29,8 @@ const FileName = "config.json"
 // Settings 是应用级设置。模型不在这里预置。
 type Settings struct {
 	LLM llm.Config `json:"llm"`
+	// PermissionMode 是上次选中的审批档。新建会话从这里接着用，不回到默认档。
+	PermissionMode string `json:"permissionMode,omitempty"`
 	// Providers 是已保存的服务厂商。模型不在这里选，只存地址和 Key。
 	Providers []llm.Config `json:"providers,omitempty"`
 	// WorkDir 是新建会话的默认工作目录。空则用应用数据目录下的 workspace，不用用户主目录。
@@ -215,6 +217,15 @@ func (s *Store) Get() Settings {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.cur
+}
+
+// SetPermissionMode 记下上次选中的审批档并落盘。
+func (s *Store) SetPermissionMode(mode string) error {
+	s.mu.Lock()
+	s.cur.PermissionMode = strings.TrimSpace(mode)
+	next := s.cur
+	s.mu.Unlock()
+	return s.write(next)
 }
 
 // SetLLM 更新模型配置并落盘。

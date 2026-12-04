@@ -10,6 +10,7 @@ import (
 
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/approval"
+	"multi-agent-desktop/internal/config"
 	"multi-agent-desktop/internal/llm"
 )
 
@@ -48,6 +49,8 @@ func resolveCLIView(mgr *agent.Manager, agentID, cwd, wantModel string) cliView 
 		if mgr.Approvals() != nil {
 			view.ApprovalMode = string(mgr.Approvals().ModeOf(agentID))
 		}
+	} else if mgr != nil {
+		view.ApprovalMode = mgr.PreferredPermission()
 	}
 	view.OpeningLine = cliOpeningText(cwd, view.ModelLabel, view.HasModel)
 	return view
@@ -80,14 +83,20 @@ func ensureAgentModelReady(mgr *agent.Manager, a *agent.Agent) {
 		return
 	}
 	rawCur := a.EffectiveLLM(mgr)
-	cur := llm.ApplyDefaults(rawCur)
-	curReady := cur.Model != "" && providerReadyForCLI(cur)
-	if !curReady {
-		if best, ok := pickBestCLIProvider(mgr.Providers()); ok {
-			_ = mgr.SetAgentLLM(a.ID, best)
+	if rawCur.Provider != "" && rawCur.Model != "" && rawCur.Provider != "mock" {
+		cur := llm.ApplyDefaults(rawCur)
+		if cur.Model != rawCur.Model {
+			_ = mgr.SetAgentLLM(a.ID, cur)
 		}
-	} else if cur.Model != rawCur.Model {
-		_ = mgr.SetAgentLLM(a.ID, cur)
+		return
+	}
+	remembered := mgr.LLMConfig()
+	if remembered.Provider != "" && remembered.Model != "" && remembered.Provider != "mock" {
+		_ = mgr.SetAgentLLM(a.ID, remembered)
+		return
+	}
+	if best, ok := pickBestCLIProvider(mgr.Providers()); ok {
+		_ = mgr.SetAgentLLM(a.ID, best)
 	}
 }
 
@@ -323,11 +332,14 @@ func resolvedCLIModel(mgr *agent.Manager, agentID string) (llm.Config, bool) {
 			return displayableCLIModel(mgr.LLMConfigFor(agentID))
 		}
 	}
+	remembered := mgr.LLMConfig()
+	if remembered.Provider != "" && remembered.Model != "" && remembered.Provider != "mock" {
+		if cfg, ok := displayableCLIModel(remembered); ok {
+			return cfg, true
+		}
+	}
 	if best, ok := pickBestCLIProvider(mgr.Providers()); ok {
 		return best, true
-	}
-	if cfg, ok := displayableCLIModel(mgr.LLMConfig()); ok {
-		return cfg, true
 	}
 	for _, p := range mgr.Providers() {
 		if cfg, ok := displayableCLIModel(p); ok {
@@ -444,7 +456,11 @@ func applyCLIModel(mgr *agent.Manager, id, want string) error {
 	if err != nil {
 		return err
 	}
-	return mgr.SetAgentLLM(id, cfg)
+	if err := mgr.SetAgentLLM(id, cfg); err != nil {
+		return err
+	}
+	rememberUserModel(mgr, mgr.LLMConfigFor(id))
+	return nil
 }
 
 // applyCLIPermission 把 CLI 传入的审批档（--permission）落到刚建好的会话上。
@@ -461,5 +477,74 @@ func applyCLIPermission(mgr *agent.Manager, id, want string) error {
 	}
 	m := approval.ParseMode(want)
 	mgr.SetPermissionMode(id, string(m))
+	rememberUserPermission(string(m))
 	return nil
+}
+
+// rememberUserModel 把这次选中的模型记成下次新建会话的默认。
+// 不把密钥再抄一份：地址和 Key 仍从已保存的厂商连接里补。
+func rememberUserModel(mgr *agent.Manager, cfg llm.Config) {
+	if mgr == nil || cfg.Provider == "" || cfg.Provider == "mock" || cfg.Model == "" {
+		return
+	}
+	kept := llm.Config{Provider: cfg.Provider, Model: cfg.Model, Thinking: cfg.Thinking, BaseURL: cfg.BaseURL}
+	mgr.SetLLMConfig(kept)
+	if cliSettings != nil {
+		_ = cliSettings.SetLLM(kept)
+	}
+}
+
+// rememberUserPermission 把这次选中的审批档记成下次新建会话的默认。
+func rememberUserPermission(mode string) {
+	mode = strings.TrimSpace(mode)
+	if mode == "" || cliSettings == nil {
+		return
+	}
+	_ = cliSettings.SetPermissionMode(mode)
+}
+
+// seedRememberedChoices 在全局还没记下模型和审批档时，用最近一次有选择的会话补上。
+func seedRememberedChoices(settings *config.Store, mgr *agent.Manager) {
+	if settings == nil || mgr == nil {
+		return
+	}
+	cfg, mode, ok := latestUserChoice(mgr)
+	st := settings.Get()
+	if st.LLM.Provider == "" || st.LLM.Model == "" {
+		if ok && cfg.Model != "" {
+			mgr.SetLLMConfig(cfg)
+			_ = settings.SetLLM(cfg)
+		}
+	}
+	if strings.TrimSpace(st.PermissionMode) == "" && mode != "" {
+		_ = settings.SetPermissionMode(mode)
+		st.PermissionMode = mode
+	}
+	if strings.TrimSpace(st.PermissionMode) != "" {
+		mgr.SetPreferredPermission(st.PermissionMode)
+	}
+}
+
+func latestUserChoice(mgr *agent.Manager) (llm.Config, string, bool) {
+	var best *agent.Agent
+	var bestAt int64
+	for _, a := range mgr.List() {
+		if a.Snapshot().ParentID != "" {
+			continue
+		}
+		at := sessionActivity(a)
+		if best == nil || at > bestAt {
+			best = a
+			bestAt = at
+		}
+	}
+	if best == nil {
+		return llm.Config{}, "", false
+	}
+	sn := best.Snapshot()
+	var cfg llm.Config
+	if sn.LLMCfg != nil && sn.LLMCfg.Provider != "" && sn.LLMCfg.Model != "" && sn.LLMCfg.Provider != "mock" {
+		cfg = llm.Config{Provider: sn.LLMCfg.Provider, Model: sn.LLMCfg.Model, Thinking: sn.LLMCfg.Thinking, BaseURL: sn.LLMCfg.BaseURL}
+	}
+	return cfg, strings.TrimSpace(sn.PermissionMode), cfg.Model != "" || sn.PermissionMode != ""
 }

@@ -280,6 +280,7 @@ func (m *cliModel) setPermissionMode(next approval.Mode) {
 		c.ResolvePendingForMode(m.agentID, next)
 	}
 	m.mgr.SetPermissionMode(m.agentID, string(next))
+	rememberUserPermission(string(next))
 	m.invalidateBannerCache()
 }
 

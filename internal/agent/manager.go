@@ -163,16 +163,18 @@ type Emitter func(event string, data any)
 
 // Manager 管理所有 agent 会话，并发安全。
 type Manager struct {
-	mu        sync.RWMutex
-	agents    map[string]*Agent
-	order     []string
-	llmCfg    llm.Config
-	providers []llm.Config
-	emit      Emitter
-	store     string     // 调用方传入的路径（通常是 agents.json），空则不持久化
-	sqlStore  *sessionDB // 同目录 sessions.db；就绪后读写都走这里，不再写 JSON
-	imageDir  string     // 图片字节目录，与会话存档分开
-	observDir string     // 工具输出原文目录，供 context 折叠后还原
+	mu     sync.RWMutex
+	agents map[string]*Agent
+	order  []string
+	llmCfg llm.Config
+	// preferredMode 是用户上次选中的审批档。新建会话沿用它。
+	preferredMode string
+	providers     []llm.Config
+	emit          Emitter
+	store         string     // 调用方传入的路径（通常是 agents.json），空则不持久化
+	sqlStore      *sessionDB // 同目录 sessions.db；就绪后读写都走这里，不再写 JSON
+	imageDir      string     // 图片字节目录，与会话存档分开
+	observDir     string     // 工具输出原文目录，供 context 折叠后还原
 	// mcps 是外部 MCP Server 的连接池。工具在本应用之外执行，
 	// 每轮 prompt 只把已就绪的那部分包进工具表。
 	mcps      *mcp.Manager
@@ -514,7 +516,31 @@ func (m *Manager) Create(id, name, role string) *Agent {
 
 // CreateInheriting 新建一个继承当前选中模型的会话。用户手动新建走这里。
 func (m *Manager) CreateInheriting(id, name, role string) *Agent {
-	return m.createWith(id, name, role, "", true)
+	a := m.createWith(id, name, role, "", true)
+	if mode := m.PreferredPermission(); mode != "" {
+		m.writePermission(a.ID, mode)
+	}
+	return a
+}
+
+// SetPreferredPermission 记下新建会话要沿用的审批档。空串清掉。
+func (m *Manager) SetPreferredPermission(mode string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.preferredMode = strings.TrimSpace(mode)
+	m.mu.Unlock()
+}
+
+// PreferredPermission 返回上次选中、要带给新建会话的审批档。
+func (m *Manager) PreferredPermission() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.preferredMode
 }
 
 func (m *Manager) create(id, name, role, parentID string) *Agent {
@@ -1944,6 +1970,7 @@ func (m *Manager) SetPermissionMode(id, mode string) {
 	if !m.writePermission(id, mode) {
 		return
 	}
+	m.SetPreferredPermission(mode)
 	var kids []string
 	for _, a := range m.List() {
 		if a.ID != id && descendantOf(m, a.ID, id) {

@@ -1890,6 +1890,7 @@ func main() {
 			// 不做这一步，用户上次选的「自动」就白选了。
 			migrateRemovedLocalSessions(mgr)
 			mgr.RestorePermissions()
+			seedRememberedChoices(settings, mgr)
 
 			// 外部 MCP Server：后台拉起。首次 uv 可能要装依赖（几十秒），
 			// 所以不能阻塞启动；失败只记进状态，不影响应用起不来。

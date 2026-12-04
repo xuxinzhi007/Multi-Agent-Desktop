@@ -418,6 +418,7 @@ func (s *API) SetAgentLLM(agentId string, cfg LLMConfig) (AgentView, error) {
 	if err := s.mgr.SetAgentLLM(agentId, cfg); err != nil {
 		return AgentView{}, err
 	}
+	rememberUserModel(s.mgr, s.mgr.LLMConfigFor(agentId))
 	a, ok := s.mgr.Get(agentId)
 	if !ok {
 		return AgentView{}, fmt.Errorf("agent %s not found", agentId)

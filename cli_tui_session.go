@@ -419,6 +419,7 @@ func (m *cliModel) onPickerChosen(kind string, item clitui.PickerItem) {
 		}
 		m.wantModel = label
 		if m.agentID == "" {
+			rememberUserModel(m.mgr, cfg)
 			m.lastErr = ""
 			m.invalidateBannerCache()
 			m.pushSystem("已记下 " + label + "，发出第一条任务时使用")
@@ -428,6 +429,7 @@ func (m *cliModel) onPickerChosen(kind string, item clitui.PickerItem) {
 			m.pushError(err.Error())
 			return
 		}
+		rememberUserModel(m.mgr, m.mgr.LLMConfigFor(m.agentID))
 		m.lastErr = ""
 		m.invalidateBannerCache()
 		m.pushSystem("已切换模型 → " + label)
