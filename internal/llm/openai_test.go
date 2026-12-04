@@ -62,7 +62,8 @@ func TestListModelsEndpointNormalization(t *testing.T) {
 	}
 }
 
-// TC-012 补充 —— 本机已登录能力不应发送 authorization 头。
+// TC-012 补充 —— 没有 API Key 的 HTTP 列表请求不带 authorization。
+// 豆包 CLI 不走这条 HTTP，它本机执行 doubao model list。
 func TestListModelsNoAuthHeaderWithoutKey(t *testing.T) {
 	var gotAuth string
 	var hasAuth bool
@@ -73,7 +74,7 @@ func TestListModelsNoAuthHeaderWithoutKey(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	models, err := ListModels(context.Background(), Config{Provider: DoubaoCLIProvider, BaseURL: srv.URL})
+	models, err := ListModels(context.Background(), Config{Provider: "openai", BaseURL: srv.URL})
 	if err != nil {
 		t.Fatalf("ListModels(no key): %v", err)
 	}

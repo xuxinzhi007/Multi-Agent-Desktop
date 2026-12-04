@@ -57,8 +57,7 @@ var doubaoCommand = func(ctx context.Context, bin string, args ...string) *exec.
 // 豆包 CLI 只认 ask_always / ask_risky / always_allow，没有 readonly 或 plan，
 // 工具循环也在 CLI 进程里，审批卡不会走进我们的 Center。因此：
 //   - ask  → ask_always（每次操作都由豆包自己询问）
-//   - auto → ask_risky（最接近：较安全的编辑可自动，风险操作再问；
-//     与我们「工作区内文件编辑自动放行、bash 仍询问」并不等同）
+//   - auto → ask_risky（较安全的编辑可自动，风险操作再问）
 //   - full → always_allow（唯一映射到豆包全部放行的档；不要把其他档写成它）
 //   - readonly / plan → ask_always，并在提示词里要求只读/只出计划；
 //     这不是协议级强制，只是不把 always_allow 交给只读档。
@@ -66,7 +65,9 @@ var doubaoCommand = func(ctx context.Context, bin string, args ...string) *exec.
 // 切勿再把 always_allow 写死到 auto 或其他档，否则 /mode 与 Shift+Tab 对豆包无效。
 func DoubaoPermissionMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "auto", "full":
+	case "full":
+		return "always_allow"
+	case "auto":
 		return "ask_risky"
 	case "readonly", "plan", "ask", "":
 		return "ask_always"

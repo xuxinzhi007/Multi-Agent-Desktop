@@ -257,8 +257,8 @@ func TestAPISessionConfig(t *testing.T) {
 	defer stopAll(t, s)
 	s.mgr.SetWorkDir("/global")
 
-	a1 , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
-	a2 , _ := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
+	a1, _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a2, _ := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
 
 	v1, err := s.SetAgentWorkDir(a1.ID, "/tmp/a1")
 	if err != nil {
@@ -330,7 +330,7 @@ func TestAttachNoteToAgent(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 	s.kb = newTestKB(t)
-	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
 
 	note, err := s.UpsertNote(KnowledgeNote{Title: "约定", Body: "用 Go 风格"})
 	if err != nil {
@@ -445,8 +445,8 @@ func TestSendToChannelPartialFailureKeepsOthers(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	gone , _ := s.CreateAgent(CreateAgentRequest{Name: "Gone", Role: "r"})
-	healthy , _ := s.CreateAgent(CreateAgentRequest{Name: "Healthy", Role: "r"})
+	gone, _ := s.CreateAgent(CreateAgentRequest{Name: "Gone", Role: "r"})
+	healthy, _ := s.CreateAgent(CreateAgentRequest{Name: "Healthy", Role: "r"})
 
 	ch := s.CreateChannel("g", []string{gone.ID, healthy.ID}, "")
 	if _, err := s.channels.SetSpeaker(ch.ID, healthy.ID); err != nil {
@@ -516,8 +516,8 @@ func TestDeleteAgentRemovesChannelMember(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	a1 , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
-	a2 , _ := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
+	a1, _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a2, _ := s.CreateAgent(CreateAgentRequest{Name: "A2", Role: "r"})
 	ch := s.CreateChannel("g", []string{a1.ID, a2.ID}, "")
 
 	if ok := s.DeleteAgent(a1.ID); !ok {
@@ -698,7 +698,7 @@ func TestSendToChannelDoesNotDuplicateChannel(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
+	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -751,7 +751,7 @@ func TestChannelReplyLandsInChannel(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
+	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -794,7 +794,7 @@ func TestSendToChannelTranscriptExcludesCurrent(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
+	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -851,7 +851,7 @@ func TestMockPromptDoesNotLeaveAgentBlocked(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "后端"})
+	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -882,8 +882,8 @@ func TestGroupReplyStaysOutOfPrivate(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	speaker , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
-	other , _ := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
+	speaker, _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	other, _ := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
 	for _, id := range []string{speaker.ID, other.ID} {
 		if raw, ok := s.mgr.Get(id); ok {
 			raw.Backend = "mock"
@@ -939,7 +939,7 @@ func TestPrivateSendDoesNotTouchChannels(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
 
-	a , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	a, _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
 		raw.Backend = "mock"
 	}
@@ -983,8 +983,8 @@ func TestRouteShowsForwardInBothSessions(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
 
-	from , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
-	to , _ := s.CreateAgent(CreateAgentRequest{Name: "B", Role: "r"})
+	from, _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	to, _ := s.CreateAgent(CreateAgentRequest{Name: "B", Role: "r"})
 	for _, id := range []string{from.ID, to.ID} {
 		if raw, ok := s.mgr.Get(id); ok {
 			raw.Backend = "mock"
@@ -1027,7 +1027,7 @@ both:
 func TestListAgentsKeepsHistoryOffTheWire(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
-	view , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	view, _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	a, ok := s.mgr.Get(view.ID)
 	if !ok {
 		t.Fatal("created agent missing")
@@ -1073,7 +1073,7 @@ func TestListAgentsKeepsHistoryOffTheWire(t *testing.T) {
 func TestHistoryPageWalksBackwardByIndex(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
-	view , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	view, _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	a, ok := s.mgr.Get(view.ID)
 	if !ok {
 		t.Fatal("created agent missing")
@@ -1117,8 +1117,8 @@ func TestLastSentenceTruncates(t *testing.T) {
 func TestGroupImageStaysOutOfPrivate(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
-	speaker , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
-	other , _ := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
+	speaker, _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	other, _ := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
 	for _, id := range []string{speaker.ID, other.ID} {
 		raw, _ := s.mgr.Get(id)
 		raw.Backend = "mock"
@@ -1168,7 +1168,7 @@ func TestGroupImageStaysOutOfPrivate(t *testing.T) {
 func TestGroupBlindDoesNotPost(t *testing.T) {
 	s := newWiredTestAPI(t)
 	defer stopAll(t, s)
-	speaker , _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
+	speaker, _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
 	raw, _ := s.mgr.Get(speaker.ID)
 	raw.Backend = "mock"
 	raw.LLMCfg = &llm.Config{Provider: "qoder", Model: "Qwen3.8-Max"}
@@ -1224,12 +1224,11 @@ func waitPendingCard(t *testing.T, c *approval.Center) {
 }
 
 // 切权限模式时，还挂着的审批卡要立刻有结果，不能继续等到超时。
-// 新语义（acceptEdits）：auto 只放行工作区内的文件编辑卡；bash 卡仍按规则，
-// 切到 auto 不会被静默放掉；readonly 一律拒绝。
+// auto 放行项目内的文件编辑；命令卡留着，切到 full 才全部放行；readonly 一律拒绝。
 func TestSetAgentPermissionResolvesPendingCards(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
-	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	s.mgr.SetApprovals(approval.New(nil))
 	c := s.mgr.Approvals()
 	root := t.TempDir()
@@ -1262,13 +1261,13 @@ func TestSetAgentPermissionResolvesPendingCards(t *testing.T) {
 		}
 	}
 
-	// (b) bash 卡：切 auto 后仍然 pending，不被静默放行；随后显式决定清掉，避免污染后续用例。
+	// (b) git push 不在自动档里：切到 auto 后仍然 pending；随后显式决定清掉。
 	{
 		done := make(chan bool, 1)
 		go func() {
 			ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
 				Name:  "bash",
-				Input: []byte(`{"command":"ls"}`),
+				Input: []byte(`{"command":"git push"}`),
 			})
 			done <- ok
 		}()
@@ -1277,7 +1276,7 @@ func TestSetAgentPermissionResolvesPendingCards(t *testing.T) {
 			t.Fatal(err)
 		}
 		if len(c.Pending()) != 1 {
-			t.Fatalf("bash 卡在 auto 下应当仍 pending，pending=%d", len(c.Pending()))
+			t.Fatalf("git push 在 auto 下应当仍 pending，pending=%d", len(c.Pending()))
 		}
 		pending := c.Pending()[0]
 		if err := c.Decide(pending.ID, false, false, ""); err != nil {
@@ -1286,8 +1285,11 @@ func TestSetAgentPermissionResolvesPendingCards(t *testing.T) {
 		<-done
 	}
 
-	// (c) readonly 下 bash 卡立刻拒绝。
+	// (c) 先在 ask 下挂上卡，再切 readonly：立刻拒绝。
 	{
+		if _, err := s.SetAgentPermission(a.ID, "ask"); err != nil {
+			t.Fatal(err)
+		}
 		done := make(chan bool, 1)
 		go func() {
 			ok, _ := c.Approve(context.Background(), a.ID, a.Name, tool.Call{
@@ -1317,7 +1319,7 @@ func TestSetAgentPermissionRejectsUnknownMode(t *testing.T) {
 	defer stopAll(t, s)
 	s.mgr.SetApprovals(approval.New(nil))
 	c := s.mgr.Approvals()
-	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	got, err := s.SetAgentPermission(a.ID, "sudo-everything")
 	if err != nil {
 		t.Fatal(err)
@@ -1338,7 +1340,7 @@ func TestSetAgentPermissionRejectsUnknownMode(t *testing.T) {
 func TestSetAgentPermissionAutoKeepsOutOfRootWrite(t *testing.T) {
 	s := newTestAPI(t)
 	defer stopAll(t, s)
-	a , _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
+	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "r"})
 	s.mgr.SetApprovals(approval.New(nil))
 	c := s.mgr.Approvals()
 	c.SetRoots(a.ID, t.TempDir(), nil)

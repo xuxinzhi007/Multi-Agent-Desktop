@@ -191,8 +191,10 @@ func permissionModeNotice(mode approval.Mode) string {
 	switch mode {
 	case approval.ModeReadOnly:
 		return "权限模式 → readonly：只读，写操作会直接拒绝，不会再询问。"
+	case approval.ModeFull:
+		return "权限模式 → full：全部放开，所有工具和命令都会直接执行、不再询问。此档危险，用完请切回 ask 或 auto。"
 	case approval.ModeAuto:
-		return "权限模式 → auto：项目内的文件修改和命令直接执行。离开项目或 git push 仍要确认。"
+		return "权限模式 → auto：工作区内的文件编辑可自动放行，命令和其他写操作仍要询问。"
 	case approval.ModeAsk:
 		return "权限模式 → ask：谨慎模式，写操作和命令执行前都会先确认。"
 	default:

@@ -4,7 +4,8 @@ import { API } from '../mygo'
 /**
  * PermissionPicker —— 这个会话能自己动手到什么程度。
  *
- * 五档，与 CLI Shift+Tab 循环一致：ask → auto → full → readonly → plan。
+ * 桌面这里列出五档。CLI 的 Shift+Tab 循环是 ask → auto → full → readonly。
+ * plan 仍显示在这里，后端按只读处理。
  *   谨慎模式  每次写操作都问
  *   自动      默认档：工作区内文件改动直接执行，命令仍按规则审批
  *   全部放开  写文件和命令都不再询问（危险）；用完请切回 ask 或 auto

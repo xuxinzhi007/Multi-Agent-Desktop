@@ -46,11 +46,11 @@ func TestPermissionModeCycleIncludesPlan(t *testing.T) {
 	if mgr.Approvals().ModeOf(m.agentID) != approval.ModeReadOnly {
 		t.Fatalf("/mode plan 未收成 readonly：%s", mgr.Approvals().ModeOf(m.agentID))
 	}
-	if got := m.cmdMode("full"); !strings.Contains(got, "auto") {
-		t.Fatalf("/mode full 应并入 auto：%q", got)
+	if got := m.cmdMode("full"); !strings.Contains(got, "full") || strings.Contains(got, "已并入") {
+		t.Fatalf("/mode full 应保持全部放开：%q", got)
 	}
-	if mgr.Approvals().ModeOf(m.agentID) != approval.ModeAuto {
-		t.Fatalf("/mode full 未收成 auto：%s", mgr.Approvals().ModeOf(m.agentID))
+	if mgr.Approvals().ModeOf(m.agentID) != approval.ModeFull {
+		t.Fatalf("/mode full 未落到 full：%s", mgr.Approvals().ModeOf(m.agentID))
 	}
 }
 

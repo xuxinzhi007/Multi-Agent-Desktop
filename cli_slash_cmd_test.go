@@ -213,6 +213,7 @@ func TestEmptyArgPickerIsRegistryDriven(t *testing.T) {
 		t.Fatal("/mode 缺少二级候选")
 	}
 	foundAuto := false
+	foundFull := false
 	for _, it := range modeArgs {
 		if it.Name == "auto" {
 			foundAuto = true
@@ -220,12 +221,15 @@ func TestEmptyArgPickerIsRegistryDriven(t *testing.T) {
 				t.Fatalf("/mode auto 的补全说明应写出含义：%q", it.Hint)
 			}
 		}
-		if it.Name == "full" || it.Name == "plan" {
-			t.Fatalf("/mode 不应再提供 %s", it.Name)
+		if it.Name == "full" {
+			foundFull = true
+		}
+		if it.Name == "plan" {
+			t.Fatalf("/mode 不应再提供 plan")
 		}
 	}
-	if !foundAuto {
-		t.Fatal("/mode 二级候选必须包含 auto")
+	if !foundAuto || !foundFull {
+		t.Fatal("/mode 二级候选必须包含 auto 和 full")
 	}
 	// 未登记的指令即使参数为空也不该拉起选择器
 	if m.tryOpenSlashPicker("/help") {

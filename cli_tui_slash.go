@@ -299,7 +299,8 @@ func slashArgItems(cmds []slashCmd) map[string][]clitui.SuggestItem {
 	}
 	arg["/mode"] = []clitui.SuggestItem{
 		{Name: "ask", Hint: "写文件或跑命令前询问", Kind: "模式"},
-		{Name: "auto", Hint: "项目内的文件修改和命令直接执行", Kind: "模式"},
+		{Name: "auto", Hint: "项目内改文件直接执行，命令仍要询问", Kind: "模式"},
+		{Name: "full", Hint: "写文件和命令都直接执行，不再询问", Kind: "模式"},
 		{Name: "readonly", Hint: "纯只读，禁止修改", Kind: "模式"},
 	}
 	arg["/worktree"] = []clitui.SuggestItem{

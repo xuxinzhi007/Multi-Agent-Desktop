@@ -76,7 +76,7 @@ func (s *API) AuditPath() string {
 	return ""
 }
 
-// AgentPermission 返回这个会话的权限模式：ask / auto / readonly。
+// AgentPermission 返回这个会话的权限模式：ask / auto / full / readonly。
 func (s *API) AgentPermission(agentID string) string {
 	c := s.mgr.Approvals()
 	if c == nil {
@@ -88,9 +88,9 @@ func (s *API) AgentPermission(agentID string) string {
 // SetAgentPermission 改这个会话的权限模式。
 //
 //	ask      谨慎模式：每次写操作都问
-//	auto     默认档：项目内的文件修改和命令直接执行；离开项目或 git push 仍问
+//	auto     默认档：工作区根内的文件编辑直接执行；命令仍走审批
+//	full     全部放开：写文件和命令都不再询问。不是 auto。工作目录边界和危险命令拦截仍然有效
 //	readonly 只读，写操作直接拒绝
-//	full     旧档，按 auto 处理
 //	plan     旧档，按 readonly 处理
 //
 // 工作目录是工具层的硬边界，任何一档都放不开它；
@@ -108,9 +108,9 @@ func (s *API) SetAgentPermission(agentID, mode string) (string, error) {
 	m := approval.ParseMode(mode)
 	c.SetMode(agentID, m)
 	s.mgr.SetPermissionMode(agentID, string(m))
-	// 改档后还挂着的卡按新档位收口：只读/计划一律拒绝；自动只放行
-	// 本来就符合自动档的文件编辑（工作区根内），bash 与越界写仍保留；
-	// full 则把还在等的卡（含 bash）全部放行，不再询问。
+	// 改档后还挂着的卡按新档位收口：readonly 一律拒绝；
+	// auto 只放行挂卡时就已经符合自动档的文件编辑（工作区根内）；
+	// 命令卡留着。full 把还挂着的卡全部放行。
 	c.ResolvePendingForMode(agentID, m)
 	return string(m), nil
 }

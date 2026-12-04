@@ -277,6 +277,8 @@ func TestCLIApprovalCardDecides(t *testing.T) {
 	t.Cleanup(mgr.Shutdown)
 
 	m = readyCLIModel(t, mgr, testWorkDir(t))
+	// 默认是 auto，但命令仍会挂卡。这里显式切到 ask，避免和默认档缠在一起。
+	center.SetMode(m.agentID, approval.ModeAsk)
 	done := make(chan bool, 1)
 	go func() {
 		allowed, _ := center.Approver(m.agentID, "Agent").Approve(context.Background(), tool.Call{

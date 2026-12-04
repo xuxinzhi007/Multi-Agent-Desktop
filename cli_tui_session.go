@@ -321,7 +321,8 @@ func (m *cliModel) openModePicker() bool {
 		hint string
 	}{
 		{approval.ModeAsk, "修改文件或执行命令前弹窗询问"},
-		{approval.ModeAuto, "项目内的文件修改和命令直接执行；离开项目或 git push 仍要确认"},
+		{approval.ModeAuto, "工作区内改文件直接执行，命令仍要询问"},
+		{approval.ModeFull, "写文件和命令都直接执行，不再询问"},
 		{approval.ModeReadOnly, "纯只读分析，禁止任何文件修改或命令执行"},
 	}
 	items := make([]clitui.PickerItem, 0, len(modes))

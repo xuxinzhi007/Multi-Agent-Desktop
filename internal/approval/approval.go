@@ -72,13 +72,13 @@ type IdentityLookup func(agentID string) Identity
 
 // Mode 是这个会话的权限模式。
 //
-// 三档：
 //   - ask：每次写操作都问；
-//   - auto：默认档。项目内的文件编辑和命令直接做。离开项目、或 git push，仍要问；
+//   - auto：默认档。只自动放行工作区根内的文件编辑。命令仍走审批；
+//   - full：全部放开。写文件和命令都不再询问。这不是 auto；
 //   - readonly：只读，写操作直接拒，不问也不等人。
 //
-// 旧档 full 收成 auto，plan 收成 readonly，界面上不再切换到它们。
-// 工作目录仍是工具层的硬边界。会毁掉机器的命令由 shellguard 直接拒绝，不给审批卡。
+// full 放开的是审批，不是沙箱。工作目录仍是工具层的硬边界。
+// 旧档 plan 收成 readonly。会毁掉机器的命令由 shellguard 直接拒绝，不给审批卡。
 type Mode string
 
 const (
@@ -89,24 +89,26 @@ const (
 	ModePlan     Mode = "plan"
 )
 
-// ParseMode 把界面传来的字符串收成三档之一。
-// 空值与不认识的值回落 auto。旧存档里的 full 收成 auto，plan 收成 readonly。
+// ParseMode 把界面传来的字符串收成一档。
+// 空值与不认识的值回落 auto。旧档 plan 收成 readonly。full 保持独立。
 func ParseMode(s string) Mode {
 	switch Mode(strings.ToLower(strings.TrimSpace(s))) {
 	case ModeAsk:
 		return ModeAsk
 	case ModeReadOnly, ModePlan:
 		return ModeReadOnly
-	case ModeFull, ModeAuto:
+	case ModeFull:
+		return ModeFull
+	case ModeAuto:
 		return ModeAuto
 	default:
 		return ModeAuto
 	}
 }
 
-// CycleModes 是 Shift+Tab 的顺序：ask → auto → readonly，再回到 ask。
+// CycleModes 是 Shift+Tab 的顺序：ask → auto → full → readonly，再回到 ask。
 func CycleModes() []Mode {
-	return []Mode{ModeAsk, ModeAuto, ModeReadOnly}
+	return []Mode{ModeAsk, ModeAuto, ModeFull, ModeReadOnly}
 }
 
 // NextMode 返回循环里的下一档。不认识的值按 ParseMode 落到 auto 再往下切。
@@ -322,6 +324,13 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 	switch mode {
 	case ModeReadOnly:
 		return false, "这个会话是只读模式，不执行写操作。要改东西先把权限模式改成谨慎模式或自动。"
+	case ModeFull:
+		if call.Name == "bash" {
+			if blocked, reason := shellguard.Check(callCommand(call)); blocked {
+				return false, "operation blocked by policy: " + reason
+			}
+		}
+		return true, ""
 	case ModeAuto:
 		if c.autoAllow(agentID, call) {
 			return true, ""
@@ -449,7 +458,7 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 }
 
 // fileWriteTools 是 auto 档按路径放行的文件编辑工具。
-// bash 另走 commandStaysInWorkspace：项目内直接做，离开项目或 git push 才问。
+// 命令不在这里：auto 仍要为 bash 挂卡，只有 full 才不再询问。
 var fileWriteTools = map[string]bool{
 	"write_file":  true,
 	"edit_file":   true,
@@ -458,25 +467,14 @@ var fileWriteTools = map[string]bool{
 
 // autoAllow 判定 auto 档能不能直接放行这一次调用。
 //
-// 文件编辑：每个路径都落在已登记的工作区根内。
-// 命令：整条命令留在项目内，且不是 git push，也不是会毁掉机器的写法。
+// 只放行工作区根内的文件编辑。bash 一律返回 false，回到审批队列。
 // 拿不到根目录时无法证明目标在项目内，改为询问。
 func (c *Center) autoAllow(agentID string, call tool.Call) bool {
-	roots := c.rootsOf(agentID)
-	if len(roots) == 0 {
+	if call.Name == "bash" || !fileWriteTools[call.Name] {
 		return false
 	}
-	if call.Name == "bash" {
-		cmd := callCommand(call)
-		if cmd == "" {
-			return false
-		}
-		if blocked, _ := shellguard.Check(cmd); blocked {
-			return false
-		}
-		return commandStaysInWorkspace(roots, cmd)
-	}
-	if !fileWriteTools[call.Name] {
+	roots := c.rootsOf(agentID)
+	if len(roots) == 0 {
 		return false
 	}
 	paths := callPaths(call)
@@ -620,7 +618,7 @@ func (c *Center) Apply(id string, d decision) error {
 }
 
 // ResolvePendingForMode 按刚切到的档位收口还挂着的卡。
-// ask 原样保留；auto 放行本来就符合自动档的调用；readonly 一律拒绝。
+// ask 原样保留；auto 放行本来就符合自动档的调用；full 把还挂着的卡全部放行；readonly 一律拒绝。
 func (c *Center) ResolvePendingForMode(agentID string, m Mode) {
 	if c == nil || agentID == "" {
 		return
@@ -642,6 +640,8 @@ func (c *Center) ResolvePendingForMode(agentID string, m Mode) {
 	c.mu.Unlock()
 	for _, it := range list {
 		switch m {
+		case ModeFull:
+			_ = c.Decide(it.id, true, false, "已切到全部放开")
 		case ModeAuto:
 			if !it.autoOK {
 				continue
@@ -784,7 +784,7 @@ func approvalWhy(mode Mode, call tool.Call) string {
 		return "当前是谨慎模式：每次写操作都需要你确认。"
 	case ModeAuto:
 		if call.Name == "bash" {
-			return "当前是自动模式：这条命令会离开项目，或是 git push，需要你确认。"
+			return "当前是自动模式：执行命令仍需要你确认。"
 		}
 		return "当前是自动模式：这次写操作不在项目内，需要你确认。"
 	default:

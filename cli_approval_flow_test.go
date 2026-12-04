@@ -39,6 +39,8 @@ func TestCLIApprovalHydratesOnResume(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 默认是 auto，项目内的 ls 仍会挂卡。这里要的是一张能跟着会话走的卡。
+	center.SetMode(originID, approval.ModeAsk)
 	go func() {
 		_, _ = center.Approve(context.Background(), originID, "当前", tool.Call{
 			Name:    "bash",
@@ -101,7 +103,7 @@ func TestCLIApprovalShowsRequesterAndWhy(t *testing.T) {
 	}
 }
 
-func TestCLIModeAutoResolvesPendingInProjectBash(t *testing.T) {
+func TestCLIModeAutoKeepsBashUntilFull(t *testing.T) {
 	center := approval.New(func(string, any) {})
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	mgr.SetApprovals(center)
@@ -121,13 +123,17 @@ func TestCLIModeAutoResolvesPendingInProjectBash(t *testing.T) {
 	}()
 	waitCLIPending(t, center)
 	_ = m.cmdMode("auto")
+	if len(center.Pending()) != 1 {
+		t.Fatal("切到 auto 不应放行还挂着的命令")
+	}
+	_ = m.cmdMode("full")
 	select {
 	case ok := <-done:
 		if !ok {
-			t.Fatal("切到 auto 应当放行还挂着的项目内命令")
+			t.Fatal("切到 full 应当放行还挂着的命令")
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("切到 auto 后卡片没有被收口")
+		t.Fatal("切到 full 后命令卡没有被收口")
 	}
 }
 
