@@ -31,6 +31,9 @@ func feishuRuntimeHooks(s *API) feishu.Hooks {
 		React:   feishu.React,
 		Actions: feishu.ReplyActions,
 	}
+	if s != nil {
+		h.Reload = s.reloadFeishuConfig
+	}
 	if s == nil || s.mgr == nil {
 		return h
 	}
@@ -805,6 +808,33 @@ func (b feishuAccountBook) SaveTokens(botID, access, refresh string, expire int6
 		_, _ = b.settings.SaveFeishuBot(bot)
 		return
 	}
+}
+
+// reloadFeishuConfig 从应用目录把这只机器人的密钥和用户令牌再读一遍。
+func (s *API) reloadFeishuConfig(appID string) feishu.Config {
+	if s == nil || s.settings == nil {
+		return feishu.Config{}
+	}
+	if err := s.settings.Reload(); err != nil {
+		log.Printf("feishu config: %v", err)
+	}
+	bots := s.settings.Get().FeishuBots
+	var fallback config.FeishuBot
+	for _, b := range bots {
+		if strings.TrimSpace(b.AppSecret) == "" {
+			continue
+		}
+		if fallback.AppID == "" && b.Enabled {
+			fallback = b
+		}
+		if appID != "" && b.AppID == appID {
+			return feishuConfig(b)
+		}
+	}
+	if fallback.AppID != "" {
+		return feishuConfig(fallback)
+	}
+	return feishu.Config{}
 }
 
 func feishuConfigured(settings *config.Store) bool {

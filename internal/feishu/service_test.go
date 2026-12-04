@@ -1809,3 +1809,26 @@ func TestActiveGroupAnswerNoMention(t *testing.T) {
 		t.Fatalf("active 群答案卡片带了 @：%q", cardText)
 	}
 }
+
+func TestSendReloadsConfigWhenTokenRejected(t *testing.T) {
+	var secrets []string
+	s := New(Hooks{
+		Reply: func(_ context.Context, _, secret, _, _ string) (string, error) {
+			secrets = append(secrets, secret)
+			if secret == "old" {
+				return "", fmt.Errorf("feishu reply om: Invalid access token for authorization")
+			}
+			return "om_out", nil
+		},
+		Reload: func(string) Config {
+			return Config{AppID: "cli", AppSecret: "new", UserAccess: "u", UserExpire: 1}
+		},
+	})
+	s.cfg = Config{AppID: "cli", AppSecret: "old"}
+	if got := s.send("cli", "old", "om_in", "hi"); got != "om_out" {
+		t.Fatalf("被拒后应当用新配置重发，实际 %q，调用 %v", got, secrets)
+	}
+	if s.Current().AppSecret != "new" || s.Current().UserAccess != "u" {
+		t.Fatalf("新配置没有留在连接上：%+v", s.Current())
+	}
+}

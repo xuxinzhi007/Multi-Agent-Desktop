@@ -200,6 +200,16 @@ func (s *Store) load() error {
 	return nil
 }
 
+// Reload 重新从磁盘读配置。长寿命进程里的副本会旧。
+func (s *Store) Reload() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.load()
+}
+
 // Get 返回当前设置的副本。
 func (s *Store) Get() Settings {
 	s.mu.Lock()

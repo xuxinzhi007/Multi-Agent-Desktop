@@ -75,6 +75,9 @@ type Hooks struct {
 	// Inbound 每收到一条飞书消息就叫一下，不论这条会不会被回答。
 	// CLI/TUI 用它做未读标记；桌面路径不挂，不产生额外影响。
 	Inbound func(Inbound)
+	// Reload 在飞书拒绝令牌时从应用目录重新读这份机器人的配置。
+	// 长连接可以活几天，内存里的密钥和用户令牌不会自己变。
+	Reload func(appID string) Config
 }
 
 // Inbound 是一条已落库的飞书入站消息。
@@ -1030,7 +1033,13 @@ func (s *Service) reactDone(cfg Config, t Turn) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	if err := s.hooks.React(ctx, cfg.AppID, cfg.AppSecret, t.MessageID, doneEmoji); err != nil {
+	err := s.hooks.React(ctx, cfg.AppID, cfg.AppSecret, t.MessageID, doneEmoji)
+	if tokenRejected(err) {
+		s.reloadCreds()
+		appID, secret := s.creds()
+		err = s.hooks.React(ctx, appID, secret, t.MessageID, doneEmoji)
+	}
+	if err != nil {
 		s.noteFault(err)
 	}
 }
@@ -2714,7 +2723,13 @@ func (s *Service) markSeen(cfg Config, messageID string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	if err := s.hooks.React(ctx, cfg.AppID, cfg.AppSecret, messageID, processingEmoji); err != nil {
+	err := s.hooks.React(ctx, cfg.AppID, cfg.AppSecret, messageID, processingEmoji)
+	if tokenRejected(err) {
+		s.reloadCreds()
+		appID, secret := s.creds()
+		err = s.hooks.React(ctx, appID, secret, messageID, processingEmoji)
+	}
+	if err != nil {
 		s.noteFault(err)
 	}
 }
@@ -2727,6 +2742,11 @@ func (s *Service) sendWorking(appID, secret, messageID, text, stopID string) str
 		return s.send(appID, secret, messageID, text)
 	}
 	id, err := s.hooks.Working(context.Background(), appID, secret, messageID, text, stopID)
+	if tokenRejected(err) {
+		s.reloadCreds()
+		appID, secret = s.creds()
+		id, err = s.hooks.Working(context.Background(), appID, secret, messageID, text, stopID)
+	}
 	if err != nil {
 		s.noteFault(err)
 		return ""
@@ -2751,11 +2771,54 @@ func (s *Service) paint(cfg Config, cardID, text, stopID string) error {
 		}
 		return nil
 	}
-	if err := s.hooks.Patch(context.Background(), cfg.AppID, cfg.AppSecret, cardID, text, stopID); err != nil {
+	err := s.hooks.Patch(context.Background(), cfg.AppID, cfg.AppSecret, cardID, text, stopID)
+	if tokenRejected(err) {
+		s.reloadCreds()
+		appID, secret := s.creds()
+		err = s.hooks.Patch(context.Background(), appID, secret, cardID, text, stopID)
+	}
+	if err != nil {
 		log.Printf("feishu card: %v", err)
 		return err
 	}
 	return nil
+}
+
+// creds 是当前这条连接用来发卡片的应用身份。
+func (s *Service) creds() (string, string) {
+	if s == nil {
+		return "", ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg.AppID, s.cfg.AppSecret
+}
+
+// reloadCreds 丢掉内存里的应用令牌，并按磁盘上的配置换密钥。
+func (s *Service) reloadCreds() {
+	forgetTenantToken()
+	if s == nil || s.hooks.Reload == nil {
+		return
+	}
+	s.mu.Lock()
+	appID := s.cfg.AppID
+	s.mu.Unlock()
+	cfg := s.hooks.Reload(appID)
+	if cfg.AppID == "" || cfg.AppSecret == "" {
+		return
+	}
+	s.mu.Lock()
+	s.cfg.AppID = cfg.AppID
+	s.cfg.AppSecret = cfg.AppSecret
+	if cfg.UserAccess != "" {
+		s.cfg.UserAccess = cfg.UserAccess
+		s.cfg.UserRefresh = cfg.UserRefresh
+		s.cfg.UserExpire = cfg.UserExpire
+	}
+	if cfg.OnUserRefresh != nil {
+		s.cfg.OnUserRefresh = cfg.OnUserRefresh
+	}
+	s.mu.Unlock()
 }
 
 // throttleFor 取（或建）一张卡的节流状态。
@@ -2872,6 +2935,11 @@ func (s *Service) send(appID, secret, messageID, text string) string {
 	}
 	text = sanitize(text)
 	id, err := s.hooks.Reply(context.Background(), appID, secret, messageID, text)
+	if tokenRejected(err) {
+		s.reloadCreds()
+		appID, secret = s.creds()
+		id, err = s.hooks.Reply(context.Background(), appID, secret, messageID, text)
+	}
 	if err != nil {
 		s.noteFault(err)
 		return ""
