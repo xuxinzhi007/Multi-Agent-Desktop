@@ -963,6 +963,40 @@ func TestBannerAnimationAdvancesAndSettles(t *testing.T) {
 	}
 }
 
+func TestRapidWheelRoundTripStaysAligned(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
+	m.cells = nil
+	fillTallTranscript(m, 30)
+	m.width, m.height = 80, 16
+	m.rebuildViewport(true)
+	m.layout()
+
+	before := m.View()
+	up := tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp}
+	down := tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown}
+	for i := 0; i < 40; i++ {
+		_, _ = m.Update(up)
+		_, _ = m.Update(down)
+		lines := strings.Split(m.View(), "\n")
+		if len(lines) != m.height {
+			t.Fatalf("第 %d 次来回后行数 %d != %d", i, len(lines), m.height)
+		}
+		for _, ln := range lines {
+			if w := lipgloss.Width(ln); w != m.width {
+				t.Fatalf("第 %d 次来回后有一行宽 %d，want %d", i, w, m.width)
+			}
+		}
+	}
+	if !m.vp.AtBottom() {
+		t.Fatal("上下各滚同样多次后应回到底部")
+	}
+	if got := m.View(); got != before {
+		t.Fatal("回到底部后画面应和滚动前一致")
+	}
+}
+
 func TestMouseWheelScrollsOutputViewportNotInputHistory(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
@@ -1287,6 +1321,7 @@ func TestThinkingStaysVisiblyRenderedAndRestoresFromHistory(t *testing.T) {
 		llm.Message{Role: "user", Content: "修一下入口"},
 		llm.Message{
 			Role:      "assistant",
+			Content:   "先改入口",
 			Reasoning: "历史思考：定位到 main.go 第 42 行参数缺失",
 			ToolCalls: []llm.ToolCall{{
 				ID:    "tc1",
@@ -1295,11 +1330,36 @@ func TestThinkingStaysVisiblyRenderedAndRestoresFromHistory(t *testing.T) {
 			}},
 		},
 		llm.Message{Role: "tool", ToolID: "tc1", Content: `<tool_output name="edit_file" status="ok">edited main.go</tool_output>`},
+		llm.Message{Role: "system", Content: "运行错误：no progress for 3 consecutive rounds"},
 		llm.Message{Role: "assistant", Content: "已经修好"},
 	)
+	histAgent.Status = agent.StatusRunning
 
 	_, _ = m.submit("/resume agent-hist")
 	resumedView := m.View()
+	if strings.Contains(resumedView, "正在连接模型并思考") {
+		t.Fatalf("切到还在跑的会话不该写成正在连接：\n%s", resumedView)
+	}
+	if !strings.Contains(resumedView, "这一轮还在跑") {
+		t.Fatalf("还在跑的会话应标明这一轮没结束：\n%s", resumedView)
+	}
+	if !strings.Contains(resumedView, "运行错误") {
+		t.Fatalf("切会话应留下运行错误，不能只剩对话：\n%s", resumedView)
+	}
+	thinkAt, textAt, toolAt := -1, -1, -1
+	for i, c := range m.cells {
+		switch {
+		case c.kind == cellThink && strings.Contains(c.raw, "历史思考"):
+			thinkAt = i
+		case c.kind == cellAssistant && c.raw == "先改入口":
+			textAt = i
+		case c.kind == cellTool && c.callID == "tc1":
+			toolAt = i
+		}
+	}
+	if thinkAt < 0 || textAt < 0 || toolAt < 0 || thinkAt > textAt || textAt > toolAt {
+		t.Fatalf("恢复顺序应是思考、正文、工具，got think=%d text=%d tool=%d", thinkAt, textAt, toolAt)
+	}
 	if !strings.Contains(resumedView, "已思考") {
 		t.Fatalf("恢复会话后应保留思考条目（默认一行摘要）：\n%s", resumedView)
 	}

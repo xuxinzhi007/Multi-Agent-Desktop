@@ -74,6 +74,8 @@ func (m *cliModel) activityLine() string {
 			if m.ctxStats.WindowLimitTok > 0 && m.ctxStats.EstimatedTok > m.ctxStats.WindowLimitTok {
 				desc = "正文已经出来了，上下文超出窗口，正在等这一轮收尾…"
 			}
+		case "resume":
+			desc = "这一轮还在跑…"
 		default:
 			if m.round > 1 {
 				desc = fmt.Sprintf("正在规划下一步（第 %d 轮）…", m.round)
@@ -98,7 +100,7 @@ func (m *cliModel) activityLine() string {
 	// 描述和它中间就是一大片空白，看着像两个不相干的东西被硬拽到两端；
 	// 而那几条快捷键下面状态栏右端又写了一遍，文案还不一样（工具/详情）。
 	// 现在计时紧跟在描述后面，快捷键统一收到状态栏一处。
-	line := m.theme.Accent.Render("  " + spin + " ") + m.theme.Text.Render(desc)
+	line := m.theme.Accent.Render("  "+spin+" ") + m.theme.Text.Render(desc)
 	if !m.turnStart.IsZero() {
 		line += "  " + m.theme.Muted.Render(humanDuration(elapsed))
 	}

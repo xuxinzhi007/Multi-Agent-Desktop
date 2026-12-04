@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"log"
 	"os"
 	"path/filepath"
@@ -400,7 +401,7 @@ func (m *cliModel) syncAgentState(a *agent.Agent, banner bool) {
 
 	var turns []llm.Message
 	for _, msg := range sn.Messages {
-		if msg.Role != "user" && msg.Role != "assistant" {
+		if msg.Role != "user" && msg.Role != "assistant" && msg.Role != "system" {
 			continue
 		}
 		if strings.TrimSpace(msg.Content) == "" && strings.TrimSpace(msg.Reasoning) == "" && len(msg.ToolCalls) == 0 {
@@ -429,6 +430,13 @@ func (m *cliModel) syncAgentState(a *agent.Agent, banner bool) {
 				continue
 			}
 			m.cells = append(m.cells, transcriptCell{kind: cellUser, role: "你", raw: msg.Content, done: true})
+		case "system":
+			raw := strings.TrimSpace(msg.Content)
+			kind := cellSystem
+			if strings.HasPrefix(raw, "运行错误") {
+				kind = cellError
+			}
+			m.cells = append(m.cells, transcriptCell{kind: kind, raw: raw, done: true})
 		case "assistant":
 			reasoning := msg.Reasoning
 			content := msg.Content
@@ -441,6 +449,10 @@ func (m *cliModel) syncAgentState(a *agent.Agent, banner bool) {
 					raw:  reasoning,
 					done: true,
 				})
+			}
+			// 直播是思考 → 正文 → 工具。倒过来切会话时，长回复会掉到视口底部，盖住后面的工具行。
+			if strings.TrimSpace(content) != "" {
+				m.cells = append(m.cells, transcriptCell{kind: cellAssistant, role: sn.Name, raw: content, done: true})
 			}
 			for _, tc := range msg.ToolCalls {
 				rawIn := strings.TrimSpace(string(tc.Input))
@@ -474,9 +486,6 @@ func (m *cliModel) syncAgentState(a *agent.Agent, banner bool) {
 					Output: tr.body,
 					Diff:   synthDiff,
 				})
-			}
-			if strings.TrimSpace(content) != "" {
-				m.cells = append(m.cells, transcriptCell{kind: cellAssistant, role: sn.Name, raw: content, done: true})
 			}
 		}
 	}
@@ -2566,7 +2575,13 @@ func (m *cliModel) View() string {
 // 宽于终端的一行会被终端自己折成两行，实际行数比 m.height 多，
 // 底部状态栏被顶出屏幕、顶行被滚掉——看上去就是一大片空白和错位。
 // 只给「缺的行」补空行同样不够：短行的旧尾巴不会被覆盖，行尾挂一堆碎片。
-// 所以不变式定死：输出恰好 m.height 行，每行恰好 m.width 列。
+// 输出恰好 m.height 行，每行恰好 m.width 列。
+//
+// 写满最后一列后光标处于待换行。渲染器对和上一帧相同的行只发一个 \n，
+// 待换行被多吃掉一行，快速上下滚动时状态栏、输入框这些没变的行就会把画面错开。
+// 少画一列能躲开，但整屏右边会空一列。这里改成：行仍然画满，行尾把光标拉回行首，
+// 并给这一帧打一个零宽标记。标记随内容变，变了的帧里每一行都和上一帧不同，
+// 渲染器就会整行重画，不会再走那个只发换行的捷径。
 func (m *cliModel) finishFrame(out string) string {
 	w, h := max(1, m.width), max(1, m.height)
 	lines := strings.Split(out, "\n")
@@ -2600,7 +2615,22 @@ func (m *cliModel) finishFrame(out string) string {
 			lines = append(lines, pad)
 		}
 	}
+	mark := frameMark(lines)
+	for i := range lines {
+		lines[i] += "\r" + mark
+	}
 	return strings.Join(lines, "\n")
+}
+
+// frameMark 是这一帧的零宽标记。宽度为 0，终端把它当成 APC 丢掉。
+// 内容一变，标记就变，渲染器无法把任何一行当成「和上一帧相同」而跳过。
+func frameMark(lines []string) string {
+	h := fnv.New32a()
+	for _, ln := range lines {
+		_, _ = h.Write([]byte(ln))
+		_, _ = h.Write([]byte{0})
+	}
+	return "\x1b_" + strconv.FormatUint(uint64(h.Sum32()), 16) + "\x1b\\"
 }
 
 func friendlyCLIError(raw string) string {

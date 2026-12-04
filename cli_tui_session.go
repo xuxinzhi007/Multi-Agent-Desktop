@@ -516,7 +516,8 @@ func (m *cliModel) switchToAgent(target *agent.Agent) string {
 		} else {
 			m.turnStart = time.Now()
 		}
-		m.phase = "waiting"
+		// 存档里的思考和工具已经画出来了。再用 waiting 会写成「正在连接模型并思考」，像界面空了。
+		m.phase = "resume"
 	} else {
 		m.turnStart = time.Time{}
 	}
