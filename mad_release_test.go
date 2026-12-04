@@ -249,10 +249,16 @@ func TestInstallScriptsAndWorkflowNameAssets(t *testing.T) {
 	if !strings.Contains(ps, "mad_windows_amd64.exe") || !strings.Contains(ps, "Merge-MadUserPath") {
 		t.Fatal("install.ps1 应声明 windows 资源名和 PATH 合并")
 	}
-	for _, name := range []string{"mad_linux_amd64", "mad_darwin_amd64", "mad_darwin_arm64", "mad_ensure_path"} {
+	for _, name := range []string{"mad_linux_amd64", "mad_darwin_amd64", "mad_darwin_arm64", "mad_ensure_path", "releases/download"} {
 		if !strings.Contains(sh, name) {
 			t.Fatalf("install.sh 缺少 %s", name)
 		}
+	}
+	if strings.Contains(sh, "https://api.github.com") || strings.Contains(ps, "https://api.github.com") {
+		t.Fatal("安装脚本不应请求 api.github.com")
+	}
+	if !strings.Contains(ps, "releases/download") {
+		t.Fatal("install.ps1 应直接下载 release 文件")
 	}
 }
 

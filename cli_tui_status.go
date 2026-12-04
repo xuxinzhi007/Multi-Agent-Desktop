@@ -514,10 +514,10 @@ func (m *cliModel) statusRightSegs() []statusSeg {
 // 一行放不下就往下排，屏幕上多一两行不算什么，丢信息才是真问题。
 func (m *cliModel) statusLines() []string {
 	edge := "  "
-	avail := m.width - len(edge)*2
+	avail := m.paintWidth() - len(edge)*2
 	if avail < 12 {
 		edge = ""
-		avail = max(1, m.width)
+		avail = max(1, m.paintWidth())
 	}
 	out := wrapSegs(m.statusLeftSegs(), avail, statusSep, m.theme)
 	lines := make([]string, 0, len(out))
@@ -538,7 +538,7 @@ func (m *cliModel) statusLine() string {
 // statusHeight 是状态栏占的实际行数，layout 必须扣它而不是写死 1。
 // 这里只算宽度不渲染：layout 每帧都跑，渲染代价不能压在它身上。
 func (m *cliModel) statusHeight() int {
-	_, avail := statusEdge(m.width)
+	_, avail := statusEdge(m.paintWidth())
 	if n := statusWrapCount(m.statusLeftSegs(), avail, lipgloss.Width(statusSep)); n > 0 {
 		return n
 	}

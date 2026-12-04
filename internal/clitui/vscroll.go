@@ -143,6 +143,25 @@ func (m VScroll) AtBottom() bool {
 	return m.offset >= m.maxOffset()
 }
 
+// ScrollPos 是视口滚动位置。切会话时连同画面一起放下，回来时原样接上。
+type ScrollPos struct {
+	Offset int
+	Follow bool
+	Anchor int
+}
+
+func (m VScroll) Pos() ScrollPos {
+	return ScrollPos{Offset: m.offset, Follow: m.followBottom, Anchor: m.anchorOffset}
+}
+
+func (m VScroll) SetPos(p ScrollPos) VScroll {
+	m.offset = p.Offset
+	m.followBottom = p.Follow
+	m.anchorOffset = p.Anchor
+	m.clamp()
+	return m
+}
+
 func (m VScroll) effectiveOffset() int {
 	if m.followBottom {
 		return max(0, len(m.lines)-m.height)

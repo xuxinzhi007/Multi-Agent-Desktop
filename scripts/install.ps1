@@ -24,27 +24,54 @@ function Merge-MadUserPath([string]$current, [string]$dir) {
     return ($current.TrimEnd(';') + ';' + $norm)
 }
 
+function Get-MadLatestTag([string]$Repo) {
+    $req = [System.Net.HttpWebRequest]::Create("https://github.com/$Repo/releases/latest")
+    $req.AllowAutoRedirect = $false
+    $req.UserAgent = "mad-install"
+    $req.Method = "GET"
+    $resp = $null
+    try {
+        $resp = $req.GetResponse()
+    } catch [System.Net.WebException] {
+        $resp = $_.Exception.Response
+    }
+    if (-not $resp) {
+        return $null
+    }
+    try {
+        $loc = [string]$resp.Headers["Location"]
+    } finally {
+        $resp.Close()
+    }
+    if ($loc -match '/releases/tag/(v[^/?#]+)') {
+        return $Matches[1]
+    }
+    return $null
+}
+
 function Install-Mad {
     $asset = Get-MadWindowsAssetName
     if (-not $asset) {
         Write-Error "不支持这个系统：windows/$env:PROCESSOR_ARCHITECTURE"
         exit 1
     }
-    $headers = @{
-        "User-Agent" = "mad-install"
-        "Accept"     = "application/vnd.github+json"
+    $tag = Get-MadLatestTag $MadRepo
+    if (-not $tag) {
+        Write-Error "没有取到最新版本，没有安装。"
+        exit 1
     }
-    $rel = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$MadRepo/releases/latest"
-    $file = $rel.assets | Where-Object { $_.name -eq $asset } | Select-Object -First 1
-    $sums = $rel.assets | Where-Object { $_.name -eq "checksums.txt" } | Select-Object -First 1
-    if (-not $file -or -not $sums) {
+    $base = "https://github.com/$MadRepo/releases/download/$tag"
+    $headers = @{ "User-Agent" = "mad-install" }
+    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) $asset
+    $sumFile = Join-Path ([System.IO.Path]::GetTempPath()) "mad-checksums.txt"
+    try {
+        Invoke-WebRequest -Headers $headers -Uri "$base/$asset" -OutFile $tmp -UseBasicParsing
+        Invoke-WebRequest -Headers $headers -Uri "$base/checksums.txt" -OutFile $sumFile -UseBasicParsing
+    } catch {
+        Remove-Item -LiteralPath $tmp, $sumFile -Force -ErrorAction SilentlyContinue
         Write-Error "这个版本没有 $asset，没有安装。"
         exit 1
     }
-    $tmp = Join-Path ([System.IO.Path]::GetTempPath()) $asset
-    Invoke-WebRequest -Headers @{ "User-Agent" = "mad-install" } -Uri $file.browser_download_url -OutFile $tmp -UseBasicParsing
-    $sumFile = Join-Path ([System.IO.Path]::GetTempPath()) "mad-checksums.txt"
-    Invoke-WebRequest -Headers @{ "User-Agent" = "mad-install" } -Uri $sums.browser_download_url -OutFile $sumFile -UseBasicParsing
     $want = $null
     foreach ($line in Get-Content -LiteralPath $sumFile) {
         $parts = $line -split '\s+'
@@ -67,8 +94,18 @@ function Install-Mad {
     if ($merged -ne $userPath) {
         [Environment]::SetEnvironmentVariable("Path", $merged, "User")
     }
-    Write-Host "mad $($rel.tag_name)"
-    Write-Host "新开一个终端，输入 mad"
+    Write-Host "mad $tag"
+    $seen = $false
+    foreach ($p in ($env:Path -split ';')) {
+        if ($p.TrimEnd('\', '/') -ieq $destDir.TrimEnd('\', '/')) {
+            $seen = $true
+        }
+    }
+    if ($seen) {
+        Write-Host "输入 mad"
+    } else {
+        Write-Host "新开一个终端，输入 mad"
+    }
 }
 
 if ($env:MAD_INSTALL_SKIP -ne "1") {

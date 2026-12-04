@@ -494,7 +494,18 @@ func (m *cliModel) switchToAgent(target *agent.Agent) string {
 			m.mgr.SetWorkDir(orig)
 		}
 	}
+	if m.agentID != "" && m.agentID != sn.ID {
+		m.rememberPaint(m.agentID)
+	}
 	m.agentID = sn.ID
+	if m.recallPaint(sn.ID) {
+		m.approvals = m.approvals.Clear()
+		ensureAgentModelReady(m.mgr, target)
+		m.loadPendingApprovals()
+		m.invalidateBannerCache()
+		m.layout()
+		return "切到 " + sn.Name + "  " + sn.ID + "（" + shortPath(m.cwd) + "）" + note
+	}
 	m.cells = nil
 	m.tools = nil
 	m.liveIdx = -1
@@ -710,7 +721,7 @@ func (m *cliModel) tabAtX(x int) (sessionTab, bool) {
 
 func (m *cliModel) sessionTabBar() string {
 	tabs := m.sessionTabs()
-	if len(tabs) == 0 || m.width <= 0 {
+	if len(tabs) == 0 || m.paintWidth() <= 0 {
 		return ""
 	}
 	var styled []string
@@ -729,14 +740,14 @@ func (m *cliModel) sessionTabBar() string {
 	if len(tabs) > 1 {
 		hintPlain = "  Ctrl+G 面板·点击切换"
 	}
-	if clitui.TextWidth(plain+hintPlain) > m.width {
-		return fitWidth(plain, m.width)
+	if clitui.TextWidth(plain+hintPlain) > m.paintWidth() {
+		return fitWidth(plain, m.paintWidth())
 	}
 	out := strings.Join(styled, "  ")
 	if hintPlain != "" {
 		out += m.theme.Muted.Render(hintPlain)
 	}
-	if pad := m.width - clitui.TextWidth(plain+hintPlain); pad > 0 {
+	if pad := m.paintWidth() - clitui.TextWidth(plain+hintPlain); pad > 0 {
 		out += strings.Repeat(" ", pad)
 	}
 	return out
@@ -887,4 +898,133 @@ func latestBackgroundJobName(mgr *agent.Manager, parentID string) string {
 		return ""
 	}
 	return best.Snapshot().Name
+}
+
+// sessionPaint 是一个会话当时的画面，不是从消息重新排出来的。
+type sessionPaint struct {
+	cells            []transcriptCell
+	tools            []clitui.ToolRecord
+	liveIdx          int
+	thinkIdx         int
+	lastAssistantIdx int
+	liveWorkAt       int
+	phase            string
+	prepHint         string
+	busy             bool
+	turnStart        time.Time
+	round            int
+	pos              clitui.ScrollPos
+	msgN             int
+}
+
+func transcriptSessionID(msg cliMsg) string {
+	switch msg.event {
+	case "agent.reasoning", "agent.delta", "agent.message", "agent.tool", "agent.error", "agent.steer", "agent.compact", "agent.status":
+	default:
+		return ""
+	}
+	mp, ok := msg.data.(map[string]any)
+	if !ok {
+		return ""
+	}
+	id, _ := mp["id"].(string)
+	return id
+}
+
+func (m *cliModel) hasPaint(id string) bool {
+	if m == nil || m.paints == nil || id == "" {
+		return false
+	}
+	_, ok := m.paints[id]
+	return ok
+}
+
+func (m *cliModel) messageCount(id string) int {
+	if m == nil || m.mgr == nil || id == "" {
+		return 0
+	}
+	a, ok := m.mgr.Get(id)
+	if !ok {
+		return 0
+	}
+	return len(a.Snapshot().Messages)
+}
+
+func cloneCells(in []transcriptCell) []transcriptCell {
+	out := make([]transcriptCell, len(in))
+	for i := range in {
+		out[i] = in[i]
+		if in[i].subAgents != nil {
+			out[i].subAgents = append([]subAgentItem(nil), in[i].subAgents...)
+		}
+	}
+	return out
+}
+
+func (m *cliModel) rememberPaint(id string) {
+	if m == nil || id == "" {
+		return
+	}
+	if m.paints == nil {
+		m.paints = map[string]sessionPaint{}
+	}
+	m.paints[id] = sessionPaint{
+		cells:            cloneCells(m.cells),
+		tools:            append([]clitui.ToolRecord(nil), m.tools...),
+		liveIdx:          m.liveIdx,
+		thinkIdx:         m.thinkIdx,
+		lastAssistantIdx: m.lastAssistantIdx,
+		liveWorkAt:       m.liveWorkAt,
+		phase:            m.phase,
+		prepHint:         m.prepHint,
+		busy:             m.busy,
+		turnStart:        m.turnStart,
+		round:            m.round,
+		pos:              m.vp.Pos(),
+		msgN:             m.messageCount(id),
+	}
+}
+
+// recallPaint 放回已有画面。存档里的消息比这幅画面多，说明中间有事件没写进来，交回重放。
+func (m *cliModel) recallPaint(id string) bool {
+	if !m.hasPaint(id) {
+		return false
+	}
+	p := m.paints[id]
+	if m.messageCount(id) > p.msgN {
+		delete(m.paints, id)
+		return false
+	}
+	m.cells = cloneCells(p.cells)
+	m.tools = append([]clitui.ToolRecord(nil), p.tools...)
+	m.liveIdx = p.liveIdx
+	m.thinkIdx = p.thinkIdx
+	m.lastAssistantIdx = p.lastAssistantIdx
+	m.liveWorkAt = p.liveWorkAt
+	m.phase = p.phase
+	m.prepHint = p.prepHint
+	m.busy = p.busy
+	m.turnStart = p.turnStart
+	m.round = p.round
+	m.rebuildViewport(false)
+	m.vp = m.vp.SetPos(p.pos)
+	return true
+}
+
+// borrowPaint 把当前屏幕换成 id 的画面，函数返回时换回来。
+// 调用方在返回的函数执行前，现有事件处理会写进那一幅画面。
+func (m *cliModel) borrowPaint(id string) func() {
+	home := m.agentID
+	m.rememberPaint(home)
+	m.agentID = id
+	if !m.recallPaint(id) {
+		m.agentID = home
+		m.recallPaint(home)
+		return func() {}
+	}
+	return func() {
+		m.rememberPaint(id)
+		m.agentID = home
+		m.recallPaint(home)
+	}
 }

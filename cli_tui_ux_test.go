@@ -984,8 +984,8 @@ func TestRapidWheelRoundTripStaysAligned(t *testing.T) {
 			t.Fatalf("第 %d 次来回后行数 %d != %d", i, len(lines), m.height)
 		}
 		for _, ln := range lines {
-			if w := lipgloss.Width(ln); w != m.width {
-				t.Fatalf("第 %d 次来回后有一行宽 %d，want %d", i, w, m.width)
+			if w := lipgloss.Width(ln); w != m.paintWidth() {
+				t.Fatalf("第 %d 次来回后有一行宽 %d，want %d", i, w, m.paintWidth())
 			}
 		}
 	}
@@ -994,6 +994,62 @@ func TestRapidWheelRoundTripStaysAligned(t *testing.T) {
 	}
 	if got := m.View(); got != before {
 		t.Fatal("回到底部后画面应和滚动前一致")
+	}
+}
+
+func TestSwitchRestoresPaintedTranscript(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
+	m.width, m.height = 80, 20
+	home, ok := m.mgr.Get(m.agentID)
+	if !ok {
+		t.Fatal("当前会话不存在")
+	}
+	m.cells = append(m.cells, transcriptCell{kind: cellAssistant, role: "助手", raw: "还没落盘的半句", done: true})
+	m.rebuildViewport(true)
+	m.layout()
+
+	other := mgr.Create("agent-other", "另一个", "")
+	m.switchToAgent(other)
+	if strings.Contains(m.View(), "还没落盘的半句") {
+		t.Fatal("切走后不应继续显示上一个会话的半句")
+	}
+	m.onEvent(cliMsg{event: "agent.delta", data: map[string]any{"id": home.ID, "delta": "后台补上的一句"}})
+	if strings.Contains(m.View(), "后台补上的一句") {
+		t.Fatal("离开期间的输出不应画到当前屏幕")
+	}
+	m.switchToAgent(home)
+	view := m.View()
+	if !strings.Contains(view, "还没落盘的半句") || !strings.Contains(view, "后台补上的一句") {
+		t.Fatalf("切回去应原样看到离开前的半句和离开期间写上的字：\n%s", view)
+	}
+}
+
+func TestReplaySkipsDiffWhenToolFailed(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	m := readyCLIModel(t, mgr, testWorkDir(t))
+	m.width, m.height = 80, 24
+	a := mgr.Create("agent-fail", "失败", "")
+	a.Messages = []llm.Message{
+		{Role: "assistant", ToolCalls: []llm.ToolCall{{
+			ID:    "c1",
+			Name:  "apply_patch",
+			Input: json.RawMessage(`{"patch":"SHOULD_NOT_PREVIEW"}`),
+		}}},
+		{Role: "tool", ToolID: "c1", Content: `<tool_output name="apply_patch" status="error">STALE_WRITE</tool_output>`},
+	}
+	m.agentID = a.ID
+	m.cells = nil
+	m.syncAgentState(a, false)
+	m.layout()
+	view := m.View()
+	if strings.Contains(view, "SHOULD_NOT_PREVIEW") {
+		t.Fatalf("失败的补丁不应把请求内容画成 diff：\n%s", view)
+	}
+	if !strings.Contains(view, "STALE_WRITE") {
+		t.Fatalf("失败原因应留在工具行上：\n%s", view)
 	}
 }
 

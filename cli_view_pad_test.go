@@ -10,10 +10,10 @@ import (
 	"multi-agent-desktop/internal/llm"
 )
 
-// 每帧的每一行都必须写满终端宽度。
+// 每帧的每一行都写到可画宽度，也就是终端宽度减 1。
 //
-// 不写满的后果不是「右边空着」这么简单：终端只覆盖写到的列，上一帧更长的
-// 内容会残留下来。行尾的回车和零宽标记不占列，不能拿来充宽度。
+// 最后一列不放字，渲染器才能擦掉行尾，也不会把光标留在待换行。
+// 可画宽度之内仍要补满，否则上一帧更长的内容会留在行尾。
 func TestCLIViewPadsEveryRowToTerminalWidth(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)
@@ -26,12 +26,13 @@ func TestCLIViewPadsEveryRowToTerminalWidth(t *testing.T) {
 	if len(lines) != m.height {
 		t.Fatalf("视图行数 %d != 终端高度 %d", len(lines), m.height)
 	}
+	want := m.paintWidth()
 	for i, ln := range lines {
-		if w := lipgloss.Width(ln); w != m.width {
-			t.Fatalf("第 %d 行宽 %d != 终端宽 %d，右侧会残留上一帧内容：%q", i, w, m.width, ln)
+		if w := lipgloss.Width(ln); w != want {
+			t.Fatalf("第 %d 行宽 %d != 可画宽度 %d：%q", i, w, want, ln)
 		}
-		if !strings.HasSuffix(ln, "\x1b\\") || !strings.Contains(ln, "\r\x1b_") {
-			t.Fatalf("第 %d 行没有把光标拉回并打上帧标记：%q", i, ln)
+		if strings.Contains(ln, "\x1b_") {
+			t.Fatalf("第 %d 行不该再带帧标记：%q", i, ln)
 		}
 	}
 }
@@ -55,16 +56,13 @@ func TestCLIViewTruncatesOverWideRows(t *testing.T) {
 	if len(lines) != m.height {
 		t.Fatalf("行数 %d != 终端高 %d", len(lines), m.height)
 	}
+	want := m.paintWidth()
 	for i, ln := range lines {
-		if w := lipgloss.Width(ln); w != m.width {
-			t.Fatalf("第 %d 行宽 %d != 终端宽 %d：%q", i, w, m.width, ln)
+		if w := lipgloss.Width(ln); w != want {
+			t.Fatalf("第 %d 行宽 %d != 可画宽度 %d：%q", i, w, want, ln)
 		}
-		body := ln
-		if j := strings.Index(body, "\r"); j >= 0 {
-			body = body[:j]
-		}
-		if strings.ContainsRune(body, '\t') || strings.ContainsRune(body, '\r') {
-			t.Fatalf("第 %d 行正文还带着 \\t 或 \\r：%q", i, ln)
+		if strings.ContainsRune(ln, '\t') || strings.ContainsRune(ln, '\r') {
+			t.Fatalf("第 %d 行还带着 \\t 或 \\r：%q", i, ln)
 		}
 	}
 }
@@ -87,22 +85,8 @@ func TestCLILayoutKeepsRawTerminalSize(t *testing.T) {
 		t.Fatalf("行数 %d != 终端高 5", len(lines))
 	}
 	for i, ln := range lines {
-		if w := lipgloss.Width(ln); w != 15 {
-			t.Fatalf("第 %d 行宽 %d != 15：%q", i, w, ln)
+		if w := lipgloss.Width(ln); w != m.paintWidth() {
+			t.Fatalf("第 %d 行宽 %d != 可画宽度 %d：%q", i, w, m.paintWidth(), ln)
 		}
-	}
-}
-
-func TestFrameMarkFollowsContent(t *testing.T) {
-	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
-	t.Cleanup(mgr.Shutdown)
-	m := readyCLIModel(t, mgr, testWorkDir(t))
-	m.width, m.height = 20, 4
-	same := m.finishFrame("同一句")
-	if m.finishFrame("同一句") != same {
-		t.Fatal("同样的内容应该打出同样的帧标记")
-	}
-	if m.finishFrame("另一句") == same {
-		t.Fatal("内容变了，帧标记也得变，否则渲染器会跳过没变的行")
 	}
 }

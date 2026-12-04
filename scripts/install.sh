@@ -27,18 +27,19 @@ mad_ensure_path() {
   printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$rc"
 }
 
-mad_url_for() {
-  name=$1
-  json=$2
-  printf '%s\n' "$json" | awk -v name="$name" '
-    index($0, "\"name\": \"" name "\"") { want = 1 }
-    want && index($0, "browser_download_url") {
-      sub(/.*browser_download_url": "/, "")
-      sub(/".*/, "")
-      print
-      exit
-    }
-  '
+# releases/latest 会 302 到 /releases/tag/vX.Y.Z。用这个页面取版本，不走 api.github.com。
+mad_latest_tag() {
+  repo=$1
+  url=$(curl -fsSL -o /dev/null -w '%{url_effective}' -H "User-Agent: mad-install" \
+    "https://github.com/${repo}/releases/latest") || return 1
+  case "$url" in
+    */releases/tag/v*)
+      tag=${url##*/}
+      tag=${tag%%\?*}
+      printf '%s\n' "$tag"
+      ;;
+    *) return 1 ;;
+  esac
 }
 
 mad_sha256() {
@@ -61,19 +62,23 @@ mad_install() {
     echo "不支持这个系统：$(uname -s)/$(uname -m)" >&2
     exit 1
   }
-  json=$(curl -fsSL -H "User-Agent: mad-install" -H "Accept: application/vnd.github+json" \
-    "https://api.github.com/repos/${repo}/releases/latest")
-  tag=$(printf '%s\n' "$json" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
-  url=$(mad_url_for "$asset" "$json")
-  sum_url=$(mad_url_for "checksums.txt" "$json")
-  if [ -z "$url" ] || [ -z "$sum_url" ] || [ -z "$tag" ]; then
+  tag=$(mad_latest_tag "$repo") || {
+    echo "没有取到最新版本，没有安装。" >&2
+    exit 1
+  }
+  base="https://github.com/${repo}/releases/download/${tag}"
+  tmp=$(mktemp)
+  sums=$(mktemp)
+  if ! curl -fsSL -H "User-Agent: mad-install" -o "$tmp" "${base}/${asset}"; then
+    rm -f "$tmp" "$sums"
     echo "这个版本没有 ${asset}，没有安装。" >&2
     exit 1
   fi
-  tmp=$(mktemp)
-  sums=$(mktemp)
-  curl -fsSL -H "User-Agent: mad-install" -o "$tmp" "$url"
-  curl -fsSL -H "User-Agent: mad-install" -o "$sums" "$sum_url"
+  if ! curl -fsSL -H "User-Agent: mad-install" -o "$sums" "${base}/checksums.txt"; then
+    rm -f "$tmp" "$sums"
+    echo "没有下到校验和，没有安装。" >&2
+    exit 1
+  fi
   want=$(awk -v name="$asset" '
     { n = $NF; sub(/^\*/, "", n); if (n == name) print tolower($1) }
   ' "$sums")
@@ -95,7 +100,10 @@ mad_install() {
   fi
   mad_ensure_path "$dest" "$rc" "${PATH:-}"
   printf 'mad %s\n' "$tag"
-  printf '新开一个终端，输入 mad\n'
+  case ":${PATH:-}:" in
+    *":${dest}:"*) printf '输入 mad\n' ;;
+    *) printf '新开一个终端，输入 mad\n' ;;
+  esac
 }
 
 if [ "${MAD_INSTALL_SKIP:-}" != "1" ]; then

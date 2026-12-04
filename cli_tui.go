@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"hash/fnv"
 	"log"
 	"os"
 	"path/filepath"
@@ -301,6 +300,9 @@ type cliModel struct {
 	cache               cacheStats
 	cacheCompactPending bool // 本轮发生过压缩：下一次 done 记预期重建
 	lastToolsetSig      string
+	// paints 是每个会话已经画出来的画面。切走时放下，切回来原样接上。
+	// 存档只在还没有这幅画面、或这幅画面没跟上新消息时才用来重放。
+	paints map[string]sessionPaint
 }
 
 func newCLIModel(ctx context.Context, mgr *agent.Manager, agentID, cwd string, resume bool, wantModel ...string) *cliModel {
@@ -334,6 +336,7 @@ func newCLIModel(ctx context.Context, mgr *agent.Manager, agentID, cwd string, r
 		width:            80,
 		height:           24,
 		cwd:              cwd,
+		paints:           map[string]sessionPaint{},
 	}
 	m.suggest = m.suggest.SetPathLister(m.workspacePathCandidates)
 
@@ -461,6 +464,9 @@ func (m *cliModel) syncAgentState(a *agent.Agent, banner bool) {
 				st := tr.status
 				if st == "" {
 					st = "ok"
+				}
+				if st != "ok" && st != "truncated" {
+					synthDiff = ""
 				}
 				callKey := tc.ID
 				if callKey == "" {
@@ -912,7 +918,7 @@ func (m *cliModel) plainTranscript() string {
 }
 
 func (m *cliModel) renderCell(c transcriptCell) string {
-	w := max(16, m.width-4)
+	w := max(16, m.paintWidth()-4)
 	switch c.kind {
 	case cellBanner:
 		return clitui.RenderBanner(m.currentBannerInfo(), m.width, m.bannerFrame, m.theme)
@@ -955,7 +961,7 @@ func (m *cliModel) renderCell(c transcriptCell) string {
 			label = m.theme.Muted.Render("你")
 			segs = func(seg string) string { return m.theme.Muted.Render(seg) }
 		}
-		inner := max(8, m.width-4)
+		inner := max(8, m.paintWidth()-4)
 		body := []string{label}
 		rawLines := strings.Split(visibleUserTranscript(c.raw), "\n")
 		folded := rawLines
@@ -967,10 +973,8 @@ func (m *cliModel) renderCell(c transcriptCell) string {
 				body = append(body, segs(seg))
 			}
 		}
-		// Width 是「内容宽」，padding 另外加。用 m.width-2 刚好让“内容 + 左右各 1 格”
-		// 落在终端宽度上：写 m.width 会多出两列，被 finishFrame 从右边裁掉，
-		// 块内左右留白就不对称了。
-		return style.Width(max(10, m.width-2)).Padding(0, 1, 0, 1).Render(strings.Join(body, "\n"))
+		// Width 是内容宽，左右 padding 各 1。总宽停在 paintWidth，最后一列留给终端擦行。
+		return style.Width(max(10, m.paintWidth()-2)).Padding(0, 1, 0, 1).Render(strings.Join(body, "\n"))
 
 	case cellThink:
 		return m.renderThinkCell(c, w)
@@ -1482,7 +1486,7 @@ func (m *cliModel) rebuildViewport(scrollBottom bool) {
 	for i := range m.cells {
 		rendered = append(rendered, m.renderCellCached(i))
 	}
-	m.lastRenderW = m.width
+	m.lastRenderW = m.paintWidth()
 	m.vp = m.vp.SetItems(rendered)
 	if scrollBottom {
 		m.vp = m.vp.GotoBottom()
@@ -1490,7 +1494,7 @@ func (m *cliModel) rebuildViewport(scrollBottom bool) {
 }
 
 func (m *cliModel) refreshActiveCells() {
-	if m.lastRenderW != m.width || m.vp.ItemCount() != len(m.cells) {
+	if m.lastRenderW != m.paintWidth() || m.vp.ItemCount() != len(m.cells) {
 		m.rebuildViewport(false)
 		return
 	}
@@ -1508,7 +1512,8 @@ func (m *cliModel) layout() {
 	// 子组件按 20 列排版、终端只有 15 列，每行都超出后自己折行，
 	// 屏幕行数于是比 m.height 多，底部状态栏被顶出去。
 	// 钳制只对子组件有意义，留在局部变里。
-	w := max(20, m.width)
+	// 子组件按可画宽度排，不抬到 20。抬高后每行都比终端宽，出口再裁就会把色块裁断。
+	w := m.paintWidth()
 	h := max(8, m.height)
 	m.input = m.input.SetWidth(w)
 	m.suggest = m.suggest.SetWidth(w)
@@ -1955,6 +1960,11 @@ func copyToClipboardWithOSC52(text string) error {
 }
 
 func (m *cliModel) onEvent(msg cliMsg) {
+	// 别的会话如果已经有一幅画面，事件写进那幅画面，不改当前屏幕。
+	// 子会话仍走原来的活动行：父会话上看的是子任务摘要，不是它的全文。
+	if id := transcriptSessionID(msg); id != "" && id != m.agentID && m.hasPaint(id) && !m.isChildAgent(id) && !m.hasSubAgentItem(id) {
+		defer m.borrowPaint(id)()
+	}
 	switch msg.event {
 	case "runtime.down":
 		m.busy = false
@@ -2411,7 +2421,7 @@ func (m *cliModel) onToolEvent(data any) {
 				}
 				if v.Diff != "" {
 					c.diff = v.Diff
-				} else if c.diff == "" {
+				} else if c.diff == "" && (c.status == "" || c.status == "ok" || c.status == "truncated") {
 					_, c.diff = synthesizeInputDiff(c.tool, c.input)
 					v.Diff = c.diff
 				}
@@ -2569,38 +2579,35 @@ func (m *cliModel) View() string {
 	return m.finishFrame(out)
 }
 
-// finishFrame 是整屏唯一的出口：裁宽 → 补宽 → 裁高 → 补高。
+// paintWidth 是一行可以放字的列数。终端最后一列不放字。
 //
-// 之前只有主分支进这段，两个模态提前 return 直接跳过；而且只「补」不「截」，
-// 宽于终端的一行会被终端自己折成两行，实际行数比 m.height 多，
-// 底部状态栏被顶出屏幕、顶行被滚掉——看上去就是一大片空白和错位。
-// 只给「缺的行」补空行同样不够：短行的旧尾巴不会被覆盖，行尾挂一堆碎片。
-// 输出恰好 m.height 行，每行恰好 m.width 列。
-//
-// 写满最后一列后光标处于待换行。渲染器对和上一帧相同的行只发一个 \n，
-// 待换行被多吃掉一行，快速上下滚动时状态栏、输入框这些没变的行就会把画面错开。
-// 少画一列能躲开，但整屏右边会空一列。这里改成：行仍然画满，行尾把光标拉回行首，
-// 并给这一帧打一个零宽标记。标记随内容变，变了的帧里每一行都和上一帧不同，
-// 渲染器就会整行重画，不会再走那个只发换行的捷径。
+// 写满最后一列后光标停在待换行。渲染器对没变的行只发一个换行，待换行被多吃掉一行，
+// 快速上下滚动时画面就错开。最后一列留给渲染器擦掉，短行的旧尾巴也由它清掉。
+func (m *cliModel) paintWidth() int {
+	if m.width <= 1 {
+		return max(1, m.width)
+	}
+	return m.width - 1
+}
+
+// finishFrame 是整屏唯一的出口：裁到可画宽度、补高到终端行数。
+// 宽于可画宽度的行会让终端自己折行，实际行数比 m.height 多，底部被顶出去。
 func (m *cliModel) finishFrame(out string) string {
-	w, h := max(1, m.width), max(1, m.height)
+	cols, h := m.paintWidth(), max(1, m.height)
 	lines := strings.Split(out, "\n")
 	var pad string
 	for i, ln := range lines {
 		ln = clitui.NormalizeLine(ln)
-		// 快路径：纯 ASCII 且字节数正好等于列数，不需再扫宽。
-		if len(ln) != w || strings.IndexByte(ln, 0x1b) >= 0 {
-			cw := lipgloss.Width(ln)
-			if cw > w {
-				ln = clitui.TruncateWidth(ln, w)
-				cw = lipgloss.Width(ln)
+		cw := lipgloss.Width(ln)
+		if cw > cols {
+			ln = clitui.TruncateWidth(ln, cols)
+			cw = lipgloss.Width(ln)
+		}
+		if cw < cols {
+			if pad == "" {
+				pad = strings.Repeat(" ", cols)
 			}
-			if cw < w {
-				if pad == "" {
-					pad = strings.Repeat(" ", w)
-				}
-				ln += pad[:w-cw]
-			}
+			ln += pad[:cols-cw]
 		}
 		lines[i] = ln
 	}
@@ -2609,28 +2616,13 @@ func (m *cliModel) finishFrame(out string) string {
 	}
 	if len(lines) < h {
 		if pad == "" {
-			pad = strings.Repeat(" ", w)
+			pad = strings.Repeat(" ", cols)
 		}
 		for len(lines) < h {
 			lines = append(lines, pad)
 		}
 	}
-	mark := frameMark(lines)
-	for i := range lines {
-		lines[i] += "\r" + mark
-	}
 	return strings.Join(lines, "\n")
-}
-
-// frameMark 是这一帧的零宽标记。宽度为 0，终端把它当成 APC 丢掉。
-// 内容一变，标记就变，渲染器无法把任何一行当成「和上一帧相同」而跳过。
-func frameMark(lines []string) string {
-	h := fnv.New32a()
-	for _, ln := range lines {
-		_, _ = h.Write([]byte(ln))
-		_, _ = h.Write([]byte{0})
-	}
-	return "\x1b_" + strconv.FormatUint(uint64(h.Sum32()), 16) + "\x1b\\"
 }
 
 func friendlyCLIError(raw string) string {
