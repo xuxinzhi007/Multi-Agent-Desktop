@@ -23,11 +23,11 @@ func TestPermissionModeCycleIncludesPlan(t *testing.T) {
 	// 先落到 ask，再走完整一圈，避免默认档变化把断言打散。
 	m.applyPermissionMode(approval.ModeAsk)
 	seen := []approval.Mode{}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 5; i++ {
 		m.cyclePermissionMode()
 		seen = append(seen, mgr.Approvals().ModeOf(m.agentID))
 	}
-	want := []approval.Mode{approval.ModeAuto, approval.ModeReadOnly, approval.ModeAsk}
+	want := []approval.Mode{approval.ModeAuto, approval.ModeFull, approval.ModeReadOnly, approval.ModePlan, approval.ModeAsk}
 	if len(seen) != len(want) {
 		t.Fatalf("Shift+Tab 循环次数不对：%v want %v", seen, want)
 	}
@@ -40,11 +40,11 @@ func TestPermissionModeCycleIncludesPlan(t *testing.T) {
 		t.Fatal("循环切换必须同时落到会话上，否则豆包下一轮读不到")
 	}
 
-	if got := m.cmdMode("plan"); !strings.Contains(got, "readonly") {
-		t.Fatalf("/mode plan 应并入 readonly：%q", got)
+	if got := m.cmdMode("plan"); !strings.Contains(got, "plan") || strings.Contains(got, "readonly") || strings.Contains(got, "已并入") {
+		t.Fatalf("/mode plan 应保持计划：%q", got)
 	}
-	if mgr.Approvals().ModeOf(m.agentID) != approval.ModeReadOnly {
-		t.Fatalf("/mode plan 未收成 readonly：%s", mgr.Approvals().ModeOf(m.agentID))
+	if mgr.Approvals().ModeOf(m.agentID) != approval.ModePlan {
+		t.Fatalf("/mode plan 未落到 plan：%s", mgr.Approvals().ModeOf(m.agentID))
 	}
 	if got := m.cmdMode("full"); !strings.Contains(got, "full") || strings.Contains(got, "已并入") {
 		t.Fatalf("/mode full 应保持全部放开：%q", got)

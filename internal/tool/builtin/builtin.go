@@ -236,6 +236,9 @@ func (b *Bash) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 	if code != 0 {
 		// 非零退出不是「工具坏了」，是「命令失败了」。
 		// 明确告诉模型退出码，它才知道该改参数还是该换命令。
+		if strings.Contains(out, "operation not permitted") {
+			out = "当前进程读不了工作目录（operation not permitted）。这不是命令写错，也不是文件不存在。\n" + out
+		}
 		return stamp(tool.Result{
 			Status:  tool.StatusOK,
 			Content: fmt.Sprintf("exit code %d\n%s", code, out),

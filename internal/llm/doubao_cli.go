@@ -54,25 +54,24 @@ var doubaoCommand = func(ctx context.Context, bin string, args ...string) *exec.
 
 // DoubaoPermissionMode 把本产品的权限档映射到豆包 CLI 的 --permission-mode。
 //
-// 豆包 CLI 只认 ask_always / ask_risky / always_allow，没有 readonly 或 plan，
-// 工具循环也在 CLI 进程里，审批卡不会走进我们的 Center。因此：
-//   - ask  → ask_always（每次操作都由豆包自己询问）
-//   - auto → ask_risky（较安全的编辑可自动，风险操作再问）
-//   - full → always_allow（唯一映射到豆包全部放行的档；不要把其他档写成它）
-//   - readonly / plan → ask_always，并在提示词里要求只读/只出计划；
-//     这不是协议级强制，只是不把 always_allow 交给只读档。
-//
-// 切勿再把 always_allow 写死到 auto 或其他档，否则 /mode 与 Shift+Tab 对豆包无效。
-func DoubaoPermissionMode(mode string) string {
+// 豆包 CLI 只认 ask_always / ask_risky / always_allow。只读和计划没有对应档，
+// 工具又跑在 CLI 进程里，提示词拦不住写操作，所以这两种直接拒绝启动。
+//   - ask、未设置 → ask_always
+//   - auto → ask_risky
+//   - full → always_allow
+//   - readonly / plan → 错误
+func DoubaoPermissionMode(mode string) (string, error) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "full":
-		return "always_allow"
+		return "always_allow", nil
 	case "auto":
-		return "ask_risky"
-	case "readonly", "plan", "ask", "":
-		return "ask_always"
+		return "ask_risky", nil
+	case "ask", "":
+		return "ask_always", nil
+	case "readonly", "plan":
+		return "", fmt.Errorf("豆包 CLI 没有 %s 档，不能改成询问后继续跑", strings.ToLower(strings.TrimSpace(mode)))
 	default:
-		return "ask_always"
+		return "", fmt.Errorf("豆包 CLI 不认识权限档 %q", mode)
 	}
 }
 
@@ -216,7 +215,11 @@ func StreamDoubaoCLI(ctx context.Context, run DoubaoCLIRun) (<-chan Chunk, error
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"-C", run.WorkDir, "-p", "-", "--output-format", "stream-json", "--permission-mode", DoubaoPermissionMode(run.PermissionMode)}
+	perm, err := DoubaoPermissionMode(run.PermissionMode)
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"-C", run.WorkDir, "-p", "-", "--output-format", "stream-json", "--permission-mode", perm}
 	if run.Model != "" {
 		args = append(args, "--model", run.Model)
 	}

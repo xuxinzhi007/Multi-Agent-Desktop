@@ -1286,11 +1286,11 @@ func (s *Service) modeLine(chatID, arg string) string {
 	cur := s.hooks.Mode(id)
 	arg = strings.ToLower(strings.TrimSpace(arg))
 	if arg == "" {
-		return "当前审批档：" + cur + "\n可选：ask / auto / full / readonly\n切换：/mode auto"
+		return "当前审批档：" + cur + "\n可选：ask / auto / full / readonly / plan\n切换：/mode auto"
 	}
 	ok, next := s.hooks.SetMode(id, arg)
 	if !ok {
-		return "没有「" + arg + "」这一档。可选：ask / auto / full / readonly"
+		return "没有「" + arg + "」这一档。可选：ask / auto / full / readonly / plan"
 	}
 	return "审批档已改为：" + next
 }

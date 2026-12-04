@@ -782,7 +782,7 @@ const cliUsage = `用法：
   mad -h                           看这段
 
 交互模式（有终端）：
-  Shift+Tab 或 /mode 切换审批档：ask → auto → readonly。全部放开用 /mode full
+  Shift+Tab 或 /mode 切换审批档：ask → auto → full → readonly → plan
   进度、工具行、改动明细都打在 stderr；stdout 只留模型回答。
   长任务可以用 Esc 停当前这一轮，队列里没跑的会一并清掉。
 
@@ -816,6 +816,13 @@ func (h *headlessIO) reportVerifyOutcome() {
 	detail := h.verifyDetail
 	h.mu.Unlock()
 	if !failed {
+		return
+	}
+	if strings.Contains(detail, "operation not permitted") || strings.Contains(detail, "读不了工作区") {
+		fmt.Fprintf(h.errOut, "⚠ 检查没有跑起来：当前进程读不了工作区。这不是编译失败，改代码绕不过去。\n")
+		if detail != "" {
+			fmt.Fprintf(h.errOut, "   %s\n", detail)
+		}
 		return
 	}
 	line := "⚠ 验证未通过，这一轮的改动还不算完成。"

@@ -309,8 +309,8 @@ func TestModeFullAllowsWritesAndCommandsWithoutPrompt(t *testing.T) {
 	}
 }
 
-func TestModeCycleSkipsFull(t *testing.T) {
-	want := []Mode{ModeAsk, ModeAuto, ModeReadOnly}
+func TestModeCycleKeepsFull(t *testing.T) {
+	want := []Mode{ModeAsk, ModeAuto, ModeFull, ModeReadOnly, ModePlan}
 	if got := CycleModes(); len(got) != len(want) {
 		t.Fatalf("CycleModes=%v want %v", got, want)
 	}
@@ -319,11 +319,8 @@ func TestModeCycleSkipsFull(t *testing.T) {
 			t.Fatalf("CycleModes[%d]=%q want %q", i, got, m)
 		}
 	}
-	if NextMode(ModeAsk) != ModeAuto || NextMode(ModeAuto) != ModeReadOnly || NextMode(ModeReadOnly) != ModeAsk {
-		t.Fatalf("循环不对：ask→%s auto→%s readonly→%s", NextMode(ModeAsk), NextMode(ModeAuto), NextMode(ModeReadOnly))
-	}
-	if NextMode(ModeFull) != ModeAuto {
-		t.Fatalf("full 不在 Shift+Tab 里，下一档应回到 auto，实际 %s", NextMode(ModeFull))
+	if NextMode(ModeAsk) != ModeAuto || NextMode(ModeAuto) != ModeFull || NextMode(ModeFull) != ModeReadOnly || NextMode(ModeReadOnly) != ModePlan || NextMode(ModePlan) != ModeAsk {
+		t.Fatalf("循环不对：ask→%s auto→%s full→%s readonly→%s plan→%s", NextMode(ModeAsk), NextMode(ModeAuto), NextMode(ModeFull), NextMode(ModeReadOnly), NextMode(ModePlan))
 	}
 }
 
@@ -457,8 +454,12 @@ func TestUnknownModeFallsBackToAuto(t *testing.T) {
 	if got := c.ModeOf("a4"); got != ModeFull {
 		t.Fatalf("显式存的 full 必须保持 full，实际 %q", got)
 	}
-	if ParseMode("FULL") != ModeFull || ParseMode("plan") != ModeReadOnly {
-		t.Fatal("ParseMode 应保留 full，并把 plan 收成 readonly")
+	c.SetMode("a5", ModePlan)
+	if got := c.ModeOf("a5"); got != ModePlan {
+		t.Fatalf("显式存的 plan 必须保持 plan，实际 %q", got)
+	}
+	if ParseMode("FULL") != ModeFull || ParseMode("plan") != ModePlan || ParseMode("readonly") != ModeReadOnly {
+		t.Fatal("ParseMode 应分别保留 full、plan、readonly")
 	}
 }
 

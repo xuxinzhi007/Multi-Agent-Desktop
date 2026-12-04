@@ -9,7 +9,7 @@ import type { MentionTarget } from './MentionText'
 import { CopyButton, ForwardMenu, MessageBody, StreamingMarkdown } from './MessageRow'
 import { formatWait, ReasoningCard, Thinking } from './ThinkRail'
 import { API, type AgentRuntimeRequest, type AgentView as Agent, type Channel, type Config, type Message } from '../mygo'
-import { runtimeBadge, runtimeStateOf, splitLines, type RuntimeKind } from '../lib/runtime'
+import { knownRuntime, runtimeBadge, runtimeStateOf, splitLines, type RuntimeKind } from '../lib/runtime'
 import { indexIncoming, peerCallsOf, toolTextById, type Caller, type PeerCall } from '../lib/agent-calls'
 import type { SessionError, ShellLog } from '../lib/useBackend'
 import { parseMessage, viewIndexOf } from '../lib/message'
@@ -1337,7 +1337,7 @@ function RuntimeChip({ agent }: { agent: Agent }) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
-  const [draftRuntime, setDraftRuntime] = useState<RuntimeKind>(agent.runtime === 'acp' ? 'acp' : 'native')
+  const [draftRuntime, setDraftRuntime] = useState<RuntimeKind | ''>(knownRuntime(agent.runtime))
   const [draftName, setDraftName] = useState(agent.acp?.name ?? '')
   const [draftCommand, setDraftCommand] = useState(agent.acp?.command ?? '')
   const [argsText, setArgsText] = useState((agent.acp?.args ?? []).join('\n'))
@@ -1348,7 +1348,7 @@ function RuntimeChip({ agent }: { agent: Agent }) {
     setOpen(false)
     setBusy(false)
     setErr('')
-    setDraftRuntime(agent.runtime === 'acp' ? 'acp' : 'native')
+    setDraftRuntime(knownRuntime(agent.runtime))
     setDraftName(agent.acp?.name ?? '')
     setDraftCommand(agent.acp?.command ?? '')
     setArgsText((agent.acp?.args ?? []).join('\n'))
@@ -1367,13 +1367,14 @@ function RuntimeChip({ agent }: { agent: Agent }) {
   const badge = runtimeBadge(agent)
   const state = runtimeStateOf(agent.runtimeState, agent.runtimeError)
   const commandMissing = draftRuntime === 'acp' && draftCommand.trim() === ''
+  const runtimeUnpicked = draftRuntime === ''
 
   const save = async () => {
-    if (commandMissing || busy) return
+    if (commandMissing || runtimeUnpicked || busy) return
     setBusy(true)
     setErr('')
     try {
-      const req: AgentRuntimeRequest = { agentId: agent.id, runtime: draftRuntime }
+      const req: AgentRuntimeRequest = { agentId: agent.id, runtime: draftRuntime as RuntimeKind }
       if (draftRuntime === 'acp') {
         req.name = draftName.trim()
         req.command = draftCommand.trim()
@@ -1507,7 +1508,7 @@ function RuntimeChip({ agent }: { agent: Agent }) {
               <button
                 className="c-btn c-btn--primary c-btn--sm"
                 style={{ flex: 1 }}
-                disabled={busy || commandMissing}
+                disabled={busy || commandMissing || runtimeUnpicked}
                 onClick={() => void save()}
               >
                 {busy ? '保存中…' : '应用'}

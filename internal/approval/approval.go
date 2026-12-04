@@ -76,9 +76,10 @@ type IdentityLookup func(agentID string) Identity
 //   - auto：默认档。只自动放行工作区根内的文件编辑。命令仍走审批；
 //   - full：全部放开。写文件和命令都不再询问。这不是 auto；
 //   - readonly：只读，写操作直接拒，不问也不等人。
+//   - plan：只阅读并给出计划。只读命令可以执行，写文件和会改环境的命令直接拒绝。
 //
 // full 放开的是审批，不是沙箱。工作目录仍是工具层的硬边界。
-// 旧档 plan 收成 readonly。会毁掉机器的命令由 shellguard 直接拒绝，不给审批卡。
+// plan 单独保存，不收成 readonly。会毁掉机器的命令由 shellguard 直接拒绝，不给审批卡。
 type Mode string
 
 const (
@@ -90,13 +91,15 @@ const (
 )
 
 // ParseMode 把界面传来的字符串收成一档。
-// 空值与不认识的值回落 auto。旧档 plan 收成 readonly。full 保持独立。
+// 空值与不认识的值回落 auto。plan 和 readonly 各自保留。full 保持独立。
 func ParseMode(s string) Mode {
 	switch Mode(strings.ToLower(strings.TrimSpace(s))) {
 	case ModeAsk:
 		return ModeAsk
-	case ModeReadOnly, ModePlan:
+	case ModeReadOnly:
 		return ModeReadOnly
+	case ModePlan:
+		return ModePlan
 	case ModeFull:
 		return ModeFull
 	case ModeAuto:
@@ -106,10 +109,10 @@ func ParseMode(s string) Mode {
 	}
 }
 
-// CycleModes 是 Shift+Tab 的顺序：ask → auto → readonly，再回到 ask。
-// full 不在这一圈里。它会放行所有命令，只能用 /mode full 显式进入。
+// CycleModes 是 Shift+Tab 的顺序：ask → auto → full → readonly → plan，再回到 ask。
+// full 和 plan 都留在这一圈里。排除之后，人在这一档上按一次 Shift+Tab 会掉到别的档。
 func CycleModes() []Mode {
-	return []Mode{ModeAsk, ModeAuto, ModeReadOnly}
+	return []Mode{ModeAsk, ModeAuto, ModeFull, ModeReadOnly, ModePlan}
 }
 
 // NextMode 返回循环里的下一档。不认识的值按 ParseMode 落到 auto 再往下切。
@@ -325,6 +328,18 @@ func (c *Center) Approve(ctx context.Context, agentID, agentName string, call to
 	switch mode {
 	case ModeReadOnly:
 		return false, "这个会话是只读模式，不执行写操作。要改东西先把权限模式改成谨慎模式或自动。"
+	case ModePlan:
+		cmd := ""
+		if call.Name == "bash" {
+			cmd = callCommand(call)
+			if blocked, reason := shellguard.Check(cmd); blocked {
+				return false, "operation blocked by policy: " + reason
+			}
+		}
+		if planBlocked(call.Name, cmd) {
+			return false, "这个会话是计划模式，只阅读并给出计划。写文件和会改环境的命令会被拒绝。"
+		}
+		return true, ""
 	case ModeFull:
 		if call.Name == "bash" {
 			if blocked, reason := shellguard.Check(callCommand(call)); blocked {
@@ -619,7 +634,7 @@ func (c *Center) Apply(id string, d decision) error {
 }
 
 // ResolvePendingForMode 按刚切到的档位收口还挂着的卡。
-// ask 原样保留；auto 放行本来就符合自动档的调用；full 把还挂着的卡全部放行；readonly 一律拒绝。
+// ask 原样保留；auto 放行本来就符合自动档的调用；full 把还挂着的卡全部放行；readonly 和 plan 一律拒绝。
 func (c *Center) ResolvePendingForMode(agentID string, m Mode) {
 	if c == nil || agentID == "" {
 		return
@@ -650,6 +665,8 @@ func (c *Center) ResolvePendingForMode(agentID string, m Mode) {
 			_ = c.Decide(it.id, true, false, "已切到自动")
 		case ModeReadOnly:
 			_ = c.Decide(it.id, false, false, "已切到只读")
+		case ModePlan:
+			_ = c.Decide(it.id, false, false, "已切到计划")
 		}
 	}
 }

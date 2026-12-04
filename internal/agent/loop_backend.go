@@ -793,6 +793,8 @@ func permissionModePrompt(mode string) string {
 	switch approval.ParseMode(mode) {
 	case approval.ModeReadOnly:
 		return "当前是只读模式：不要修改文件，不要执行会改动环境的命令。只阅读与分析。"
+	case approval.ModePlan:
+		return "当前是计划模式：可以阅读并给出计划，可以跑只读命令。不要修改文件，不要执行会改动环境的命令。"
 	case approval.ModeAsk:
 		return "当前是谨慎模式：会改文件或执行命令时，先等用户确认。"
 	case approval.ModeFull:

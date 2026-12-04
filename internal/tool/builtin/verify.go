@@ -435,6 +435,10 @@ func (v *Verify) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 				overall = "fail"
 			}
 			overallCode = vc.ExitCode
+		case "blocked":
+			if overall == "ok" {
+				overall = "blocked"
+			}
 		case "canceled":
 			if overall == "ok" {
 				overall = "fail"
@@ -550,6 +554,12 @@ func (v *Verify) runStep(ctx context.Context, step verifyStep, timeout time.Dura
 	if runErr != nil {
 		ee, ok := runErr.(*exec.ExitError)
 		if !ok {
+			if hostAccessDenied(out) || hostAccessDenied(runErr.Error()) {
+				vc.Status = "blocked"
+				vc.ErrorLines = []string{"当前进程读不了工作区（operation not permitted）"}
+				vc.RawTail = tailOutput(out, verifyRawTailBytes)
+				return vc
+			}
 			vc.Status = "fail"
 			vc.ErrorLines = []string{runErr.Error()}
 			vc.RawTail = tailOutput(out, verifyRawTailBytes)
@@ -563,6 +573,12 @@ func (v *Verify) runStep(ctx context.Context, step verifyStep, timeout time.Dura
 		return vc
 	}
 
+	if hostAccessDenied(out) || hostAccessDenied(runErrString(runErr)) {
+		vc.Status = "blocked"
+		vc.ErrorLines = []string{"当前进程读不了工作区（operation not permitted）"}
+		vc.RawTail = tailOutput(out, verifyRawTailBytes)
+		return vc
+	}
 	vc.Status = "fail"
 	vc.FailedPkgs, vc.ErrorLines, vc.ErrorCount = parseFailure(step.Kind, out)
 	vc.RawTail = tailOutput(out, verifyRawTailBytes)
@@ -570,6 +586,17 @@ func (v *Verify) runStep(ctx context.Context, step verifyStep, timeout time.Dura
 	// 不该逼模型去修无关代码；基线绿而现在红的测试要点名是本次引入。
 	v.attributeFailure(ctx, step, &vc, out, timeout)
 	return vc
+}
+
+func hostAccessDenied(s string) bool {
+	return strings.Contains(s, "operation not permitted")
+}
+
+func runErrString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // parseFailure 从编译 / 类型检查输出里挑失败包名与关键错误行。
@@ -614,8 +641,11 @@ func parseFailure(kind, out string) (pkgs []string, lines []string, errCount int
 // renderVerifyReport 生成给模型看的人可读摘要。
 func renderVerifyReport(rep verifyReport) string {
 	var b strings.Builder
-	verb := map[string]string{"ok": "通过", "fail": "失败", "timeout": "超时", "canceled": "已停止"}[rep.Status]
+	verb := map[string]string{"ok": "通过", "fail": "失败", "timeout": "超时", "canceled": "已停止", "blocked": "没有跑起来"}[rep.Status]
 	fmt.Fprintf(&b, "verify: %s（scope: %s，%d 条命令，共 %dms）", verb, rep.Scope, len(rep.Commands), rep.DurationMS)
+	if rep.Status == "blocked" {
+		b.WriteString("\n当前进程读不了工作区（operation not permitted）。检查没有执行，这不是编译错误。")
+	}
 	if rep.Override {
 		b.WriteString("\n注意：本次只跑了覆盖命令（cmd），默认检查套件被跳过。")
 	}
@@ -686,6 +716,8 @@ func renderVerifyReport(rep verifyReport) string {
 				break
 			}
 		}
+	} else if rep.Status == "blocked" {
+		b.WriteString("\n不要把这次改动说成已经完成，也不要改代码来绕过这个错误。进程能读工作区之后再跑 verify。")
 	} else {
 		b.WriteString("\n检查未通过：修复上面的失败后重新调用 verify，通过前不要声称完成。")
 	}

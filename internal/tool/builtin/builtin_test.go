@@ -80,6 +80,21 @@ func TestBashNonZeroExitIsResultNotError(t *testing.T) {
 	}
 }
 
+func TestBashNamesHostAccessDenied(t *testing.T) {
+	b := &Bash{WorkDir: tmpDir(t)}
+	cmd := `echo 'open go.mod: operation not permitted' >&2; exit 1`
+	if runtime.GOOS == "windows" {
+		cmd = `[Console]::Error.WriteLine('open go.mod: operation not permitted'); exit 1`
+	}
+	res := invoke(t, b, commandJSON(t, cmd))
+	if res.Status != tool.StatusOK {
+		t.Fatalf("status = %q", res.Status)
+	}
+	if !strings.Contains(res.Content, "exit code 1") || !strings.Contains(res.Content, "读不了工作目录") {
+		t.Fatalf("应点明是进程被拒绝，而不是命令写错：%q", res.Content)
+	}
+}
+
 // 超时必须杀掉整组进程 —— 否则 sh -c 派生的子进程会继续持有管道，
 // 上层永远等不到结束。这就是「停止按钮没反应」的根因。
 func TestBashTimeoutKillsProcessGroup(t *testing.T) {

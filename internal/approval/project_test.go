@@ -100,12 +100,12 @@ func TestProjectAllowUsedByCenter(t *testing.T) {
 func TestPlanModeAllowsReadDeniesWrite(t *testing.T) {
 	dir := t.TempDir()
 	c := New(nil)
-	c.SetMode("a1", ModeReadOnly)
+	c.SetMode("a1", ModePlan)
 	c.SetRoots("a1", dir, nil)
 
 	ok, reason := c.Approve(context.Background(), "a1", "A", bashCall("git status"))
-	if ok {
-		t.Fatal("只读模式不应放行走进审批的命令")
+	if !ok {
+		t.Fatalf("计划模式应放行只读命令：%s", reason)
 	}
 	ok, reason = c.Approve(context.Background(), "a1", "A", bashCall("rm -rf tmp"))
 	if ok {

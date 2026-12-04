@@ -638,6 +638,12 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 		// 为什么必须在这里做而不是靠系统提示：提示只是请求，模型可以选择忽略；
 		// 把失败摘要串成一条消息，它下一轮就无法假装没看见。
 		switch {
+		case verifyFailed && hostAccessDenied(verifyDetail):
+			st.Phase = PhaseFailed
+			st.StopReason = "当前进程读不了工作区（operation not permitted），检查没有跑起来。这不是这次改动的编译失败。"
+			r.emit(Event{Kind: "failed", Phase: st.Phase, Iter: st.Iteration, Reason: st.StopReason})
+			r.checkpoint(runCtx, st)
+			return st
 		case verifyFailed:
 			verifyFails++
 			st.Messages = append(st.Messages, llm.Message{
@@ -691,16 +697,20 @@ const maxVerifyFails = 3
 // maxTruncRetries 是输出截断的连续重试上限（对齐 pi：截断不硬失败，引导拆小重试）。
 const maxTruncRetries = 3
 
+func hostAccessDenied(detail string) bool {
+	return strings.Contains(detail, "operation not permitted") || strings.Contains(detail, "读不了工作区")
+}
+
 // verifyNudge 把失败事实压成一条给模型看的系统消息。
-// 明确给出"可以退出"的口径（无关失败 + 依据），否则它会为了变绿而改断言。
 func verifyNudge(detail string, n int) string {
 	d := strings.TrimSpace(detail)
 	if len([]rune(d)) > 600 {
 		d = string([]rune(d)[:600]) + "…"
 	}
 	return fmt.Sprintf("[verify 未通过 · 第 %d/%d 次] %s\n\n"+
-		"这不算完成。改到通过再声明完成；如果确认失败与本次改动无关（例如仓库本来就是红的），"+
-		"用一句话说明依据并停下，不要反复重跑同一条命令。",
+		"这次改动还没完成，verify 通过之前不要宣布完成，也不要把失败解释成与本次改动无关然后结束。"+
+		"失败来自环境（读不了目录、磁盘满、命令不存在）时停下来，保留原来的错误，不要改代码绕过，也不要宣称完成。"+
+		"存量的 vet 或测试红灯由 verify 自己标成通过，不要在这里自行判断。",
 		n, maxVerifyFails, d)
 }
 

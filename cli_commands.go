@@ -191,6 +191,8 @@ func permissionModeNotice(mode approval.Mode) string {
 	switch mode {
 	case approval.ModeReadOnly:
 		return "权限模式 → readonly：只读，写操作会直接拒绝，不会再询问。"
+	case approval.ModePlan:
+		return "权限模式 → plan：计划。只读命令可以执行，写文件和会改环境的命令会直接拒绝。"
 	case approval.ModeFull:
 		return "权限模式 → full：全部放开，所有工具和命令都会直接执行、不再询问。此档危险，用完请切回 ask 或 auto。"
 	case approval.ModeAuto:

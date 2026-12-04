@@ -302,6 +302,7 @@ func slashArgItems(cmds []slashCmd) map[string][]clitui.SuggestItem {
 		{Name: "auto", Hint: "项目内改文件直接执行，命令仍要询问", Kind: "模式"},
 		{Name: "full", Hint: "写文件和命令都直接执行，不再询问", Kind: "模式"},
 		{Name: "readonly", Hint: "纯只读，禁止修改", Kind: "模式"},
+		{Name: "plan", Hint: "只阅读并给出计划，写操作直接拒绝", Kind: "模式"},
 	}
 	arg["/worktree"] = []clitui.SuggestItem{
 		{Name: "merge", Hint: "把隔离工作树合回主仓当前分支，成功后删除工作树和分支", Kind: "子命令"},

@@ -440,12 +440,17 @@ func toAgentView(a *agent.Agent) AgentView {
 	}
 }
 
-// viewRuntime 把落盘的运行时字符串收成前端视图值；空/非法一律回 native。
+// viewRuntime 把落盘的运行时交给前端。空和旧的 loop 是 native。
+// 不认识的值原样返回，不显示成原生。
 func viewRuntime(r string) string {
-	if r == agent.RuntimeACP {
+	switch strings.TrimSpace(r) {
+	case "", agent.RuntimeNative, "loop":
+		return agent.RuntimeNative
+	case agent.RuntimeACP:
 		return agent.RuntimeACP
+	default:
+		return strings.TrimSpace(r)
 	}
-	return agent.RuntimeNative
 }
 
 func seesModel(cfg *llm.Config) bool {

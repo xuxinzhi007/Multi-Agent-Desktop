@@ -101,7 +101,7 @@ func cliSlashCommands() []slashCmd {
 		{Name: "/model", Args: "[provider/model]", Hint: "交互式切换提供商与模型（同 Ctrl+K）", Group: "模型与权限"},
 		{Name: "/worktree", Args: "[merge|discard] [会话]", Hint: "查看、合回或丢弃显式隔离的 git 工作树", Group: "工作区与代码"},
 		{Name: "/add-dir", Args: "[目录|-|clear]", Hint: "把另一个目录挂进当前会话（额外工作区根）", Group: "工作区与代码"},
-		{Name: "/mode", Args: "[ask|auto|full|readonly]", Hint: "切换审批模式。Shift+Tab 只在谨慎 / 自动 / 只读之间转，全部放开要写 full", Group: "模型与权限"},
+		{Name: "/mode", Args: "[ask|auto|full|readonly|plan]", Hint: "切换审批模式。Shift+Tab：谨慎 → 自动 → 全部放开 → 只读 → 计划", Group: "模型与权限"},
 		{Name: "/agents", Args: "[名字|ID|序号]", Hint: "查看或进入当前对话的子会话", Group: "扩展与协作"},
 		{Name: "/plugins", Args: "[reload|init <名>]", Hint: "查看、热重载或新建可执行插件", Group: "扩展与协作"},
 		{Name: "/paste", Args: "[图片路径|clear]", Hint: "备用贴图：快捷键到不了时再读剪贴板或指定路径（首选 Ctrl+V / Alt+V）", Group: "工作区与代码"},
@@ -1904,20 +1904,16 @@ func (m *cliModel) cmdMode(arg string) string {
 	arg = strings.ToLower(strings.TrimSpace(arg))
 	if arg == "" {
 		cur := m.currentPermissionMode()
-		return fmt.Sprintf("当前审批模式：%s。%s（可选 ask / auto / full / readonly）", cur, permissionModeNotice(cur))
+		return fmt.Sprintf("当前审批模式：%s。%s（可选 ask / auto / full / readonly / plan）", cur, permissionModeNotice(cur))
 	}
 	switch arg {
 	case "ask", "auto", "readonly", "full", "plan":
 		next := approval.ParseMode(arg)
 		m.applyPermissionMode(next)
 		m.showPermissionModeNotice(next)
-		notice := permissionModeNotice(next)
-		if arg == "plan" {
-			notice = "plan 已并入 readonly。" + notice
-		}
-		return notice
+		return permissionModeNotice(next)
 	default:
-		return "未知审批模式：" + arg + "（可选 ask / auto / full / readonly）"
+		return "未知审批模式：" + arg + "（可选 ask / auto / full / readonly / plan）"
 	}
 }
 

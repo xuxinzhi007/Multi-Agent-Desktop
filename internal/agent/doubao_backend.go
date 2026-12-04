@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/workdir"
 )
@@ -64,9 +63,6 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, in turnInput) 
 	summary, history = contextView(history, summary, covered)
 	prompt, _ := buildDoubaoPrompt(role, workDir, summary, history)
 	mode := doubaoSessionMode(m, a)
-	if extra := doubaoModePrompt(mode); extra != "" {
-		prompt = extra + "\n\n" + prompt
-	}
 	if len(images) > 0 {
 		var b strings.Builder
 		b.WriteString(prompt)
@@ -384,15 +380,4 @@ func doubaoSessionMode(m *Manager, a *Agent) string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.PermissionMode
-}
-
-// doubaoModePrompt 补充只读 / 计划约束。豆包 CLI 没有这两种协议档位，
-// 只能靠提示词约束，并配合 ask_always，不能当成强制拦截。
-func doubaoModePrompt(mode string) string {
-	switch approval.ParseMode(mode) {
-	case approval.ModeReadOnly:
-		return "当前是只读模式：不要修改文件，不要执行会改动环境的命令。只阅读与分析。"
-	default:
-		return ""
-	}
 }

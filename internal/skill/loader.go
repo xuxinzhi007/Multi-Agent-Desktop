@@ -1,13 +1,14 @@
 package skill
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 )
 
-// ReadSkill 安全加载技能内容（永不崩溃）
+// ReadSkill 读取技能正文。找不到时返回错误。
 func ReadSkill(name string) (string, error) {
 	// 过滤非法字符：只允许字母/数字/连字符/下划线
 	name = regexp.MustCompile(`[^a-zA-Z0-9_-]`).ReplaceAllString(name, "_")
@@ -28,11 +29,7 @@ func ReadSkill(name string) (string, error) {
 		return content, nil
 	}
 
-	// 4. 安全降级：返回创建指引
-	return "⚠️ 技能 '" + name + "' 未找到\n\n" +
-		"请通过以下方式添加：\n" +
-		"- 项目级：创建 ./skill/" + name + ".md\n" +
-		"- 个人级：mad save-skill --name " + name + " --body '...'", nil
+	return "", fmt.Errorf("没有叫 %s 的技能", name)
 }
 
 // loadFile 安全加载文件（路径校验+脱敏）

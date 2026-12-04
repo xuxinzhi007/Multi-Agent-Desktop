@@ -225,7 +225,7 @@ func ApplyDefaults(cfg Config) Config {
 // 池只有一份，才能跨会话、跨轮次复用已经建好的连接。
 var httpClient = &http.Client{}
 
-// New 按配置造 client。provider 为空时回落到 mock，保证永远可用。
+// New 按配置造 client。空 provider 与 mock 使用 mock。不认识的名字返回会报错的客户端，不假装连上了模型。
 func New(cfg Config) Client {
 	switch cfg.Provider {
 	case "llamacpp", "ollama":
@@ -238,9 +238,18 @@ func New(cfg Config) Client {
 	case "qoder":
 		cfg = ApplyDefaults(cfg)
 		return &qoderClient{cfg: cfg, client: httpClient}
-	default:
+	case "", "mock":
 		return &mockClient{}
+	default:
+		return &unknownProviderClient{provider: cfg.Provider}
 	}
+}
+
+type unknownProviderClient struct{ provider string }
+
+func (c *unknownProviderClient) Name() string { return c.provider }
+func (c *unknownProviderClient) Stream(context.Context, []Message) (<-chan Chunk, error) {
+	return nil, fmt.Errorf("不认识的模型提供商 %q，没有调用模型", c.provider)
 }
 
 type removedLocalClient struct{ provider string }

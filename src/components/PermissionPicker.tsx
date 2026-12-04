@@ -4,8 +4,7 @@ import { API } from '../mygo'
 /**
  * PermissionPicker —— 这个会话能自己动手到什么程度。
  *
- * 桌面菜单可以选 full。CLI 的 Shift+Tab 只在 ask → auto → readonly 里转，
- * full 要用 /mode full 进入。plan 仍显示在这里，后端按只读处理。
+ * 桌面菜单和 CLI 的 Shift+Tab 都是 ask → auto → full → readonly → plan。
  *   谨慎模式  每次写操作都问
  *   自动      默认档：工作区内文件改动直接执行，命令仍按规则审批
  *   全部放开  写文件和命令都不再询问（危险）；用完请切回 ask 或 auto

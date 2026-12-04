@@ -193,28 +193,29 @@ var _ = json.Marshal
 
 func TestDoubaoPermissionModeMapping(t *testing.T) {
 	cases := map[string]string{
-		"ask":      "ask_always",
-		"":         "ask_always",
-		"auto":     "ask_risky",
-		"full":     "always_allow",
-		"FULL":     "always_allow",
-		"readonly": "ask_always",
-		"plan":     "ask_always",
-		"AUTO":     "ask_risky",
+		"ask":  "ask_always",
+		"":     "ask_always",
+		"auto": "ask_risky",
+		"full": "always_allow",
+		"FULL": "always_allow",
+		"AUTO": "ask_risky",
 	}
 	for in, want := range cases {
-		if got := DoubaoPermissionMode(in); got != want {
-			t.Errorf("DoubaoPermissionMode(%q)=%q want %q", in, got, want)
+		got, err := DoubaoPermissionMode(in)
+		if err != nil || got != want {
+			t.Errorf("DoubaoPermissionMode(%q)=%q %v want %q", in, got, err, want)
 		}
 	}
-	if DoubaoPermissionMode("auto") == "always_allow" {
+	for _, blocked := range []string{"readonly", "plan"} {
+		if _, err := DoubaoPermissionMode(blocked); err == nil {
+			t.Fatalf("%s 不应映射成豆包的某一档", blocked)
+		}
+	}
+	if got, _ := DoubaoPermissionMode("auto"); got == "always_allow" {
 		t.Fatal("auto 不得再映射成 always_allow")
 	}
-	if DoubaoPermissionMode("full") != "always_allow" {
+	if got, err := DoubaoPermissionMode("full"); err != nil || got != "always_allow" {
 		t.Fatal("full 应映射成 always_allow")
-	}
-	if DoubaoPermissionMode("ask") == "always_allow" || DoubaoPermissionMode("readonly") == "always_allow" || DoubaoPermissionMode("auto") == "always_allow" {
-		t.Fatal("ask / auto / readonly 不应映射成 always_allow")
 	}
 }
 
