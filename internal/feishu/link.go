@@ -754,10 +754,16 @@ func ReplyWorking(ctx context.Context, appID, secret, messageID, text, stopID st
 }
 
 func postReply(ctx context.Context, appID, secret, messageID string, body []byte) (string, error) {
-	token, err := tenantToken(ctx, appID, secret)
-	if err != nil {
-		return "", err
-	}
+	var id string
+	err := callTenant(ctx, appID, secret, func(token string) error {
+		got, err := postReplyToken(ctx, token, messageID, body)
+		id = got
+		return err
+	})
+	return id, err
+}
+
+func postReplyToken(ctx context.Context, token, messageID string, body []byte) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, feishuHost+"/open-apis/im/v1/messages/"+url.PathEscape(messageID)+"/reply", bytes.NewReader(body))
 	if err != nil {
 		return "", err
@@ -797,10 +803,12 @@ func React(ctx context.Context, appID, secret, messageID, emoji string) error {
 	if err != nil {
 		return err
 	}
-	token, err := tenantToken(ctx, appID, secret)
-	if err != nil {
-		return err
-	}
+	return callTenant(ctx, appID, secret, func(token string) error {
+		return reactToken(ctx, token, messageID, body)
+	})
+}
+
+func reactToken(ctx context.Context, token, messageID string, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, feishuHost+"/open-apis/im/v1/messages/"+url.PathEscape(messageID)+"/reactions", bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -828,10 +836,6 @@ func React(ctx context.Context, appID, secret, messageID, emoji string) error {
 
 // PatchCard 更新已经发出的那张卡片。stopID 为空时去掉停止按钮。
 func PatchCard(ctx context.Context, appID, secret, messageID, text, stopID string) error {
-	token, err := tenantToken(ctx, appID, secret)
-	if err != nil {
-		return err
-	}
 	card, err := cardBody(text, stopID)
 	if err != nil {
 		return err
@@ -842,6 +846,12 @@ func PatchCard(ctx context.Context, appID, secret, messageID, text, stopID strin
 	if err != nil {
 		return err
 	}
+	return callTenant(ctx, appID, secret, func(token string) error {
+		return patchToken(ctx, token, messageID, body)
+	})
+}
+
+func patchToken(ctx context.Context, token, messageID string, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, feishuHost+"/open-apis/im/v1/messages/"+url.PathEscape(messageID), bytes.NewReader(body))
 	if err != nil {
 		return err
@@ -1015,9 +1025,20 @@ func HistoryPages(ctx context.Context, c Cred, chatID string, since int64, pages
 	var all []Line
 	page := ""
 	retried := false
+	tokenRetried := false
 	for i := 0; i < pages; i++ {
 		lines, next, more, err := historyPage(ctx, token, chatID, since, page)
 		if err != nil {
+			if !tokenRetried && tokenRejected(err) {
+				tokenRetried = true
+				next, nerr := c.reissue(ctx, token)
+				if nerr != nil {
+					return nil, nerr
+				}
+				token = next
+				i--
+				continue
+			}
 			var he *historyHTTPError
 			if errors.As(err, &he) && he.retryable && !retried {
 				// 429/5xx 退避一次再拉当前页；仍失败就把错误交回调用方降级。
@@ -1730,6 +1751,46 @@ func FetchImageToken(ctx context.Context, token, messageID, key string) ([]byte,
 
 func fetchImageToken(ctx context.Context, token, messageID, key string) ([]byte, string, error) {
 	return fetchResource(ctx, token, messageID, key, "image")
+}
+
+// callTenant 用应用令牌调用。飞书拒绝这把令牌时丢掉缓存，换一把再试一次。
+// 长连接还活着、缓存里却是过期令牌时，不重试卡片就发不出去。
+func callTenant(ctx context.Context, appID, secret string, fn func(token string) error) error {
+	var err error
+	for i := 0; i < 2; i++ {
+		if i == 1 {
+			forgetTenantToken()
+		}
+		tok, terr := tenantToken(ctx, appID, secret)
+		if terr != nil {
+			return terr
+		}
+		err = fn(tok)
+		if !tokenRejected(err) {
+			return err
+		}
+	}
+	return err
+}
+
+func forgetTenantToken() {
+	tokenMu.Lock()
+	tokenKey = ""
+	tokenValue = ""
+	tokenExpire = time.Time{}
+	tokenMu.Unlock()
+}
+
+func tokenRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	var he *historyHTTPError
+	if errors.As(err, &he) && he.code == 99991663 {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Invalid access token") || strings.Contains(msg, "99991663")
 }
 
 func tenantToken(ctx context.Context, appID, secret string) (string, error) {

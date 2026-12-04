@@ -507,13 +507,23 @@ func (s *Service) cred(appID, secret string) Cred {
 	s.mu.Lock()
 	cfg := s.cfg
 	s.mu.Unlock()
+	orig := cfg.OnUserRefresh
 	c := Cred{
 		AppID:       appID,
 		Secret:      secret,
 		UserToken:   cfg.UserAccess,
 		UserRefresh: cfg.UserRefresh,
 		UserExpire:  cfg.UserExpire,
-		OnRefresh:   cfg.OnUserRefresh,
+		OnRefresh: func(access, refresh string, expire int64) {
+			s.mu.Lock()
+			s.cfg.UserAccess = access
+			s.cfg.UserRefresh = refresh
+			s.cfg.UserExpire = expire
+			s.mu.Unlock()
+			if orig != nil {
+				orig(access, refresh, expire)
+			}
+		},
 	}
 	if c.AppID == "" {
 		c.AppID = cfg.AppID

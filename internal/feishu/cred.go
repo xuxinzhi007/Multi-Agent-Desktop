@@ -65,6 +65,18 @@ func (c Cred) token(ctx context.Context) (string, error) {
 	return tenantToken(ctx, c.AppID, c.Secret)
 }
 
+// reissue 在飞书拒绝了 used 之后换一把。
+// 被拒的是用户令牌就先刷新；刷新不了就改用应用令牌，并丢掉应用令牌缓存。
+func (c Cred) reissue(ctx context.Context, used string) (string, error) {
+	if used != "" && used == strings.TrimSpace(c.UserToken) {
+		if next, err := c.refreshUser(ctx); err == nil {
+			return next, nil
+		}
+	}
+	forgetTenantToken()
+	return tenantToken(ctx, c.AppID, c.Secret)
+}
+
 func (c Cred) refreshUser(ctx context.Context) (string, error) {
 	if strings.TrimSpace(c.UserRefresh) == "" {
 		return "", fmt.Errorf("feishu user token: 没有 refresh token")
