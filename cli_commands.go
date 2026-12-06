@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -35,6 +36,11 @@ type cliCompactDoneMsg struct {
 
 type cliCompactProgressMsg struct {
 	step, steps, chars int
+}
+
+type cliQoderLoginMsg struct {
+	cfg llm.Config
+	err error
 }
 
 type cliFeishuDoneMsg struct {
@@ -581,6 +587,68 @@ func (m *cliModel) onCompactDone(msg cliCompactDoneMsg) {
 	m.refreshContextStats()
 	m.layout()
 }
+func (m *cliModel) startQoderLogin() (tea.Model, tea.Cmd) {
+	if m.busy && m.sessionStillWorking() {
+		m.pushSystem("这一轮还在运行，结束后再输入 /login。")
+		m.layout()
+		return m, nil
+	}
+	m.busy = true
+	m.prepHint = "在浏览器确认 Qoder 授权"
+	m.pushSystem("正在打开浏览器。确认之后登录会写回当前会话，不用再换模型名。")
+	m.layout()
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return m, func() tea.Msg {
+		cfg, err := llm.AuthorizeQoder(ctx, openExternal)
+		return cliQoderLoginMsg{cfg: cfg, err: err}
+	}
+}
+
+func (m *cliModel) saveQoderLogin(cfg llm.Config) string {
+	cfg.Provider = "qoder"
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = llm.DefaultQoderBaseURL
+	}
+	model := cfg.Model
+	if m.mgr != nil && m.agentID != "" {
+		if cur := m.mgr.LLMConfigFor(m.agentID); cur.Provider == "qoder" && cur.Model != "" {
+			model = cur.Model
+		}
+	}
+	if model == "" {
+		model = llm.DefaultQoderModel
+	}
+	cfg.Model = model
+	if cliSettings != nil {
+		if saved, err := cliSettings.UpsertProvider(cfg); err == nil && m.mgr != nil {
+			m.mgr.SetProviders(saved)
+		}
+	}
+	if m.mgr != nil {
+		if m.agentID != "" {
+			_ = m.mgr.SetAgentLLM(m.agentID, cfg)
+		}
+		m.mgr.ApplyProviderCreds("qoder", cfg.APIKey, cfg.BaseURL)
+	}
+	return "Qoder 已重新授权，当前模型仍是 qoder/" + model + "。可以直接继续。"
+}
+
+func openExternal(url string) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+	case "darwin":
+		cmd = exec.Command("open", url)
+	default:
+		cmd = exec.Command("xdg-open", url)
+	}
+	_ = cmd.Start()
+}
+
 func (m *cliModel) startFeishu(arg string) (tea.Model, tea.Cmd) {
 	cmd, _ := splitSlash(arg)
 	if cmd == "" {

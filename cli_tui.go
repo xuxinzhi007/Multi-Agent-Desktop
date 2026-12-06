@@ -99,6 +99,7 @@ func cliSlashCommands() []slashCmd {
 		{Name: "/resume", Args: "[名字|ID]", Hint: "列出或切换到已有主会话；进子会话用标签或 /agents", Group: "会话"},
 		{Name: "/name", Args: "<名字>", Hint: "修改当前会话名称", Group: "会话"},
 		{Name: "/model", Args: "[provider/model]", Hint: "交互式切换提供商与模型（同 Ctrl+K）", Group: "模型与权限"},
+		{Name: "/login", Hint: "重新授权 Qoder。登录过期时换模型名无效", Group: "模型与权限"},
 		{Name: "/worktree", Args: "[merge|discard] [会话]", Hint: "查看、合回或丢弃显式隔离的 git 工作树", Group: "工作区与代码"},
 		{Name: "/add-dir", Args: "[目录|-|clear]", Hint: "把另一个目录挂进当前会话（额外工作区根）", Group: "工作区与代码"},
 		{Name: "/mode", Args: "[ask|auto|full|readonly|plan]", Hint: "切换审批模式。Shift+Tab：谨慎 → 自动 → 全部放开 → 只读 → 计划", Group: "模型与权限"},
@@ -1658,6 +1659,16 @@ func (m *cliModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case cliCompactDoneMsg:
 		m.onCompactDone(msg)
 		return m, nil
+	case cliQoderLoginMsg:
+		m.busy = m.sessionStillWorking()
+		m.prepHint = ""
+		if msg.err != nil {
+			m.pushError(friendlyCLIError(msg.err.Error()))
+		} else {
+			m.pushSystem(m.saveQoderLogin(msg.cfg))
+		}
+		m.layout()
+		return m, nil
 	case cliFeishuDoneMsg:
 		m.busy = m.sessionStillWorking()
 		m.prepHint = ""
@@ -2626,6 +2637,9 @@ func friendlyCLIError(raw string) string {
 	low := strings.ToLower(msg)
 	if strings.Contains(low, "connection refused") {
 		return "错误：" + msg + "\n提示：当前连接的模型服务未启动或端口不可达 → 按 Ctrl+K 或输入 /model 立即切换到可用模型。"
+	}
+	if strings.Contains(msg, "/login") || strings.Contains(msg, "重新授权") || strings.Contains(msg, "登录已过期") {
+		return "错误：" + msg + "\n提示：输入 /login 重新授权 Qoder。换模型名不会更换这把登录。"
 	}
 	if strings.Contains(low, "401") || strings.Contains(low, "unauthorized") || strings.Contains(msg, "Key") || strings.Contains(msg, "没有模型") {
 		return "错误：" + msg + "\n提示：按 Ctrl+K 或输入 /model 选择已配置好凭证的模型。"

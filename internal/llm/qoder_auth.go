@@ -229,6 +229,7 @@ func AuthorizeQoder(ctx context.Context, open func(string)) (Config, error) {
 func qoderIdentity(apiKey string) (qoderCreds, error) {
 	apiKey = strings.TrimSpace(apiKey)
 	c, ok := readQoderCreds()
+	var refreshErr error
 	if ok && c.Access != "" {
 		if !c.valid() {
 			if next, err := refreshQoder(context.Background(), c); err == nil {
@@ -237,6 +238,8 @@ func qoderIdentity(apiKey string) (qoderCreds, error) {
 				if qoderRefreshHook != nil && c.Access != "" {
 					qoderRefreshHook(c.Access)
 				}
+			} else {
+				refreshErr = err
 			}
 		}
 		if c.valid() {
@@ -262,7 +265,10 @@ func qoderIdentity(apiKey string) (qoderCreds, error) {
 	if c.UserID == "" {
 		return qoderCreds{}, fmt.Errorf("qoder: 登录信息不完整，请重新授权")
 	}
-	return qoderCreds{}, fmt.Errorf("qoder: 当前 Key 没有对应的登录信息，请重新授权或保存 Key")
+	if refreshErr != nil {
+		return qoderCreds{}, fmt.Errorf("qoder: 登录已过期，刷新没有成功。输入 /login 重新授权")
+	}
+	return qoderCreds{}, fmt.Errorf("qoder: 登录已过期。输入 /login 重新授权")
 }
 
 func qoderIdentityMiss(apiKey string) (qoderCreds, error) {
@@ -272,7 +278,7 @@ func qoderIdentityMiss(apiKey string) (qoderCreds, error) {
 	if strings.HasPrefix(apiKey, "pt-") {
 		return qoderCreds{}, fmt.Errorf("qoder: Personal Access Token 需要先在设置里保存")
 	}
-	return qoderCreds{}, fmt.Errorf("qoder: 当前 Key 没有对应的登录信息，请重新授权或保存 Key")
+	return qoderCreds{}, fmt.Errorf("qoder: 没有可用的登录。输入 /login 重新授权，或保存 pt- 开头的 Key")
 }
 
 // QoderAccountStatus 确认这把 Key 能用，并尽量读出剩余额度。

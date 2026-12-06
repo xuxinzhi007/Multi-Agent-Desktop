@@ -5,6 +5,13 @@ import (
 	"testing"
 )
 
+func TestQoderLoginErrorPointsAtLogin(t *testing.T) {
+	got := friendlyCLIError("qoder: 登录已过期，刷新没有成功。输入 /login 重新授权")
+	if !strings.Contains(got, "/login") || strings.Contains(got, "选择已配置好凭证的模型") {
+		t.Fatalf("提示应指向重新授权：%s", got)
+	}
+}
+
 func TestSlashHelpListsCommands(t *testing.T) {
 	text := slashHelp(cliSlashCommands())
 	for _, name := range []string{"/help", "/new", "/resume", "/status", "/name", "/model", "/stop", "/quit"} {

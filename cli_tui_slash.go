@@ -112,6 +112,8 @@ func (m *cliModel) execSlash(name, arg string) (tea.Model, tea.Cmd) {
 		m.pushSystem(m.cmdName(arg))
 	case "/model":
 		m.pushSystem(m.cmdModel(arg))
+	case "/login":
+		return m.startQoderLogin()
 	case "/cd":
 		// 已从指令表移除：会话中途换主目录会让上下文里的路径、规则与技能目录全部错位，
 		// 换目录就在目标目录下启动 cli；要同时访问别的目录用 /add-dir。

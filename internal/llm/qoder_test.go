@@ -172,6 +172,37 @@ func TestAuthorizeQoderDeviceFlow(t *testing.T) {
 	}
 }
 
+func TestQoderExpiredLoginSaysReauthNotMissingKey(t *testing.T) {
+	dir := t.TempDir()
+	prevAuth := qoderAuthPath
+	qoderAuthPath = filepath.Join(dir, "auth.json")
+	t.Cleanup(func() { qoderAuthPath = prevAuth })
+	if err := writeQoderCreds(qoderCreds{
+		Access:    "dt-old",
+		Refresh:   "drt-old|user-1|machine-1",
+		Expires:   time.Now().Add(-time.Hour),
+		UserID:    "user-1",
+		MachineID: "machine-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	prevURL := qoderRefreshURL
+	qoderRefreshURL = srv.URL
+	t.Cleanup(func() { qoderRefreshURL = prevURL })
+
+	_, err := qoderIdentity("dt-old")
+	if err == nil || !strings.Contains(err.Error(), "登录已过期") || !strings.Contains(err.Error(), "/login") {
+		t.Fatalf("err=%v", err)
+	}
+	if strings.Contains(err.Error(), "没有对应的登录信息") {
+		t.Fatalf("过期登录不该说成没有 Key：%v", err)
+	}
+}
+
 func TestQoderIdentityUsesSavedLoginWhenKeyIsStale(t *testing.T) {
 	dir := t.TempDir()
 	prev := qoderAuthPath
