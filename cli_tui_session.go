@@ -925,8 +925,8 @@ func transcriptSessionID(msg cliMsg) string {
 	default:
 		return ""
 	}
-	mp, ok := msg.data.(map[string]any)
-	if !ok {
+	mp := payloadMap(msg.data)
+	if mp == nil {
 		return ""
 	}
 	id, _ := mp["id"].(string)
