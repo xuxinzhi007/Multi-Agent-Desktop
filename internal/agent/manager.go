@@ -153,8 +153,13 @@ type NoteEdit struct {
 }
 
 type NoteBook interface {
-	SaveNote(title, body string, tags []string) (map[string]any, error)
-	UpdateNote(edit NoteEdit) (map[string]any, error)
+	// 返回 wire.KnowledgeNoteEvent 而不是 map：这两个返回值直接就是
+	// knowledge.changed 的负载，以前用 map 时发送端和前端各写一份 key，
+	// 改字段漏一边不报错。
+	// ListNotes 仍留 map：它只用于工具内部列表展示，不发事件，
+	// 改它会连带拖进下游一大片筛选逻辑，不在本轮范围。
+	SaveNote(title, body string, tags []string) (wire.KnowledgeNoteEvent, error)
+	UpdateNote(edit NoteEdit) (wire.KnowledgeNoteEvent, error)
 	DeleteNote(id string) error
 	ListNotes() []map[string]any
 }
@@ -1830,35 +1835,41 @@ func (a *Agent) Snapshot() *Agent {
 }
 
 // viewMap 返回前端视图的 JSON 安全表示，与其它事件负载形状一致。
-func (a *Agent) viewMap() map[string]any {
+// viewMap 返回会话快照，供 agent.config / agent.profile / agent.created 发出去。
+//
+// 返回 wire.AgentConfigEvent 而不是 map[string]any：以前接收端要手写
+// 25 个 key 的断言，加一个字段漏改不报错、只是静默丢数据。换成结构体后
+// 16 个发送点（agent.config/profile/created）一行不用改，但字段名不对
+// 或漏了字段时编译器直接报。
+func (a *Agent) viewMap() wire.AgentConfigEvent {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return map[string]any{
-		"id":             a.ID,
-		"name":           a.Name,
-		"role":           a.Role,
-		"persona":        a.Persona,
-		"color":          a.Color,
-		"status":         string(a.Status),
-		"createdAt":      a.CreatedAt,
-		"messages":       append([]llm.Message(nil), a.Messages...),
-		"queueLen":       a.QueueLen,
-		"backend":        a.Backend,
-		"runtime":        normalizeRuntime(a.Runtime),
-		"acp":            a.ACP.Copy(),
-		"runtimeState":   a.runtimeState,
-		"runtimeError":   a.runtimeError,
-		"workDir":        a.WorkDir,
-		"extraDirs":      append([]string(nil), a.ExtraDirs...),
-		"worktree":       a.Worktree,
-		"worktreeBranch": a.WorktreeBranch,
-		"parentId":       a.ParentID,
-		"depth":          a.Depth,
-		"llmCfg":         llm.RedactedPtr(a.LLMCfg), // nil 表示这个会话还没选模型
-		"knowledge":      append([]string(nil), a.Knowledge...),
-		"blockedReason":  a.BlockedReason,
-		"proposal":       a.Proposal,
-		"ctxCovered":     a.compactedLocked(),
+	return wire.AgentConfigEvent{
+		ID:             a.ID,
+		Name:           a.Name,
+		Role:           a.Role,
+		Persona:        a.Persona,
+		Color:          a.Color,
+		Status:         string(a.Status),
+		CreatedAt:      a.CreatedAt,
+		Messages:       append([]llm.Message(nil), a.Messages...),
+		QueueLen:       a.QueueLen,
+		Backend:        a.Backend,
+		Runtime:        normalizeRuntime(a.Runtime),
+		ACP:            a.ACP.Copy(),
+		RuntimeState:   a.runtimeState,
+		RuntimeError:   a.runtimeError,
+		WorkDir:        a.WorkDir,
+		ExtraDirs:      append([]string(nil), a.ExtraDirs...),
+		Worktree:       a.Worktree,
+		WorktreeBranch: a.WorktreeBranch,
+		ParentID:       a.ParentID,
+		Depth:          a.Depth,
+		LLMCfg:         llm.RedactedPtr(a.LLMCfg), // nil 表示这个会话还没选模型
+		Knowledge:      append([]string(nil), a.Knowledge...),
+		BlockedReason:  a.BlockedReason,
+		Proposal:       a.Proposal,
+		CtxCovered:     a.compactedLocked(),
 	}
 }
 

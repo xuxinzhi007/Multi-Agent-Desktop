@@ -330,8 +330,7 @@ func (t *updateNoteTool) Execute(_ context.Context, raw json.RawMessage) tool.Re
 		return tool.Fail("修改知识库失败：%v", err)
 	}
 	t.m.Emit("knowledge.changed", saved)
-	title, _ := saved["title"].(string)
-	return tool.OK("已改笔记：「" + title + "」（id " + edit.ID + "）。挂载没有变。")
+	return tool.OK("已改笔记：「" + saved.Title + "」（id " + edit.ID + "）。挂载没有变。")
 }
 
 type deleteNoteTool struct {

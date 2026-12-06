@@ -646,7 +646,7 @@ func TestLoadDropsLeftoverLearnerSessions(t *testing.T) {
 	if summary != "更早的摘要" || covered != 2 {
 		t.Fatalf("摘要和分界点没有随会话存取：%q / %d", summary, covered)
 	}
-	if got := main.viewMap()["ctxCovered"]; got != 2 {
+	if got := main.viewMap().CtxCovered; got != 2 {
 		t.Fatalf("界面拿到的已压缩条数 = %v", got)
 	}
 }

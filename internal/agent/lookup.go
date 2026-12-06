@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"multi-agent-desktop/internal/wire"
 	"multi-agent-desktop/internal/worktree"
 )
 
@@ -97,7 +98,7 @@ func (m *Manager) remove(id string, cancel bool) bool {
 	if appr := m.Approvals(); appr != nil {
 		appr.Forget(id)
 	}
-	go m.emit("agent.deleted", map[string]any{"id": id})
+	go m.emit("agent.deleted", wire.AgentDeletedEvent{ID: id})
 	m.goSave()
 	return true
 }

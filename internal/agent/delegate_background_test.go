@@ -65,8 +65,8 @@ func TestDelegateBackgroundDeliversSummaryToParent(t *testing.T) {
 		if name != "agent.subtask" {
 			return
 		}
-		mp, ok := payload.(map[string]any)
-		if !ok {
+		mp := payloadMap(payload)
+		if mp == nil {
 			return
 		}
 		if phase, _ := mp["phase"].(string); phase == "batch_done" {

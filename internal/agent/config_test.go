@@ -610,7 +610,7 @@ func TestExtraDirsSurviveRoundTrip(t *testing.T) {
 	if sn := a.Snapshot(); len(sn.ExtraDirs) != 1 {
 		t.Fatalf("Snapshot 丢了 extraDirs：%v", sn.ExtraDirs)
 	}
-	if vm := a.viewMap(); vm["extraDirs"] == nil {
+	if vm := a.viewMap(); vm.ExtraDirs == nil {
 		t.Fatal("viewMap 丢了 extraDirs")
 	}
 	m.waitSaves()

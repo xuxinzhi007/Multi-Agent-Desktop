@@ -19,6 +19,34 @@ import (
 	"multi-agent-desktop/internal/llm"
 )
 
+// PayloadMap 把事件负载统一成 map[string]any。
+//
+// 负载有两条来源：进程内链路传的是本包的结构体（强类型），
+// 跨进程链路（JSON 往返）传回来就是 map。存量消费点（cli_tui /
+// headless / gateway / feishu）写的是 data.(map[string]any) 再逐 key 取，
+// 只认 map 的话，发送端一改成结构体，那些消费点就静默走空值分支——
+// 界面只是少东西，不报错。这是本包真实踩过的回归。
+//
+// 代价是结构体路径多一次 JSON 往返。所以新代码应优先用强类型断言
+// （data.(DeltaEvent)），只有确实要按 key 动态取值的存量代码才用它。
+func PayloadMap(data any) map[string]any {
+	if m, ok := data.(map[string]any); ok {
+		return m
+	}
+	if data == nil {
+		return nil
+	}
+	buf, err := json.Marshal(data)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(buf, &m); err != nil {
+		return nil
+	}
+	return m
+}
+
 // ApprovalView 是一张等待用户决定的写操作卡片。
 type ApprovalView struct {
 	ID        string `json:"id"`
@@ -206,4 +234,131 @@ func AnyToInt64(v any) int64 {
 		return i
 	}
 	return 0
+}
+
+// ACPConfig 是外部 ACP Agent 的启动配置。Runtime == "acp" 时有效。
+//
+// 它定义在 wire 而不是 internal/agent：viewMap（agent.config/agent.profile/
+// agent.created 的负载）会把它当字段带出去，而 wire 不能导入 agent。
+// internal/agent 里保留 `type ACPConfig = wire.ACPConfig` 别名，旧代码照常编译。
+type ACPConfig struct {
+	Name    string   `json:"name,omitempty"` // 展示名，空则用 command 的 basename
+	Command string   `json:"command"`        // 可执行文件；Windows 上允许 .cmd/.bat
+	Args    []string `json:"args,omitempty"`
+	Env     []string `json:"env,omitempty"`   // KEY=VALUE，追加到子进程环境
+	Trace   bool     `json:"trace,omitempty"` // 为真时把 ACP 原始帧写到数据目录
+}
+
+// Copy 返回深拷贝；nil 收 nil。
+func (c *ACPConfig) Copy() *ACPConfig {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.Args = append([]string(nil), c.Args...)
+	cp.Env = append([]string(nil), c.Env...)
+	return &cp
+}
+
+// AgentConfigEvent 是 agent.config / agent.profile / agent.created 的负载。
+//
+// 它逐字段对应 internal/agent 里的 viewMap()，**25 个 key 一个不能少**，
+// 且故意不写 omitempty：这三种事件的接收方是“整份会话视图替换”，
+// 少一个 key 和多一个空值都不是原来的形状。
+//
+// 与根包的 AgentView 不是同一个东西，不要合并：AgentView 是给界面的
+// 列表视图（多 startedAt/last/seesImages，llm 而非 llmCfg，acp 是结构体），
+// 这里发的是会话内部快照，含 persona 和 llmCfg。
+type AgentConfigEvent struct {
+	ID             string        `json:"id"`
+	Name           string        `json:"name"`
+	Role           string        `json:"role"`
+	Persona        string        `json:"persona"`
+	Color          string        `json:"color"`
+	Status         string        `json:"status"`
+	CreatedAt      int64         `json:"createdAt"`
+	Messages       []llm.Message `json:"messages"`
+	QueueLen       int           `json:"queueLen"`
+	Backend        string        `json:"backend"`
+	Runtime        string        `json:"runtime"`
+	ACP            *ACPConfig    `json:"acp"`
+	RuntimeState   string        `json:"runtimeState"`
+	RuntimeError   string        `json:"runtimeError"`
+	WorkDir        string        `json:"workDir"`
+	ExtraDirs      []string      `json:"extraDirs"`
+	Worktree       string        `json:"worktree"`
+	WorktreeBranch string        `json:"worktreeBranch"`
+	ParentID       string        `json:"parentId"`
+	Depth          int           `json:"depth"`
+	LLMCfg         *llm.Config   `json:"llmCfg"` // nil 表示这个会话还没选模型
+	Knowledge      []string      `json:"knowledge"`
+	BlockedReason  string        `json:"blockedReason"`
+	Proposal       string        `json:"proposal"`
+	CtxCovered     int           `json:"ctxCovered"`
+}
+
+// CompactEvent 是 agent.compact：自动压缩的进度（start / done / failed）。
+type CompactEvent struct {
+	ID      string `json:"id"`
+	Phase   string `json:"phase"`
+	Text    string `json:"text,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
+// SubtaskItem 是派活批次里的一行子任务。
+//
+// 字段全 omitempty：ask_tool 与 delegate 发的 items 形状不同
+// （前者 childId/name/role/status/activity，后者多 mode/transient/branch）。
+// 用零值把所有字段都铺出来会把“这一项没有这个属性”变成“属性为空”。
+type SubtaskItem struct {
+	ChildID   string `json:"childId,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Role      string `json:"role,omitempty"`
+	Mode      string `json:"mode,omitempty"`
+	Transient bool   `json:"transient,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Activity  string `json:"activity,omitempty"`
+}
+
+// SubtaskEvent 是 agent.subtask：一个派活批次的进度。
+//
+// 除了三个必有字段（parentId/batchId/phase），其余全 omitempty：
+// 这个事件有 5 种 phase，每种只带自己的那几个字段。
+type SubtaskEvent struct {
+	ParentID         string        `json:"parentId"`
+	BatchID          string        `json:"batchId"`
+	Phase            string        `json:"phase"`
+	ChildID          string        `json:"childId,omitempty"`
+	Status           string        `json:"status,omitempty"`
+	DurationMS       int64         `json:"durationMs,omitempty"`
+	Summary          string        `json:"summary,omitempty"`
+	Items            []SubtaskItem `json:"items,omitempty"`
+	Tool             string        `json:"tool,omitempty"`
+	Input            string        `json:"input,omitempty"`
+	Turns            int           `json:"turns,omitempty"`
+	PromptTokens     int           `json:"promptTokens,omitempty"`
+	CachedReadTokens int           `json:"cachedReadTokens,omitempty"`
+}
+
+// AgentDeletedEvent 是 agent.deleted 的负载。
+//
+// 以前发送端发 map{"id": id}、接收端再从 map 里取，两边各写一份 key。
+type AgentDeletedEvent struct {
+	ID string `json:"id"`
+}
+
+// KnowledgeNoteEvent 是 knowledge.changed 的负载。
+//
+// 逐字段对应根包的 noteToMap()，故意不写 omitempty：接收方把这个对象
+// 当成整条笔记，缺 key 会被读成零值（比如 at 缺失就显得“刚创建”）。
+type KnowledgeNoteEvent struct {
+	ID        string   `json:"id"`
+	Title     string   `json:"title"`
+	Body      string   `json:"body"`
+	Tags      []string `json:"tags"`
+	Scope     string   `json:"scope"`
+	Source    string   `json:"source"`
+	At        int64    `json:"at"`
+	UpdatedAt int64    `json:"updatedAt"`
 }

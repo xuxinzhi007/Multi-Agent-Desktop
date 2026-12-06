@@ -8,6 +8,7 @@ import (
 
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/tool"
+	"multi-agent-desktop/internal/wire"
 )
 
 type memNotes struct {
@@ -44,13 +45,27 @@ func (m *memNotes) View(_ string, _ string, ids []string, _ string, _ int) (stri
 	return "本会话已挂上的笔记：\n" + strings.Join(lines, "\n"), picked
 }
 
-func (m *memNotes) SaveNote(title, body string, tags []string) (map[string]any, error) {
-	n := map[string]any{"id": "note-1", "title": title, "body": body, "tags": tags, "source": "manual"}
-	m.items = append(m.items, n)
-	return n, nil
+// noteWire 把测试里的 map 笔记转成发送端用的强类型负载。
+//
+// items 仍存 map：NoteBook 的 ListNotes/View 本来就返回 map，
+// 只有 SaveNote/UpdateNote 的返回值要直接当 knowledge.changed 的负载发出去。
+func noteWire(n map[string]any) wire.KnowledgeNoteEvent {
+	ev := wire.KnowledgeNoteEvent{}
+	ev.ID, _ = n["id"].(string)
+	ev.Title, _ = n["title"].(string)
+	ev.Body, _ = n["body"].(string)
+	ev.Source, _ = n["source"].(string)
+	ev.Tags, _ = n["tags"].([]string)
+	return ev
 }
 
-func (m *memNotes) UpdateNote(edit NoteEdit) (map[string]any, error) {
+func (m *memNotes) SaveNote(title, body string, tags []string) (wire.KnowledgeNoteEvent, error) {
+	n := map[string]any{"id": "note-1", "title": title, "body": body, "tags": tags, "source": "manual"}
+	m.items = append(m.items, n)
+	return noteWire(n), nil
+}
+
+func (m *memNotes) UpdateNote(edit NoteEdit) (wire.KnowledgeNoteEvent, error) {
 	for i, n := range m.items {
 		id, _ := n["id"].(string)
 		if id != edit.ID {
@@ -66,9 +81,9 @@ func (m *memNotes) UpdateNote(edit NoteEdit) (map[string]any, error) {
 			n["tags"] = edit.Tags
 		}
 		m.items[i] = n
-		return n, nil
+		return noteWire(n), nil
 	}
-	return nil, errNoNote
+	return wire.KnowledgeNoteEvent{}, errNoNote
 }
 
 func (m *memNotes) DeleteNote(id string) error {

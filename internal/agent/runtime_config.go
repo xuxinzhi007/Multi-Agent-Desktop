@@ -3,16 +3,16 @@ package agent
 import (
 	"fmt"
 	"strings"
+
+	"multi-agent-desktop/internal/wire"
 )
 
 // ACPConfig 是外部 ACP Agent 的启动配置。Runtime == "acp" 时有效。
-type ACPConfig struct {
-	Name    string   `json:"name,omitempty"` // 展示名，空则用 command 的 basename
-	Command string   `json:"command"`        // 可执行文件；Windows 上允许 .cmd/.bat
-	Args    []string `json:"args,omitempty"`
-	Env     []string `json:"env,omitempty"`   // KEY=VALUE，追加到子进程环境
-	Trace   bool     `json:"trace,omitempty"` // 为真时把 ACP 原始帧写到数据目录
-}
+//
+// 实际定义在 internal/wire：agent.config / agent.profile / agent.created
+// 的负载要带着它一起发给前端，而 wire 不能反向导入本包（会成环）。
+// 这里用别名，本包内 `ACPConfig{...}`、`*ACPConfig`、以及 Copy() 全部照旧可用。
+type ACPConfig = wire.ACPConfig
 
 // 运行时取值。空串和旧的 "loop" 都按 native 处理，老 agents.json 无需迁移。
 const (
@@ -100,13 +100,5 @@ func cleanEnvList(list []string) []string {
 	return out
 }
 
-// Copy 返回 ACP 配置的深拷贝，落盘/快照/视图时避免共享底层切片。
-func (c *ACPConfig) Copy() *ACPConfig {
-	if c == nil {
-		return nil
-	}
-	cp := *c
-	cp.Args = append([]string(nil), c.Args...)
-	cp.Env = append([]string(nil), c.Env...)
-	return &cp
-}
+// Copy 已随 ACPConfig 定义搬到 internal/wire（别名带过来的方法），
+// 这里不再重复定义：Go 不允许给非本地类型加方法。

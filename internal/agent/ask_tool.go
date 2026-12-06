@@ -10,6 +10,7 @@ import (
 
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/tool"
+	"multi-agent-desktop/internal/wire"
 	"multi-agent-desktop/internal/worktree"
 )
 
@@ -381,16 +382,16 @@ func (m *Manager) emitAskSubtaskStart(parentID string, child *Agent, task string
 	if activity == "" {
 		activity = "正在执行任务…"
 	}
-	m.emit("agent.subtask", map[string]any{
-		"parentId": parentID,
-		"batchId":  batchID,
-		"phase":    "batch_start",
-		"items": []any{map[string]any{
-			"childId":  child.ID,
-			"name":     sn.Name,
-			"role":     sn.Role,
-			"status":   "running",
-			"activity": activity,
+	m.emit("agent.subtask", wire.SubtaskEvent{
+		ParentID: parentID,
+		BatchID:  batchID,
+		Phase:    "batch_start",
+		Items: []wire.SubtaskItem{{
+			ChildID:  child.ID,
+			Name:     sn.Name,
+			Role:     sn.Role,
+			Status:   "running",
+			Activity: activity,
 		}},
 	})
 	return batchID
@@ -407,18 +408,18 @@ func (m *Manager) emitAskSubtaskFinish(parentID, batchID, childID, status, summa
 	if i := strings.Index(sum, "\n"); i >= 0 {
 		sum = strings.TrimSpace(sum[:i])
 	}
-	m.emit("agent.subtask", map[string]any{
-		"parentId":   parentID,
-		"batchId":    batchID,
-		"phase":      "child_done",
-		"childId":    childID,
-		"status":     status,
-		"durationMs": dur.Milliseconds(),
-		"summary":    sum,
+	m.emit("agent.subtask", wire.SubtaskEvent{
+		ParentID:   parentID,
+		BatchID:    batchID,
+		Phase:      "child_done",
+		ChildID:    childID,
+		Status:     status,
+		DurationMS: dur.Milliseconds(),
+		Summary:    sum,
 	})
-	m.emit("agent.subtask", map[string]any{
-		"parentId": parentID,
-		"batchId":  batchID,
-		"phase":    "batch_done",
+	m.emit("agent.subtask", wire.SubtaskEvent{
+		ParentID: parentID,
+		BatchID:  batchID,
+		Phase:    "batch_done",
 	})
 }

@@ -133,11 +133,11 @@ func consumeRuntimeEvents(m *Manager, a *Agent, sess rt.Session, channelID strin
 				continue
 			}
 			if step := ev.Meta["compact"]; step != "" && ev.Notice != nil {
-				m.emit("agent.compact", map[string]any{
-					"id":      a.ID,
-					"phase":   step, // start | done | failed
-					"text":    ev.Notice.Description,
-					"summary": ev.Text,
+				m.emit("agent.compact", wire.CompactEvent{
+					ID:      a.ID,
+					Phase:   step, // start | done | failed
+					Text:    ev.Notice.Description,
+					Summary: ev.Text,
 				})
 				continue
 			}

@@ -1,39 +1,21 @@
 package main
 
 import (
-	"encoding/json"
-
 	"multi-agent-desktop/internal/wire"
 )
 
 // payloadMap 把事件负载统一成 map[string]any。
 //
 // 为什么需要它：事件负载有两条来源。发送端改造后传的是 wire 结构体，
-// 而存量消费点（cli_tui / headless / cli_attach / gateway）写的是
+// 而存量消费点（cli_tui / headless / cli_attach）写的是
 // `data.(map[string]any)` 再逐 key 取值。如果只改发送端不改消费点，
 // 那些断言会全部失败并静默走空值分支——界面只是少东西，不报错。
+// 飞书的 Note* 系列就这么被打坏过一次。
 //
-// 这个函数让两种负载都能读：本身就是 map 就原样返回；是结构体就
-// 过一遍 JSON 转成 map（字段名与线上协议一致，json tag 生效）。
-//
-// 代价是结构体路径多一次序列化。所以消费点应优先用强类型断言
-// （`data.(DeltaEvent)`），只有确实要按 key 动态取值的存量代码才用它。
+// 实现委托给 wire.PayloadMap：gateway 和 feishu 用的是同一个函数，
+// 不再各处再拄一份。两份实现分头演化正是这类 bug 的温床。
 func payloadMap(data any) map[string]any {
-	if m, ok := data.(map[string]any); ok {
-		return m
-	}
-	if data == nil {
-		return nil
-	}
-	buf, err := json.Marshal(data)
-	if err != nil {
-		return nil
-	}
-	var m map[string]any
-	if err := json.Unmarshal(buf, &m); err != nil {
-		return nil
-	}
-	return m
+	return wire.PayloadMap(data)
 }
 
 // payloadString 读一个字符串字段，兼容 map 与结构体两种负载。

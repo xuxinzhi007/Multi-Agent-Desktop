@@ -245,14 +245,14 @@ func (m *Manager) collectBatch(waitCtx context.Context, kids []spawnResult, ch <
 					results[o.idx].text = ""
 				}
 			}
-			m.emit("agent.subtask", map[string]any{
-				"parentId":   parentID,
-				"batchId":    batchID,
-				"phase":      "child_done",
-				"childId":    kids[o.idx].agent.ID,
-				"status":     st,
-				"durationMs": o.durMS,
-				"summary":    sumLine,
+			m.emit("agent.subtask", wire.SubtaskEvent{
+				ParentID:   parentID,
+				BatchID:    batchID,
+				Phase:      "child_done",
+				ChildID:    kids[o.idx].agent.ID,
+				Status:     st,
+				DurationMS: o.durMS,
+				Summary:    sumLine,
 			})
 			filled[o.idx] = true
 		}
@@ -269,10 +269,10 @@ func (m *Manager) finishBatchInBackground(ctx context.Context, parent *Agent, ki
 	defer stopWaiting()
 
 	results := m.collectBatch(waitCtx, kids, ch, parent.ID, batchID)
-	m.emit("agent.subtask", map[string]any{
-		"parentId": parent.ID,
-		"batchId":  batchID,
-		"phase":    "batch_done",
+	m.emit("agent.subtask", wire.SubtaskEvent{
+		ParentID: parent.ID,
+		BatchID:  batchID,
+		Phase:    "batch_done",
 	})
 
 	var all changeLog
@@ -432,30 +432,29 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 
 	names := make([]string, 0, len(kids))
 	batchID := fmt.Sprintf("subbatch-%d", time.Now().UnixNano())
-	subItems := make([]any, 0, len(kids))
+	subItems := make([]wire.SubtaskItem, 0, len(kids))
 	for _, k := range kids {
 		names = append(names, k.agent.Name)
-		subItems = append(subItems, map[string]any{
-			"childId": k.agent.ID,
-			"name":    k.agent.Name,
-			"role":    k.task.Role,
-			"mode":    k.task.Mode,
-			// transient 为真时没有可以打开的子会话，界面不要给它做跳转。
-			"transient": k.transient,
-			"branch":    k.branch,
-			"status":    "running",
-			"activity":  "正在分析子任务…",
+		subItems = append(subItems, wire.SubtaskItem{
+			ChildID:   k.agent.ID,
+			Name:      k.agent.Name,
+			Role:      k.task.Role,
+			Mode:      k.task.Mode,
+			Transient: k.transient,
+			Branch:    k.branch,
+			Status:    "running",
+			Activity:  "正在分析子任务…",
 		})
 	}
 	m.emit("agent.tool", wire.AgentToolEvent{
 		ID: parent.ID, Tool: "delegate", Phase: "end", Status: "ok",
 		Content: fmt.Sprintf("派给 %d 个子任务：%s", len(kids), strings.Join(names, "、")),
 	})
-	m.emit("agent.subtask", map[string]any{
-		"parentId": parent.ID,
-		"batchId":  batchID,
-		"phase":    "batch_start",
-		"items":    subItems,
+	m.emit("agent.subtask", wire.SubtaskEvent{
+		ParentID: parent.ID,
+		BatchID:  batchID,
+		Phase:    "batch_start",
+		Items:    subItems,
 	})
 
 	// isolated 子会话用独立 Background ctx：父停止只断等待，不砍正在跑的子任务。
@@ -494,10 +493,10 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 
 	results := m.collectBatch(waitCtx, kids, ch, parent.ID, batchID)
 
-	m.emit("agent.subtask", map[string]any{
-		"parentId": parent.ID,
-		"batchId":  batchID,
-		"phase":    "batch_done",
+	m.emit("agent.subtask", wire.SubtaskEvent{
+		ParentID: parent.ID,
+		BatchID:  batchID,
+		Phase:    "batch_done",
 	})
 	if ctx.Err() != nil {
 		// 用户主动停止：isolated 子任务照旧留着，只是这一轮不再等。
@@ -1185,13 +1184,13 @@ func (e transientSubtaskEmitter) Emit(ev loop.Event) {
 	}
 	switch ev.Kind {
 	case "tool.start":
-		e.m.emit("agent.subtask", map[string]any{
-			"parentId": e.parentID,
-			"batchId":  e.batchID,
-			"phase":    "step",
-			"childId":  e.child.ID,
-			"tool":     ev.Call.Name,
-			"input":    string(ev.Call.Input),
+		e.m.emit("agent.subtask", wire.SubtaskEvent{
+			ParentID: e.parentID,
+			BatchID:  e.batchID,
+			Phase:    "step",
+			ChildID:  e.child.ID,
+			Tool:     ev.Call.Name,
+			Input:    string(ev.Call.Input),
 		})
 	case "tool.end":
 		if ev.Result == nil {
@@ -1362,14 +1361,14 @@ func (m *Manager) runTransientLoop(ctx context.Context, parent *Agent, batchID s
 	}
 	out := runner.Run(ctx, st)
 	// 子代理遥测（对齐 pi）：turns / 输入 token / 缓存命中，供界面展示每个子任务的成本。
-	m.emit("agent.subtask", map[string]any{
-		"parentId":         parent.ID,
-		"batchId":          batchID,
-		"phase":            "telemetry",
-		"childId":          a.ID,
-		"turns":            out.Iteration,
-		"promptTokens":     out.PromptTokens,
-		"cachedReadTokens": out.CachedReadTokens,
+	m.emit("agent.subtask", wire.SubtaskEvent{
+		ParentID:         parent.ID,
+		BatchID:          batchID,
+		Phase:            "telemetry",
+		ChildID:          a.ID,
+		Turns:            out.Iteration,
+		PromptTokens:     out.PromptTokens,
+		CachedReadTokens: out.CachedReadTokens,
 	})
 	switch out.Phase {
 	case loop.PhaseDone:

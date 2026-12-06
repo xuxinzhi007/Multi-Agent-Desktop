@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"multi-agent-desktop/internal/wire"
 )
 
 // Piece 是交给本机会话的一段。有 Data 时是一张图的像素。
@@ -1833,8 +1835,8 @@ func (s *Service) Progress(agentID, tool string) {
 
 // NoteDelta 把模型已经说出的句子写进卡片，不等整轮结束。
 func (s *Service) NoteDelta(data any) {
-	m, ok := data.(map[string]any)
-	if !ok {
+	m := wire.PayloadMap(data)
+	if m == nil {
 		return
 	}
 	id, _ := m["id"].(string)
@@ -1863,8 +1865,8 @@ func (s *Service) NoteDelta(data any) {
 
 // NoteReasoning 把还没写成答案的思考收成一句，让卡片在出字之前也能看出在干活。
 func (s *Service) NoteReasoning(data any) {
-	m, ok := data.(map[string]any)
-	if !ok {
+	m := wire.PayloadMap(data)
+	if m == nil {
 		return
 	}
 	id, _ := m["id"].(string)
@@ -1924,8 +1926,8 @@ func sayCutPoint(s string) int {
 
 // NoteTool 接收会话的工具事件。开始时写正在做什么，结束时把这一步的结果写上。
 func (s *Service) NoteTool(data any) {
-	m, ok := data.(map[string]any)
-	if !ok {
+	m := wire.PayloadMap(data)
+	if m == nil {
 		return
 	}
 	id, _ := m["id"].(string)
@@ -2195,8 +2197,8 @@ func (r *liveRun) totalRunes() int {
 // 然后卡片就一直停在「正在处理」直到整轮结束。CLI 侧早就消费了
 // agent.subtask（cli_tui.go），飞书没有这条链路。
 func (s *Service) NoteSubtask(data any) {
-	m, ok := data.(map[string]any)
-	if !ok {
+	m := wire.PayloadMap(data)
+	if m == nil {
 		return
 	}
 	parentID, _ := m["parentId"].(string)

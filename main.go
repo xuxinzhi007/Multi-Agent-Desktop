@@ -1056,6 +1056,12 @@ func getStr(m map[string]any, key string) string {
 // 负载非法时返回 ok=false，不 panic；因此可在 win == nil 时单测。
 
 func toAgentCreated(data any) (AgentView, bool) {
+	// 发送端直接发 wire.AgentConfigEvent 时走这里（进程内链路）。
+	// 这条快路径必须放在 map 分支前面：viewMap 已经返回结构体，
+	// 不认它的话 agent.created / profile / config 会全部静默丢掉。
+	if v, ok := data.(wire.AgentConfigEvent); ok {
+		return agentViewFromConfig(v), true
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		log.Printf("emit: agent.created: unexpected payload type %T", data)
@@ -1064,7 +1070,52 @@ func toAgentCreated(data any) (AgentView, bool) {
 	return agentViewFromMap(m), true
 }
 
+// agentViewFromConfig 是结构体到前端 AgentView 的转换，
+// 与 agentViewFromMap 保持同一套语义（包括 Redacted 和 runtime 归一）。
+func agentViewFromConfig(c wire.AgentConfigEvent) AgentView {
+	v := AgentView{
+		ID:             c.ID,
+		Name:           c.Name,
+		Role:           c.Role,
+		Color:          c.Color,
+		Status:         c.Status,
+		CreatedAt:      c.CreatedAt,
+		QueueLen:       c.QueueLen,
+		Backend:        c.Backend,
+		Runtime:        viewRuntime(c.Runtime),
+		ACP:            c.ACP.Copy(),
+		RuntimeState:   c.RuntimeState,
+		RuntimeError:   c.RuntimeError,
+		WorkDir:        c.WorkDir,
+		ExtraDirs:      append([]string(nil), c.ExtraDirs...),
+		Worktree:       c.Worktree,
+		WorktreeBranch: c.WorktreeBranch,
+		Knowledge:      append([]string(nil), c.Knowledge...),
+		BlockedReason:  c.BlockedReason,
+		Proposal:       c.Proposal,
+		ParentID:       c.ParentID,
+		Depth:          c.Depth,
+		CtxCovered:     c.CtxCovered,
+		LLM:            llm.RedactedPtr(c.LLMCfg),
+		Messages:       append([]llm.Message(nil), c.Messages...),
+	}
+	if v.Messages == nil {
+		v.Messages = []llm.Message{}
+	}
+	v.SeesImages = seesModel(v.LLM)
+	return v
+}
+
 func toAgentDeleted(data any) (string, bool) {
+	// 进程内发送端现在直接发 wire.AgentDeletedEvent；先认结构体，
+	// 再回落 map（跨进程 JSON 往返、旧版 runtime 两种形态都可能）。
+	if ev, ok := data.(wire.AgentDeletedEvent); ok {
+		if ev.ID == "" {
+			log.Printf("emit: agent.deleted: empty id")
+			return "", false
+		}
+		return ev.ID, true
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		log.Printf("emit: agent.deleted: unexpected payload type %T", data)
@@ -2174,24 +2225,28 @@ func (k *knowledgeProvider) NotesForSystemPrompt() []string {
 }
 
 // View 实现 agent.KnowledgeProvider 接口。
-func (k *knowledgeProvider) SaveNote(title, body string, tags []string) (map[string]any, error) {
+//
+// 返回 wire.KnowledgeNoteEvent 而不是 map：这个返回值直接就是
+// knowledge.changed 的负载，以前用 map 时发送端与前端各写一份 key，
+// 改字段漏一边不报错。
+func (k *knowledgeProvider) SaveNote(title, body string, tags []string) (wire.KnowledgeNoteEvent, error) {
 	if k == nil || k.store == nil {
-		return nil, fmt.Errorf("知识库未初始化")
+		return wire.KnowledgeNoteEvent{}, fmt.Errorf("知识库未初始化")
 	}
 	saved, err := k.store.Upsert(knowledge.Note{Title: title, Body: body, Tags: tags, Source: "manual"})
 	if err != nil {
-		return nil, err
+		return wire.KnowledgeNoteEvent{}, err
 	}
-	return noteToMap(saved), nil
+	return noteToWire(saved), nil
 }
 
-func (k *knowledgeProvider) UpdateNote(edit agent.NoteEdit) (map[string]any, error) {
+func (k *knowledgeProvider) UpdateNote(edit agent.NoteEdit) (wire.KnowledgeNoteEvent, error) {
 	if k == nil || k.store == nil {
-		return nil, fmt.Errorf("知识库未初始化")
+		return wire.KnowledgeNoteEvent{}, fmt.Errorf("知识库未初始化")
 	}
 	id := strings.TrimSpace(edit.ID)
 	if id == "" {
-		return nil, fmt.Errorf("缺少笔记 id")
+		return wire.KnowledgeNoteEvent{}, fmt.Errorf("缺少笔记 id")
 	}
 	var found knowledge.Note
 	ok := false
@@ -2203,7 +2258,7 @@ func (k *knowledgeProvider) UpdateNote(edit agent.NoteEdit) (map[string]any, err
 		}
 	}
 	if !ok {
-		return nil, fmt.Errorf("没有这条笔记")
+		return wire.KnowledgeNoteEvent{}, fmt.Errorf("没有这条笔记")
 	}
 	if edit.SetTitle {
 		found.Title = strings.TrimSpace(edit.Title)
@@ -2215,13 +2270,13 @@ func (k *knowledgeProvider) UpdateNote(edit agent.NoteEdit) (map[string]any, err
 		found.Tags = edit.Tags
 	}
 	if strings.TrimSpace(found.Title) == "" || strings.TrimSpace(found.Body) == "" {
-		return nil, fmt.Errorf("标题和正文不能空")
+		return wire.KnowledgeNoteEvent{}, fmt.Errorf("标题和正文不能空")
 	}
 	saved, err := k.store.Upsert(found)
 	if err != nil {
-		return nil, err
+		return wire.KnowledgeNoteEvent{}, err
 	}
-	return noteToMap(saved), nil
+	return noteToWire(saved), nil
 }
 
 func (k *knowledgeProvider) DeleteNote(id string) error {
@@ -2245,15 +2300,25 @@ func (k *knowledgeProvider) ListNotes() []map[string]any {
 	notes := k.store.Query(knowledge.Query{})
 	out := make([]map[string]any, 0, len(notes))
 	for _, n := range notes {
-		out = append(out, noteToMap(n))
+		w := noteToWire(n)
+		out = append(out, map[string]any{
+			"id": w.ID, "title": w.Title, "body": w.Body, "tags": w.Tags,
+			"scope": w.Scope, "source": w.Source, "at": w.At, "updatedAt": w.UpdatedAt,
+		})
 	}
 	return out
 }
 
-func noteToMap(n knowledge.Note) map[string]any {
-	return map[string]any{
-		"id": n.ID, "title": n.Title, "body": n.Body, "tags": n.Tags,
-		"scope": n.Scope, "source": n.Source, "at": n.At, "updatedAt": n.UpdatedAt,
+func noteToWire(n knowledge.Note) wire.KnowledgeNoteEvent {
+	return wire.KnowledgeNoteEvent{
+		ID:        n.ID,
+		Title:     n.Title,
+		Body:      n.Body,
+		Tags:      n.Tags,
+		Scope:     string(n.Scope),
+		Source:    n.Source,
+		At:        n.At,
+		UpdatedAt: n.UpdatedAt,
 	}
 }
 
