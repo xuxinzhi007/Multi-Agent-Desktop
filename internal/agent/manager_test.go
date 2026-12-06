@@ -107,11 +107,7 @@ func TestQueueSerialOrder(t *testing.T) {
 		if event != "agent.message" {
 			return
 		}
-		p, ok := data.(map[string]any)
-		if !ok {
-			return
-		}
-		msg, ok := p["message"].(llm.Message)
+		msg, ok := payloadMessage(data)
 		if !ok || msg.Role != "user" {
 			return
 		}
@@ -162,9 +158,8 @@ func TestRoutePrefix(t *testing.T) {
 		if event != "agent.message" {
 			return
 		}
-		p, _ := data.(map[string]any)
-		msg, _ := p["message"].(llm.Message)
-		if msg.Role != "user" {
+		msg, ok := payloadMessage(data)
+		if !ok || msg.Role != "user" {
 			return
 		}
 		mu.Lock()
@@ -221,7 +216,7 @@ func TestStopReturnsToIdleAndStaysThere(t *testing.T) {
 		if ev != "agent.status" {
 			return
 		}
-		s, _ := data.(map[string]any)
+		s := payloadMap(data)
 		v := fmt.Sprint(s["status"])
 		mu.Lock()
 		events = append(events, v)

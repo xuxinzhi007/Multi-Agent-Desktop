@@ -21,10 +21,7 @@ func TestEmitNeverHappensUnderAgentLock(t *testing.T) {
 		if ev != "agent.status" && ev != "agent.created" {
 			return
 		}
-		mm, ok := data.(map[string]any)
-		if !ok {
-			return
-		}
+		mm := payloadMap(data)
 		id, _ := mm["id"].(string)
 		if id == "" {
 			return

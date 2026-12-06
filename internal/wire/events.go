@@ -107,7 +107,9 @@ type AgentToolEvent struct {
 type AgentLoopEvent struct {
 	ID     string `json:"id"`
 	Kind   string `json:"kind"`
-	Iter   int    `json:"iter"`
+	// Iter 加 omitempty：runtime_backend 的 kind=ctx 事件本来就不带 iter，
+	// 不加的话线上会多出一个 iter:0，前端分不清「第 0 轮」和「没这一项」。
+	Iter   int    `json:"iter,omitempty"`
 	Reason string `json:"reason,omitempty"`
 	// 以下两个只有 kind=done 有：这一轮烧了多少 token、命中多少缓存。
 	PromptTokens     int `json:"promptTokens,omitempty"`
@@ -123,8 +125,11 @@ type AgentLoopEvent struct {
 type AgentStoppedEvent struct {
 	ID     string `json:"id"`
 	Reason string `json:"reason"`
-	Iter   int    `json:"iter"`
-	Used   int    `json:"used"`
+	// Iter / Used 加 omitempty：runtime_backend 的「用户停止」只发 id+reason，
+	// 改造前就没有这两项。前端 useBackend 直接读 e.iter / e.used，
+	// 多发一个 0 会让「用量未知」显示成「用了 0 轮」。
+	Iter int `json:"iter,omitempty"`
+	Used int `json:"used,omitempty"`
 }
 
 // SteerEvent 是用户在一轮还在跑时插话后立刻可见的回应：停下、接管或旁边先答一句。

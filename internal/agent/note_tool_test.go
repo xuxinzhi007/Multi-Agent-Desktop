@@ -92,7 +92,7 @@ func TestSaveNoteEmitsAndLists(t *testing.T) {
 	var got map[string]any
 	m := NewManager(llm.Config{}, func(event string, data any) {
 		gotEvent = event
-		got, _ = data.(map[string]any)
+		got = payloadMap(data)
 	})
 	kb := &memNotes{}
 	m.SetKnowledge(kb)

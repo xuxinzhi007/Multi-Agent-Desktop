@@ -97,14 +97,11 @@ func (a *Agent) executeNativeRuntime(m *Manager, runCtx context.Context, in turn
 		// 拼进 oneAnswer 再发一遍（否则界面会在流式结果后再冒出一块相同的「主对话」）。
 		if !in.ephemeral() {
 			if view, ok := finalAssistantMessage(out, consumed); ok {
-				// 这里仍发 map：internal/agent 内的测试收集器只认 map[string]any 负载
-				// （runtime_backend_test.go 的 hook），换强类型会让包内断言静默拿不到值。
-				// 待测试收集器改为兼容两种形态后再换成 wire.MessageEvent。
-				m.emit("agent.message", map[string]any{
-					"id":        a.ID,
-					"message":   view,
-					"tokensIn":  0,
-					"tokensOut": 0,
+				m.emit("agent.message", wire.MessageEvent{
+					ID:        a.ID,
+					Message:   view,
+					TokensIn:  0,
+					TokensOut: 0,
 				})
 			}
 		}

@@ -32,7 +32,7 @@ type eventCollector struct {
 
 func (c *eventCollector) hook() func(string, any) {
 	return func(event string, data any) {
-		payload, _ := data.(map[string]any)
+		payload := payloadMap(data)
 		c.mu.Lock()
 		c.events = append(c.events, capturedEvent{name: event, payload: payload})
 		c.mu.Unlock()
@@ -170,7 +170,7 @@ func TestNativeRuntimeRoundThroughProtocol(t *testing.T) {
 	var final string
 	var nAssist int
 	for _, mm := range msgs {
-		if msg, ok := mm.payload["message"].(llm.Message); ok && msg.Role == "assistant" {
+		if msg, ok := payloadMessage(mm.payload); ok && msg.Role == "assistant" {
 			final = msg.Content
 			nAssist++
 		}
@@ -407,7 +407,7 @@ func TestACPSessionStateTransitions(t *testing.T) {
 		msgs := collector.named("agent.message")
 		var final string
 		for _, mm := range msgs {
-			if msg, ok := mm.payload["message"].(llm.Message); ok && msg.Role == "assistant" {
+			if msg, ok := payloadMessage(mm.payload); ok && msg.Role == "assistant" {
 				final = msg.Content
 			}
 		}

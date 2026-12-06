@@ -320,11 +320,7 @@ func TestSessionLLMMidRunSnapshot(t *testing.T) {
 		if event != "agent.message" {
 			return
 		}
-		p, ok := data.(map[string]any)
-		if !ok {
-			return
-		}
-		msg, ok := p["message"].(llm.Message)
+		msg, ok := payloadMessage(data)
 		if !ok || msg.Role != "user" {
 			return
 		}
