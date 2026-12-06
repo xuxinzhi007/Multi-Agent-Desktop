@@ -1986,7 +1986,7 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		// 重连时发现的缺口补不回来了：补发缓冲只有 256 条，执行端重启还会把
 		// 事件号归零。丢的是对话本身，而屏幕上看不出任何异常，只是少了几轮。
 		// 所以发现缺口就拿执行端上的记录重建当前会话。
-		reason, _ := msg.data.(map[string]any)
+		reason := payloadMap(msg.data)
 		why, _ := reason["reason"].(string)
 		if why == "" {
 			why = "与执行端的事件流对不上了"
@@ -2005,8 +2005,8 @@ func (m *cliModel) onEvent(msg cliMsg) {
 	case "agent.compact":
 		// 一轮当中窗口快满了，循环自己压了一次。这是一次真实的模型调用，
 		// 开始时在状态行说一声，结束后把结果留在对话流里。
-		mp, ok := msg.data.(map[string]any)
-		if !ok {
+		mp := payloadMap(msg.data)
+		if mp == nil {
 			return
 		}
 		if id, _ := mp["id"].(string); id != m.agentID {
@@ -2027,8 +2027,8 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		}
 
 	case "agent.status":
-		mp, ok := msg.data.(map[string]any)
-		if !ok {
+		mp := payloadMap(msg.data)
+		if mp == nil {
 			return
 		}
 		id, _ := mp["id"].(string)
@@ -2059,7 +2059,7 @@ func (m *cliModel) onEvent(msg cliMsg) {
 			}
 		}
 	case "agent.loop":
-		if mp, ok := msg.data.(map[string]any); ok {
+		if mp := payloadMap(msg.data); mp != nil {
 			id, _ := mp["id"].(string)
 			if id != "" && id != m.agentID {
 				return
@@ -2317,7 +2317,7 @@ func (m *cliModel) onToolEvent(data any) {
 			return
 		}
 	}
-	rawMap, _ := data.(map[string]any)
+	rawMap := payloadMap(data)
 	inputStr, _ := rawMap["input"].(string)
 	outputStr, _ := rawMap["output"].(string)
 	if outputStr == "" && v.Phase == "end" {
@@ -2913,7 +2913,7 @@ func (m *cliModel) touchSubAgentActivity(childID, activity string) {
 }
 
 func (m *cliModel) observeChildTool(v AgentToolEvent, data any) {
-	rawMap, _ := data.(map[string]any)
+	rawMap := payloadMap(data)
 	inStr, _ := rawMap["input"].(string)
 	outStr, _ := rawMap["output"].(string)
 	if outStr == "" && v.Phase == "end" {
@@ -2957,8 +2957,8 @@ func (m *cliModel) updateSubAgentActivity(childID, toolName, path, title, input 
 }
 
 func (m *cliModel) onSubtaskEvent(data any) {
-	mp, ok := data.(map[string]any)
-	if !ok {
+	mp := payloadMap(data)
+	if mp == nil {
 		return
 	}
 	parentID, _ := mp["parentId"].(string)

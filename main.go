@@ -38,6 +38,7 @@ import (
 	"multi-agent-desktop/internal/skill"
 	"multi-agent-desktop/internal/tool"
 	"multi-agent-desktop/internal/tool/builtin"
+	"multi-agent-desktop/internal/wire"
 	"multi-agent-desktop/internal/workdir"
 )
 
@@ -181,36 +182,14 @@ var (
 	ToolApprovalDone = mygo.NewEvent[ApprovalDone]("tool.approval.done")
 )
 
-// ApprovalView 是一张等待用户决定的写操作卡片。
-type ApprovalView struct {
-	ID        string `json:"id"`
-	AgentID   string `json:"agentId"`
-	AgentName string `json:"agentName"`
-	Tool      string `json:"tool"`
-	Title     string `json:"title"`
-	Detail    string `json:"detail"`
-	Diff      string `json:"diff,omitempty"`
-	CreatedAt int64  `json:"createdAt"`
-	// Root 是这次调用命中的工作区根；「以后都允许」按 工具 + 这个根 记忆。
-	Root string `json:"root,omitempty"`
-	// Sig 是 bash 的命令族签名；文件工具为空。
-	Sig string `json:"sig,omitempty"`
-	// Why 说明为什么现在要问（当前权限档 + 这次为什么不能自动放行）。
-	Why string `json:"why,omitempty"`
-	// RootAgentID / RootAgentName 是申请方所属的根会话；子会话申请时与 AgentID 不同。
-	RootAgentID   string `json:"rootAgentId,omitempty"`
-	RootAgentName string `json:"rootAgentName,omitempty"`
-	ParentID      string `json:"parentId,omitempty"`
-}
+// 事件负载类型定义在 internal/wire，这里保留别名。
+//
+// 用别名而不是直接删：package main 里所有 `DeltaEvent{...}`、`*DeltaEvent`、
+// 字段访问都原样编译，不必去改上百处字面量。同时 internal/agent 也能
+// 导入 wire 拿到同一份定义，发送端和接收端从此共享类型。
+type ApprovalView = wire.ApprovalView
 
-// ApprovalDone 是一张审批卡已经有结果。
-type ApprovalDone struct {
-	ID       string `json:"id"`
-	Allow    bool   `json:"allow"`
-	Remember bool   `json:"remember,omitempty"`
-	Project  bool   `json:"project,omitempty"`
-	Reason   string `json:"reason,omitempty"`
-}
+type ApprovalDone = wire.ApprovalDone
 
 func toApprovalView(v approval.View) ApprovalView {
 	return ApprovalView{
@@ -222,97 +201,33 @@ func toApprovalView(v approval.View) ApprovalView {
 	}
 }
 
-// StatusEvent 是 agent 状态变化。
-type StatusEvent struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
-	// Busy 非空时，这个会话正在该群里回答。
-	Busy string `json:"busy,omitempty"`
-}
+type StatusEvent = wire.StatusEvent
 
-// ToolStartEvent 是工具调用开始。
-type ToolStartEvent struct {
-	ID      string `json:"id"`
-	AgentID string `json:"agentId"`
-	Tool    string `json:"tool"`
-	Target  string `json:"target"`
-}
+type ToolStartEvent = wire.ToolStartEvent
 
-// AgentReasoningEvent 是思考模式这一轮的推理文本。
-type AgentReasoningEvent struct {
-	ID        string `json:"id"`
-	Reasoning string `json:"reasoning"`
-}
+type AgentReasoningEvent = wire.AgentReasoningEvent
 
-// FileIntentEvent 是一次写操作的意图（审批已通过、尚未落盘）。
-type FileIntentEvent struct {
-	AgentID   string   `json:"agentId"`
-	AgentName string   `json:"agentName"`
-	Tool      string   `json:"tool"`
-	Paths     []string `json:"paths"`
-	At        int64    `json:"at"`
-}
+type FileIntentEvent = wire.FileIntentEvent
 
-// AgentToolEvent 是一次 loop 内工具调用的开始或结束。
-type AgentToolEvent struct {
-	ID      string `json:"id"`
-	CallID  string `json:"callId,omitempty"`
-	Tool    string `json:"tool"`
-	Phase   string `json:"phase"` // start | end
-	Status  string `json:"status,omitempty"`
-	Content string `json:"content,omitempty"`
-	// DurationMS / Path / Diff 只有 end 阶段有：CLI 用它显示耗时与改动。
-	DurationMS int    `json:"durationMs,omitempty"`
-	Path       string `json:"path,omitempty"`
-	Diff       string `json:"diff,omitempty"`
-}
+type AgentToolEvent = wire.AgentToolEvent
 
-// AgentLoopEvent 是循环的一次结局（done / failed）。
-type AgentLoopEvent struct {
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	Iter   int    `json:"iter"`
-	Reason string `json:"reason,omitempty"`
-}
+type AgentLoopEvent = wire.AgentLoopEvent
 
 // AgentStoppedEvent 记录「为什么停」。用户按停止和预算用尽是两回事，
 // 界面要能说清是哪一种，否则用户不知道为什么没跑完。
-type AgentStoppedEvent struct {
-	ID     string `json:"id"`
-	Reason string `json:"reason"`
-	Iter   int    `json:"iter"`
-	Used   int    `json:"used"`
-}
+type AgentStoppedEvent = wire.AgentStoppedEvent
 
 // SteerEvent 是用户在一轮还在跑时插话后立刻可见的回应：停下、接管或旁边先答一句。
-type SteerEvent struct {
-	ID     string `json:"id"`
-	Intent string `json:"intent"`
-	Text   string `json:"text"`
-}
+type SteerEvent = wire.SteerEvent
 
 // DeltaEvent 是流式输出片段。
-type DeltaEvent struct {
-	ID        string `json:"id"`
-	Delta     string `json:"delta"`
-	ChannelID string `json:"channelId,omitempty"`
-}
+type DeltaEvent = wire.DeltaEvent
 
 // MessageEvent 是一条完整消息。
-type MessageEvent struct {
-	ID        string      `json:"id"`
-	Message   llm.Message `json:"message"`
-	TokensIn  int         `json:"tokensIn,omitempty"`
-	TokensOut int         `json:"tokensOut,omitempty"`
-	// Aside 表示这是主任务还在跑时对旁问的单独回答，不能当成这一轮已经结束。
-	Aside bool `json:"aside,omitempty"`
-}
+type MessageEvent = wire.MessageEvent
 
 // ErrorEvent 是错误。
-type ErrorEvent struct {
-	ID    string `json:"id"`
-	Error string `json:"error"`
-}
+type ErrorEvent = wire.ErrorEvent
 
 // ShellEvent 是命令开始。
 type ShellEvent struct {
@@ -1164,6 +1079,10 @@ func toAgentDeleted(data any) (string, bool) {
 }
 
 func toAgentStatus(data any) (StatusEvent, bool) {
+	// 发送端用 wire 类型直接传结构体时走这里（进程内链路），不必再解 map。
+	if v, ok := data.(StatusEvent); ok {
+		return v, v.ID != "" && v.Status != ""
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		log.Printf("emit: agent.status: unexpected payload type %T", data)
@@ -1187,6 +1106,9 @@ func toAgentStatus(data any) (StatusEvent, bool) {
 }
 
 func toAgentDelta(data any) (DeltaEvent, bool) {
+	if v, ok := data.(DeltaEvent); ok {
+		return v, v.ID != ""
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		log.Printf("emit: agent.delta: unexpected payload type %T", data)
@@ -1201,6 +1123,9 @@ func toAgentDelta(data any) (DeltaEvent, bool) {
 }
 
 func toAgentReasoning(data any) (AgentReasoningEvent, bool) {
+	if v, ok := data.(AgentReasoningEvent); ok {
+		return v, v.ID != "" && v.Reasoning != ""
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		return AgentReasoningEvent{}, false
@@ -1237,7 +1162,9 @@ func toApprovalEvent(data any) (ApprovalView, bool) {
 			RootAgentName: str(v["rootAgentName"]),
 			ParentID:      str(v["parentId"]),
 		}
-		out.CreatedAt, _ = v["createdAt"].(int64)
+		// 用 anyToInt64 而不是 .(int64)：桌面与 attach 链路里 payload 经 JSON
+		// 往返，数字是 float64，裸断言会静默得到 0。
+		out.CreatedAt = anyToInt64(v["createdAt"])
 		return out, true
 	}
 	return ApprovalView{}, false
@@ -1290,6 +1217,9 @@ func str(v any) string {
 }
 
 func toAgentTool(data any) (AgentToolEvent, bool) {
+	if v, ok := data.(AgentToolEvent); ok {
+		return v, v.ID != "" && v.Tool != "" && v.Phase != ""
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		return AgentToolEvent{}, false
@@ -1322,6 +1252,9 @@ func toAgentTool(data any) (AgentToolEvent, bool) {
 }
 
 func toFileIntent(data any) (FileIntentEvent, bool) {
+	if v, ok := data.(FileIntentEvent); ok {
+		return v, v.AgentID != "" && len(v.Paths) > 0
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		return FileIntentEvent{}, false
@@ -1330,9 +1263,8 @@ func toFileIntent(data any) (FileIntentEvent, bool) {
 	v.AgentID, _ = m["agentId"].(string)
 	v.AgentName, _ = m["agentName"].(string)
 	v.Tool, _ = m["tool"].(string)
-	if at, ok := m["at"].(int64); ok {
-		v.At = at
-	}
+	// 同 toApprovalEvent：跨进程时 at 是 float64。
+	v.At = anyToInt64(m["at"])
 	switch paths := m["paths"].(type) {
 	case []string:
 		v.Paths = paths
@@ -1350,6 +1282,9 @@ func toFileIntent(data any) (FileIntentEvent, bool) {
 }
 
 func toAgentLoop(data any) (AgentLoopEvent, bool) {
+	if v, ok := data.(AgentLoopEvent); ok {
+		return v, v.ID != "" && v.Kind != ""
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		return AgentLoopEvent{}, false
@@ -1359,12 +1294,16 @@ func toAgentLoop(data any) (AgentLoopEvent, bool) {
 	if id == "" || kind == "" {
 		return AgentLoopEvent{}, false
 	}
-	iter, _ := m["iter"].(int)
+	// 跨进程时 iter 是 float64，裸 .(int) 会把它变成 0。
+	iter := anyToInt(m["iter"])
 	reason, _ := m["reason"].(string)
 	return AgentLoopEvent{ID: id, Kind: kind, Iter: iter, Reason: reason}, true
 }
 
 func toAgentStopped(data any) (AgentStoppedEvent, bool) {
+	if v, ok := data.(AgentStoppedEvent); ok {
+		return v, v.ID != ""
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		return AgentStoppedEvent{}, false
@@ -1374,12 +1313,17 @@ func toAgentStopped(data any) (AgentStoppedEvent, bool) {
 		return AgentStoppedEvent{}, false
 	}
 	reason, _ := m["reason"].(string)
-	iter, _ := m["iter"].(int)
-	used, _ := m["used"].(int)
+	// 跨进程时 iter / used 是 float64。这两个字段是用户看懂
+	// 「为什么停」的唯一依据，丢成 0 等于把原因抹掉。
+	iter := anyToInt(m["iter"])
+	used := anyToInt(m["used"])
 	return AgentStoppedEvent{ID: id, Reason: reason, Iter: iter, Used: used}, true
 }
 
 func toAgentSteer(data any) (SteerEvent, bool) {
+	if v, ok := data.(SteerEvent); ok {
+		return v, v.ID != "" && v.Text != ""
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		log.Printf("emit: agent.steer: unexpected payload type %T", data)
@@ -1395,6 +1339,9 @@ func toAgentSteer(data any) (SteerEvent, bool) {
 }
 
 func toAgentMessage(data any) (MessageEvent, bool) {
+	if v, ok := data.(MessageEvent); ok {
+		return v, v.ID != ""
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		log.Printf("emit: agent.message: unexpected payload type %T", data)
@@ -1417,12 +1364,10 @@ func toAgentMessage(data any) (MessageEvent, bool) {
 		return MessageEvent{}, false
 	}
 	evt := MessageEvent{ID: id, Message: msg}
-	if ti, ok := m["tokensIn"].(int); ok {
-		evt.TokensIn = ti
-	}
-	if to, ok := m["tokensOut"].(int); ok {
-		evt.TokensOut = to
-	}
+	// 用 anyToInt：跨进程链路里 token 数是 float64，
+	// 裸 .(int) 会静默归零，界面上的用量显示就变成 0。
+	evt.TokensIn = anyToInt(m["tokensIn"])
+	evt.TokensOut = anyToInt(m["tokensOut"])
 	if aside, ok := m["aside"].(bool); ok {
 		evt.Aside = aside
 	}
@@ -1430,6 +1375,9 @@ func toAgentMessage(data any) (MessageEvent, bool) {
 }
 
 func toAgentError(data any) (ErrorEvent, bool) {
+	if v, ok := data.(ErrorEvent); ok {
+		return v, v.ID != ""
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		log.Printf("emit: agent.error: unexpected payload type %T", data)
@@ -1444,6 +1392,9 @@ func toAgentError(data any) (ErrorEvent, bool) {
 }
 
 func toToolStart(data any) (ToolStartEvent, bool) {
+	if v, ok := data.(ToolStartEvent); ok {
+		return v, true
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		log.Printf("emit: tool.start: unexpected payload type %T", data)
@@ -1458,15 +1409,13 @@ func toToolStart(data any) (ToolStartEvent, bool) {
 }
 
 // AgentChannelReply 是 agent 回复到频道的事件。
-type AgentChannelReply struct {
-	ChannelID string `json:"channelId"`
-	AgentID   string `json:"agentId"`
-	AgentName string `json:"agentName"`
-	Text      string `json:"text"`
-}
+type AgentChannelReply = wire.AgentChannelReply
 
 // toAgentChannelReply 解析 agent.channel.reply 事件。
 func toAgentChannelReply(data any) (AgentChannelReply, bool) {
+	if v, ok := data.(AgentChannelReply); ok {
+		return v, true
+	}
 	m, ok := data.(map[string]any)
 	if !ok {
 		log.Printf("emit: agent.channel.reply: unexpected payload type %T", data)

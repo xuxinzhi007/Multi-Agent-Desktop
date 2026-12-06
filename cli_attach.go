@@ -482,8 +482,8 @@ func (m *cliModel) absorbRemote(event string, data any) {
 	if m == nil || m.mgr == nil {
 		return
 	}
-	mp, ok := data.(map[string]any)
-	if !ok {
+	mp := payloadMap(data)
+	if mp == nil {
 		return
 	}
 	id, _ := mp["id"].(string)

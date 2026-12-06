@@ -101,6 +101,23 @@ func anyToInt(v any) int {
 	return 0
 }
 
+// anyToInt64 与 anyToInt 同理，只是保留 int64。
+//
+// 单独一个函数是因为时间戳字段（At / CreatedAt）存的是 int64 毫秒：
+// 用 anyToInt 会在 32 位平台上截断。跨进程链路里这些值反序列化后
+// 是 float64，直接写 `.(int64)` 会断言失败并静默归零。
+func anyToInt64(v any) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	}
+	return 0
+}
+
 func firstLine(s string) string {
 	s = strings.TrimSpace(s)
 	if i := strings.IndexByte(s, '\n'); i >= 0 {

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -273,13 +274,36 @@ func (s *Service) ReplyToAgent(ctx context.Context, agentID, text, inReplyTo str
 }
 
 // HandleAgentEvent 接收内核事件：先原样灌进总线给 SSE，再把回复类事件
+// payloadMap 把事件负载统一成 map[string]any。
+//
+// 负载有两条来源：发送端传的是 wire 结构体（强类型，推荐），
+// 而这里存量代码写的是 data.(map[string]any) 再逐 key 取值。
+// 只支持 map 的话，一旦发送端改成结构体，渠道回复就静默不发。
+func payloadMap(data any) map[string]any {
+	if m, ok := data.(map[string]any); ok {
+		return m
+	}
+	if data == nil {
+		return nil
+	}
+	buf, err := json.Marshal(data)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(buf, &m); err != nil {
+		return nil
+	}
+	return m
+}
+
 // 翻译成渠道出站消息。事件名沿用 internal/agent 的 emitter 命名。
 func (s *Service) HandleAgentEvent(event string, data any) {
 	s.publish(event, data)
 
 	// agent.message：{id, message:{role,content,...}}
 	if event == "agent.message" {
-		if m, ok := data.(map[string]any); ok {
+		if m := payloadMap(data); m != nil {
 			agentID, _ := m["id"].(string)
 			if msg, ok := m["message"].(map[string]any); ok {
 				if role, _ := msg["role"].(string); role == "assistant" {
@@ -294,7 +318,7 @@ func (s *Service) HandleAgentEvent(event string, data any) {
 
 	// agent.channel.reply：{channelId, agentId, agentName, text}
 	if event == "agent.channel.reply" {
-		if m, ok := data.(map[string]any); ok {
+		if m := payloadMap(data); m != nil {
 			agentID, _ := m["agentId"].(string)
 			text, _ := m["text"].(string)
 			s.dispatchReply(agentID, text, "")

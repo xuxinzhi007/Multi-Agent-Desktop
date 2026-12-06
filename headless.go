@@ -297,7 +297,7 @@ func (h *headlessIO) write(event string, data any) {
 				} else if v.Diff != "" {
 					// 没有界面的模式下，这是唯一能看到「到底改了什么」的地方。
 					// 走 stderr：stdout 只留模型的回答，管道下游不会被改动明细污染。
-					raw, _ := data.(map[string]any)
+					raw := payloadMap(data)
 					via, _ := raw["via"].(string)
 					fmt.Fprint(h.errOut, plainDiffBlock(v.Path, via, v.Diff, plainDiffMaxLines))
 				}
@@ -357,7 +357,7 @@ func (h *headlessIO) write(event string, data any) {
 		}
 	case "agent.compact":
 		// 一轮当中自动压缩了上下文。没有界面的模式下也要说一声，走 stderr。
-		if mp, ok := data.(map[string]any); ok {
+		if mp := payloadMap(data); mp != nil {
 			if text, _ := mp["text"].(string); text != "" && h.errOut != nil {
 				h.mu.Lock()
 				fmt.Fprintf(h.errOut, "▸ %s\n", text)
