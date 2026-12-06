@@ -16,6 +16,7 @@ import (
 	"multi-agent-desktop/internal/mcp"
 	"multi-agent-desktop/internal/memory"
 	"multi-agent-desktop/internal/tool"
+	"multi-agent-desktop/internal/wire"
 )
 
 type Status string
@@ -486,7 +487,7 @@ func (m *Manager) SetBlocked(id, reason string) error {
 	a.Status = StatusBlocked
 	a.BlockedReason = reason
 	a.mu.Unlock()
-	m.emit("agent.status", map[string]any{"id": id, "status": StatusBlocked})
+	m.emit("agent.status", wire.StatusEvent{ID: id, Status: string(StatusBlocked)})
 	return nil
 }
 
@@ -504,7 +505,7 @@ func (m *Manager) Unblock(id string) error {
 	a.Status = StatusRunning
 	a.BlockedReason = ""
 	a.mu.Unlock()
-	m.emit("agent.status", map[string]any{"id": id, "status": StatusRunning})
+	m.emit("agent.status", wire.StatusEvent{ID: id, Status: string(StatusRunning)})
 	return nil
 }
 
@@ -987,10 +988,10 @@ func (m *Manager) ShowTurn(agentID, text string, blocks []llm.Block, reply strin
 	}
 	a.mu.Unlock()
 	if hasUser {
-		m.emit("agent.message", map[string]any{"id": a.ID, "message": user})
+		m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: user})
 	}
 	if hasAns {
-		m.emit("agent.message", map[string]any{"id": a.ID, "message": ans})
+		m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: ans})
 	}
 	m.goSave()
 	return nil
@@ -1043,7 +1044,7 @@ func (m *Manager) Prompt(ctx context.Context, req PromptRequest) error {
 	// 那是要拿 a.mu 的。持锁调用就是自己锁自己：
 	// 整个 agent 永久停在 queued，界面显示「排队中」但 worker 再也动不了。
 	if queued {
-		m.emit("agent.status", map[string]any{"id": a.ID, "status": StatusQueued})
+		m.emit("agent.status", wire.StatusEvent{ID: a.ID, Status: string(StatusQueued)})
 	}
 	return nil
 }
@@ -1156,7 +1157,7 @@ func (m *Manager) Route(fromId, toId, text string) error {
 	from.mu.Lock()
 	from.Messages = append(from.Messages, note)
 	from.mu.Unlock()
-	m.emit("agent.message", map[string]any{"id": from.ID, "message": note})
+	m.emit("agent.message", wire.MessageEvent{ID: from.ID, Message: note})
 	m.goSave()
 
 	m.noteRoute(fromId, toId)
@@ -1396,7 +1397,7 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 
 	m.emit("agent.status", a.statusPayload(StatusRunning))
 	if in.recordsInSession() {
-		m.emit("agent.message", map[string]any{"id": a.ID, "message": llm.Message{Role: "user", Content: req.Text, Blocks: req.Blocks, Timestamp: time.Now().Unix()}})
+		m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: llm.Message{Role: "user", Content: req.Text, Blocks: req.Blocks, Timestamp: time.Now().Unix()}})
 		m.goSave()
 	}
 
@@ -1455,7 +1456,7 @@ func (a *Agent) executeMock(m *Manager, runCtx context.Context, in turnInput) {
 			a.mu.Lock()
 			a.Chars += len(chunk.Delta)
 			a.mu.Unlock()
-			m.emit("agent.delta", map[string]any{"id": a.ID, "delta": chunk.Delta, "channelId": in.ChannelID})
+			m.emit("agent.delta", wire.DeltaEvent{ID: a.ID, Delta: chunk.Delta, ChannelID: in.ChannelID})
 		}
 		if chunk.TokensIn > 0 {
 			tokensIn = chunk.TokensIn
@@ -1475,11 +1476,11 @@ func (a *Agent) executeMock(m *Manager, runCtx context.Context, in turnInput) {
 		a.noteTurnReply(full)
 	}
 	if in.ChannelID != "" {
-		m.emit("agent.channel.reply", map[string]any{
-			"channelId": in.ChannelID,
-			"agentId":   a.ID,
-			"agentName": a.Name,
-			"text":      full,
+		m.emit("agent.channel.reply", wire.AgentChannelReply{
+			ChannelID: in.ChannelID,
+			AgentID:   a.ID,
+			AgentName: a.Name,
+			Text:      full,
 		})
 		a.setIdleOrQueued(m)
 		return
@@ -1494,11 +1495,11 @@ func (a *Agent) executeMock(m *Manager, runCtx context.Context, in turnInput) {
 	a.Messages = append(a.Messages, llm.Message{Role: "assistant", Content: full, Timestamp: time.Now().Unix()})
 	a.mu.Unlock()
 
-	m.emit("agent.message", map[string]any{
-		"id":        a.ID,
-		"message":   llm.Message{Role: "assistant", Content: full, Timestamp: time.Now().Unix()},
-		"tokensIn":  tokensIn,
-		"tokensOut": tokensOut,
+	m.emit("agent.message", wire.MessageEvent{
+		ID:        a.ID,
+		Message:   llm.Message{Role: "assistant", Content: full, Timestamp: time.Now().Unix()},
+		TokensIn:  tokensIn,
+		TokensOut: tokensOut,
 	})
 
 	a.setIdleOrQueued(m)
@@ -1539,7 +1540,7 @@ func (a *Agent) recordSessionReply(m *Manager, text string) {
 	a.mu.Lock()
 	a.Messages = append(a.Messages, msg)
 	a.mu.Unlock()
-	m.emit("agent.message", map[string]any{"id": a.ID, "message": msg})
+	m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: msg})
 	m.goSave()
 }
 
@@ -1589,10 +1590,10 @@ func (m *Manager) finish(a *Agent, st Status, msg string) {
 
 	m.emit("agent.status", a.statusPayload(st))
 	if writeNote {
-		m.emit("agent.message", map[string]any{"id": a.ID, "message": note})
+		m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: note})
 	}
 	if msg != "" {
-		m.emit("agent.error", map[string]any{"id": a.ID, "error": msg})
+		m.emit("agent.error", wire.ErrorEvent{ID: a.ID, Error: msg})
 	}
 }
 
