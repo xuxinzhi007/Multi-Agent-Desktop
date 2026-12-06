@@ -13,6 +13,7 @@ import (
 	"multi-agent-desktop/internal/loop"
 	"multi-agent-desktop/internal/tool"
 	"multi-agent-desktop/internal/tool/builtin"
+	"multi-agent-desktop/internal/wire"
 	"multi-agent-desktop/internal/workdir"
 	"multi-agent-desktop/internal/worktree"
 )
@@ -446,9 +447,9 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 			"activity":  "正在分析子任务…",
 		})
 	}
-	m.emit("agent.tool", map[string]any{
-		"id": parent.ID, "tool": "delegate", "phase": "end", "status": "ok",
-		"content": fmt.Sprintf("派给 %d 个子任务：%s", len(kids), strings.Join(names, "、")),
+	m.emit("agent.tool", wire.AgentToolEvent{
+		ID: parent.ID, Tool: "delegate", Phase: "end", Status: "ok",
+		Content: fmt.Sprintf("派给 %d 个子任务：%s", len(kids), strings.Join(names, "、")),
 	})
 	m.emit("agent.subtask", map[string]any{
 		"parentId": parent.ID,
@@ -801,12 +802,12 @@ func (m *Manager) workRegistry(parent, child *Agent, workDir string, extra []str
 		m.noteWriteCheckpoint(parent, c.Name, paths)
 		if len(paths) > 0 {
 			m.NoteWriteBoard(parent, paths)
-			m.emit("agent.file.intent", map[string]any{
-				"agentId":   parent.ID,
-				"agentName": label,
-				"tool":      c.Name,
-				"paths":     paths,
-				"at":        time.Now().Unix(),
+			m.emit("agent.file.intent", wire.FileIntentEvent{
+				AgentID:   parent.ID,
+				AgentName: label,
+				Tool:      c.Name,
+				Paths:     paths,
+				At:        time.Now().Unix(),
 			})
 		}
 	}

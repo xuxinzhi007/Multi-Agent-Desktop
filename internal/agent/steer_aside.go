@@ -12,6 +12,7 @@ import (
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/loop"
 	"multi-agent-desktop/internal/tool/builtin"
+	"multi-agent-desktop/internal/wire"
 )
 
 // asideSystemPrompt 给确实需要模型的旁问。必须带上当前会话的真实状态，
@@ -137,7 +138,7 @@ func toolInputSnippet(input string) string {
 
 func (m *Manager) handleSteerAside(a *Agent, req PromptRequest) error {
 	user := llm.Message{Role: "user", Content: req.Text, Blocks: req.Blocks, Timestamp: time.Now().Unix()}
-	m.emit("agent.message", map[string]any{"id": a.ID, "message": user})
+	m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: user})
 	m.emitSteer(a.ID, SteerAside)
 	if IsSteerStateQuestion(req.Text) {
 		m.finishAside(a, req, user, m.steerStateReply(a, req.Text))
@@ -180,7 +181,7 @@ func (m *Manager) finishAside(a *Agent, req PromptRequest, user llm.Message, rep
 	}
 	// 说明放在问答后面：模型下一轮最后看到的是「不要纠正」，而不是那句可能不完整的短答。
 	a.queueAside(user, ans, note)
-	m.emit("agent.message", map[string]any{"id": a.ID, "message": ans, "aside": true})
+	m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: ans, Aside: true})
 	complete(req, reply, "")
 }
 
