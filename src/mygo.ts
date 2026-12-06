@@ -62,6 +62,19 @@ export interface AgentState {
 }
 
 /**
+ * AgentCompactEvent 是一轮当中窗口快满时，循环自己压了一次上下文。
+ * 这是一次真实的模型调用（花钱、耗时），而且会把前缀重写、
+ * 后面的缓存命中注定失效，所以界面上必须能看到，不能只发生在后台。
+ */
+export interface AgentCompactEvent {
+  id: string;
+  /** start | done | failed */
+  phase: string;
+  text?: string;
+  summary?: string;
+}
+
+/**
  * AgentStoppedEvent 记录「为什么停」。用户按停止和预算用尽是两回事，
  * 界面要能说清是哪一种，否则用户不知道为什么没跑完。
  */
@@ -1510,6 +1523,8 @@ export const events = {
   /** 知识库事件。 */
   knowledgeChanged: event<Note>("knowledge.changed"),
   knowledgeDeleted: event<string>("knowledge.deleted"),
+  /** 上下文自动压缩的进度（start / done / failed）。 */
+  agentCompact: event<AgentCompactEvent>("agent.compact"),
   /**
    * 写操作审批：卡片出现、卡片结束。后端还会用 ListApprovals 补状态，
    * 保证界面刷新/重开后不会漏掉正在等的那一张。

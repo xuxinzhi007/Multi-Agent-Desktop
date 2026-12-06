@@ -419,24 +419,18 @@ export function useBackend() {
         }),
       })),
     )
-    const rawCompact = (globalThis as { mygo?: { on?: (n: string, f: (d: unknown) => void) => () => void } }).mygo?.on
-    if (rawCompact) {
-      unsubs.push(
-        rawCompact('agent.compact', (data) => {
-          const e = (data ?? {}) as { id?: string; phase?: string; text?: string }
-          if (!e.id) return
-          if (e.phase === 'start') {
-            pushNote(e.id, `上下文：${e.text || '窗口快满了，正在把更早的对话压成摘要'}`)
-            return
-          }
-          if (e.phase === 'failed') {
-            pushNote(e.id, `上下文：压缩没有完成${e.text ? `：${e.text}` : ''}`)
-            return
-          }
-          pushNote(e.id, `上下文：${e.text || '更早的对话已压成摘要，不再原样发给模型'}`)
-        }),
-      )
-    }
+    sub(events.agentCompact, (e) => {
+      if (!e.id) return
+      if (e.phase === 'start') {
+        pushNote(e.id, `上下文：${e.text || '窗口快满了，正在把更早的对话压成摘要'}`)
+        return
+      }
+      if (e.phase === 'failed') {
+        pushNote(e.id, `上下文：压缩没有完成${e.text ? `：${e.text}` : ''}`)
+        return
+      }
+      pushNote(e.id, `上下文：${e.text || '更早的对话已压成摘要，不再原样发给模型'}`)
+    })
     sub(events.agentDeleted, (id) =>
       setState((s) => ({
         ...s,

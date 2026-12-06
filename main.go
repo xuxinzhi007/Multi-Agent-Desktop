@@ -176,6 +176,9 @@ var (
 	// 知识库事件。
 	KnowledgeChanged = mygo.NewEvent[knowledge.Note]("knowledge.changed")
 	KnowledgeDeleted = mygo.NewEvent[string]("knowledge.deleted")
+	// 上下文自动压缩的进度（start / done / failed）。这吓不只是一次模型调用，
+	// 它真金白银花钱、还会把更早的对话换掉，界面上必须能看到。
+	AgentCompact = mygo.NewEvent[wire.CompactEvent]("agent.compact")
 	// 写操作审批：卡片出现、卡片结束。后端还会用 ListApprovals 补状态，
 	// 保证界面刷新/重开后不会漏掉正在等的那一张。
 	ToolApproval     = mygo.NewEvent[ApprovalView]("tool.approval")
@@ -1625,6 +1628,18 @@ func emitToWindow(win *mygo.Window, mgr *agent.Manager, chMgr *channel.Manager, 
 		case "knowledge.changed":
 			if n, ok := noteFromEvent(data); ok {
 				KnowledgeChanged.Emit(win, n)
+			}
+		case "agent.compact":
+			// 负载已经是 wire.CompactEvent（runtime_backend 发的）。但跨进程
+			// 路径上可能还是 map，统一经 PayloadMap 转一道再解，和
+			// toAgentCreated 的快路径同一个思路。
+			if mp := wire.PayloadMap(data); mp != nil {
+				AgentCompact.Emit(win, wire.CompactEvent{
+					ID:      payloadString(mp, "id"),
+					Phase:   payloadString(mp, "phase"),
+					Text:    payloadString(mp, "text"),
+					Summary: payloadString(mp, "summary"),
+				})
 			}
 		case "tool.approval":
 			if v, ok := toApprovalEvent(data); ok {
