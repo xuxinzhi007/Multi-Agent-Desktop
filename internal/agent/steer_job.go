@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/wire"
 )
 
 func (m *Manager) emitSteer(id string, kind SteerKind) {
@@ -14,16 +15,16 @@ func (m *Manager) emitSteer(id string, kind SteerKind) {
 }
 
 func (m *Manager) emitSteerDetail(id string, kind SteerKind, detail string) {
-	m.emit("agent.steer", map[string]any{
-		"id":     id,
-		"intent": string(kind),
-		"text":   SteerAckDetail(kind, detail),
+	m.emit("agent.steer", wire.SteerEvent{
+		ID:     id,
+		Intent: string(kind),
+		Text:   SteerAckDetail(kind, detail),
 	})
 }
 
 func (m *Manager) handleSteerStop(a *Agent, req PromptRequest) error {
 	user := llm.Message{Role: "user", Content: req.Text, Blocks: req.Blocks, Timestamp: time.Now().Unix()}
-	m.emit("agent.message", map[string]any{"id": a.ID, "message": user})
+	m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: user})
 	m.emitSteer(a.ID, SteerStop)
 	m.Stop(a.ID)
 	complete(req, "", "已停止")
@@ -32,7 +33,7 @@ func (m *Manager) handleSteerStop(a *Agent, req PromptRequest) error {
 
 func (m *Manager) handleSteerStopAll(a *Agent, req PromptRequest) error {
 	user := llm.Message{Role: "user", Content: req.Text, Blocks: req.Blocks, Timestamp: time.Now().Unix()}
-	m.emit("agent.message", map[string]any{"id": a.ID, "message": user})
+	m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: user})
 	m.emitSteer(a.ID, SteerStopAll)
 	m.StopRelated(a.ID)
 	complete(req, "", "已停止")
@@ -44,13 +45,13 @@ func (m *Manager) handleSteerJob(a *Agent, req PromptRequest) error {
 	child, err := m.spawnBackgroundJob(a, req)
 	if err != nil {
 		// 开不了后台任务时不要把这句话吞掉，也不要误接管当前这一轮。
-		m.emit("agent.message", map[string]any{"id": a.ID, "message": user})
+		m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: user})
 		note := "插话：这件新任务没法开到后台（" + err.Error() + "）。当前工作继续，没有被接管。"
-		m.emit("agent.steer", map[string]any{"id": a.ID, "intent": string(SteerJob), "text": note})
+		m.emit("agent.steer", wire.SteerEvent{ID: a.ID, Intent: string(SteerJob), Text: note})
 		complete(req, "", err.Error())
 		return nil
 	}
-	m.emit("agent.message", map[string]any{"id": a.ID, "message": user})
+	m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: user})
 	m.emitSteerDetail(a.ID, SteerJob, child.Snapshot().Name)
 	note := llm.Message{
 		Role:      "system",

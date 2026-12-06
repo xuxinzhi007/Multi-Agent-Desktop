@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/wire"
 )
 
 // Supervisor 是「一句话拆成几件事并行做」的会话类型。
@@ -63,8 +64,8 @@ func (a *Agent) executeSupervisor(m *Manager, runCtx context.Context, in turnInp
 	parentRepo := a.WorktreeRepo
 	a.mu.Unlock()
 
-	m.emit("agent.tool", map[string]any{
-		"id": a.ID, "tool": "supervisor", "phase": "start", "content": "拆解任务",
+	m.emit("agent.tool", wire.AgentToolEvent{
+		ID: a.ID, Tool: "supervisor", Phase: "start", Content: "拆解任务",
 	})
 
 	planCtx, stopPlan := context.WithTimeout(runCtx, 2*time.Minute)
@@ -116,7 +117,7 @@ func (a *Agent) executeSupervisor(m *Manager, runCtx context.Context, in turnInp
 	a.mu.Lock()
 	a.Messages = append(a.Messages, msg)
 	a.mu.Unlock()
-	m.emit("agent.message", map[string]any{"id": a.ID, "message": msg})
+	m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: msg})
 	a.setIdleOrQueued(m)
 }
 

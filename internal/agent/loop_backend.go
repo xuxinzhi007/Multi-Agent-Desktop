@@ -16,6 +16,7 @@ import (
 	"multi-agent-desktop/internal/memory"
 	"multi-agent-desktop/internal/tool"
 	"multi-agent-desktop/internal/tool/builtin"
+	"multi-agent-desktop/internal/wire"
 	"multi-agent-desktop/internal/workdir"
 
 	rt "multi-agent-desktop/internal/runtime"
@@ -89,12 +90,16 @@ func (a *Agent) executeNativeRuntime(m *Manager, runCtx context.Context, in turn
 	switch out.Phase {
 	case loop.PhaseDone:
 		// agent.loop 保留旧 loopEmitter 的终局事件形状，前端按 kind 识别轮次结束。
-		m.emit("agent.loop", map[string]any{"id": a.ID, "kind": "done", "iter": out.Iteration,
-			"promptTokens": out.PromptTokens, "cachedReadTokens": out.CachedReadTokens})
+		m.emit("agent.loop", wire.AgentLoopEvent{
+			ID: a.ID, Kind: "done", Iter: out.Iteration,
+			PromptTokens: out.PromptTokens, CachedReadTokens: out.CachedReadTokens})
 		// 最终助手消息只发一次：用这一轮最后一条助手回复，不再把整轮思考
 		// 拼进 oneAnswer 再发一遍（否则界面会在流式结果后再冒出一块相同的「主对话」）。
 		if !in.ephemeral() {
 			if view, ok := finalAssistantMessage(out, consumed); ok {
+				// 这里仍发 map：internal/agent 内的测试收集器只认 map[string]any 负载
+				// （runtime_backend_test.go 的 hook），换强类型会让包内断言静默拿不到值。
+				// 待测试收集器改为兼容两种形态后再换成 wire.MessageEvent。
 				m.emit("agent.message", map[string]any{
 					"id":        a.ID,
 					"message":   view,
@@ -110,32 +115,38 @@ func (a *Agent) executeNativeRuntime(m *Manager, runCtx context.Context, in turn
 			a.recordSessionReply(m, out.FinalText)
 		}
 		if in.ChannelID != "" && out.FinalText != "" {
-			m.emit("agent.channel.reply", map[string]any{
-				"channelId": in.ChannelID,
-				"agentId":   a.ID,
-				"agentName": a.Name,
-				"text":      out.FinalText,
+			m.emit("agent.channel.reply", wire.AgentChannelReply{
+				ChannelID: in.ChannelID,
+				AgentID:   a.ID,
+				AgentName: a.Name,
+				Text:      out.FinalText,
 			})
 		}
 		a.setIdleOrQueued(m)
 		// 不再在回合结束后自动改人设、蒸馏笔记或发布领域结论。
 	case loop.PhaseStopped:
-		m.emit("agent.loop", map[string]any{"id": a.ID, "kind": "stopped", "iter": out.Iteration, "reason": out.StopReason})
-		m.emit("agent.stopped", map[string]any{
-			"id":     a.ID,
-			"reason": out.StopReason,
-			"iter":   out.Iteration,
-			"used":   out.Budget.UsedIterations,
+		m.emit("agent.loop", wire.AgentLoopEvent{
+			ID: a.ID, Kind: "stopped", Iter: out.Iteration,
+			Reason: out.StopReason})
+		m.emit("agent.stopped", wire.AgentStoppedEvent{
+			ID:     a.ID,
+			Reason: out.StopReason,
+			Iter:   out.Iteration,
+			Used:   out.Budget.UsedIterations,
 		})
 		a.noteStop(out.StopReason)
 		a.setIdleOrQueued(m)
 	case loop.PhaseBudget:
 		// 被预算砍断不等于这一轮白跑。检查点里的进度要留下，
 		// 否则用户下次问「上次要做什么」时手上是空的，模型只能编。
-		m.emit("agent.loop", map[string]any{"id": a.ID, "kind": "stopped", "iter": out.Iteration, "reason": out.StopReason})
+		m.emit("agent.loop", wire.AgentLoopEvent{
+			ID: a.ID, Kind: "stopped", Iter: out.Iteration,
+			Reason: out.StopReason})
 		m.finish(a, StatusError, "预算用尽："+out.StopReason)
 	default:
-		m.emit("agent.loop", map[string]any{"id": a.ID, "kind": "failed", "iter": out.Iteration, "reason": out.StopReason})
+		m.emit("agent.loop", wire.AgentLoopEvent{
+			ID: a.ID, Kind: "failed", Iter: out.Iteration,
+			Reason: out.StopReason})
 		m.finish(a, StatusError, out.StopReason)
 	}
 	// 回合结束（完成/停止/预算/失败）清掉本会话的跨进程写意图。
@@ -209,12 +220,12 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 		if len(paths) > 0 {
 			// 跨进程写意图板：另一个终端的会话能看到本会话正在改这些文件。
 			m.NoteWriteBoard(a, paths)
-			m.emit("agent.file.intent", map[string]any{
-				"agentId":   a.ID,
-				"agentName": a.Name,
-				"tool":      c.Name,
-				"paths":     paths,
-				"at":        time.Now().Unix(),
+			m.emit("agent.file.intent", wire.FileIntentEvent{
+				AgentID:   a.ID,
+				AgentName: a.Name,
+				Tool:      c.Name,
+				Paths:     paths,
+				At:        time.Now().Unix(),
 			})
 		}
 	}

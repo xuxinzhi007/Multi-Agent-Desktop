@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"multi-agent-desktop/internal/tool"
+	"multi-agent-desktop/internal/wire"
 )
 
 // delegate 工具：把能独立完成的活交给子任务并行做，最后把结论收回来。
@@ -139,8 +140,8 @@ func (t *delegateTool) Execute(ctx context.Context, raw json.RawMessage) tool.Re
 		})
 	}
 
-	t.m.emit("agent.tool", map[string]any{
-		"id": parent.ID, "tool": "delegate", "phase": "start", "content": "派子任务",
+	t.m.emit("agent.tool", wire.AgentToolEvent{
+		ID: parent.ID, Tool: "delegate", Phase: "start", Content: "派子任务",
 	})
 
 	// 并行 fan-out 默认后台（对齐 pi）：主会话不被整批子任务绑架，保持可交互。
