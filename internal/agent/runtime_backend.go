@@ -14,6 +14,7 @@ import (
 	"multi-agent-desktop/internal/audit"
 	"multi-agent-desktop/internal/llm"
 	"multi-agent-desktop/internal/tool"
+	"multi-agent-desktop/internal/wire"
 	"multi-agent-desktop/internal/workdir"
 
 	rt "multi-agent-desktop/internal/runtime"
@@ -37,14 +38,14 @@ func consumeRuntimeEvents(m *Manager, a *Agent, sess rt.Session, channelID strin
 			a.Chars += len(ev.Text)
 			a.mu.Unlock()
 			a.observeRuntimeEvent(ev)
-			m.emit("agent.delta", map[string]any{"id": a.ID, "delta": ev.Text, "channelId": channelID})
+			m.emit("agent.delta", wire.DeltaEvent{ID: a.ID, Delta: ev.Text, ChannelID: channelID})
 		case rt.KindThoughtDelta:
 			if ev.Text == "" {
 				continue
 			}
 			a.observeRuntimeEvent(ev)
 			c.reasoning += ev.Text
-			m.emit("agent.reasoning", map[string]any{"id": a.ID, "reasoning": ev.Text})
+			m.emit("agent.reasoning", wire.AgentReasoningEvent{ID: a.ID, Reasoning: ev.Text})
 		case rt.KindToolStarted:
 			if ev.Tool == nil {
 				continue
@@ -116,10 +117,10 @@ func consumeRuntimeEvents(m *Manager, a *Agent, sess rt.Session, channelID strin
 			// 不新增事件名，挤在 agent.loop 里用 kind=ctx 带过去——
 			// 前端订阅表只认已有的那十几种，多一种就多一处要同步的。
 			if ev.Usage != nil && ev.Usage.Size > 0 {
-				m.emit("agent.loop", map[string]any{
-					"id": a.ID, "kind": "ctx",
-					"ctxUsed": ev.Usage.Used, "ctxLimit": ev.Usage.Size,
-					"ctxBudget": ev.Meta["ctxBudget"],
+				m.emit("agent.loop", wire.AgentLoopEvent{
+					ID: a.ID, Kind: "ctx",
+					CtxUsed: ev.Usage.Used, CtxLimit: ev.Usage.Size,
+					CtxBudget: ev.Meta["ctxBudget"],
 				})
 			}
 		case rt.KindNotice:
@@ -127,7 +128,7 @@ func consumeRuntimeEvents(m *Manager, a *Agent, sess rt.Session, channelID strin
 				// 只把已流出的文本落成一条助手消息，清掉流式缓冲；不结束这一轮。
 				if ev.Text != "" {
 					msg := llm.Message{Role: "assistant", Content: ev.Text, Timestamp: time.Now().Unix()}
-					m.emit("agent.message", map[string]any{"id": a.ID, "message": msg, "partial": true})
+					m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: msg, Partial: true})
 				}
 				continue
 			}
@@ -145,7 +146,7 @@ func consumeRuntimeEvents(m *Manager, a *Agent, sess rt.Session, channelID strin
 				if ev.Notice.Description != "" {
 					msg = msg + "：" + ev.Notice.Description
 				}
-				m.emit("agent.error", map[string]any{"id": a.ID, "error": msg})
+				m.emit("agent.error", wire.ErrorEvent{ID: a.ID, Error: msg})
 			}
 		case rt.KindError:
 			if ev.Error != nil && ev.Error.Message != "" {
@@ -516,23 +517,23 @@ func (a *Agent) runACPSession(m *Manager, runCtx context.Context, sess rt.Sessio
 			a.mu.Lock()
 			a.Messages = append(a.Messages, msg)
 			a.mu.Unlock()
-			m.emit("agent.message", map[string]any{
-				"id": a.ID, "message": msg, "tokensIn": 0, "tokensOut": 0,
+			m.emit("agent.message", wire.MessageEvent{
+				ID: a.ID, Message: msg, TokensIn: 0, TokensOut: 0,
 			})
 		}
 		if channelID != "" && stop.FinalText != "" {
-			m.emit("agent.channel.reply", map[string]any{
-				"channelId": channelID,
-				"agentId":   a.ID,
-				"agentName": a.Name,
-				"text":      stop.FinalText,
+			m.emit("agent.channel.reply", wire.AgentChannelReply{
+				ChannelID: channelID,
+				AgentID:   a.ID,
+				AgentName: a.Name,
+				Text:      stop.FinalText,
 			})
 		}
 		a.setIdleOrQueued(m)
 	case rt.StopCancelled:
 		// 用户停止：保持到 turn.finished，收尾后回 idle。
 		a.setRuntimeState(m, "idle", "")
-		m.emit("agent.stopped", map[string]any{"id": a.ID, "reason": "已停止"})
+		m.emit("agent.stopped", wire.AgentStoppedEvent{ID: a.ID, Reason: "已停止"})
 		a.noteStop("已停止")
 		a.setIdleOrQueued(m)
 	default:

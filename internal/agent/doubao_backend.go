@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/wire"
 	"multi-agent-desktop/internal/workdir"
 )
 
@@ -95,11 +96,11 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, in turnInput) 
 			a.mu.Lock()
 			a.Chars += len(c.Delta)
 			a.mu.Unlock()
-			m.emit("agent.delta", map[string]any{"id": a.ID, "delta": c.Delta, "channelId": channelID})
+			m.emit("agent.delta", wire.DeltaEvent{ID: a.ID, Delta: c.Delta, ChannelID: channelID})
 		}
 		if c.Reasoning != "" {
 			reasoning.WriteString(c.Reasoning)
-			m.emit("agent.reasoning", map[string]any{"id": a.ID, "reasoning": c.Reasoning})
+			m.emit("agent.reasoning", wire.AgentReasoningEvent{ID: a.ID, Reasoning: c.Reasoning})
 		}
 		if c.Tool != "" {
 			if c.ToolPhase == "start" {
@@ -143,7 +144,7 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, in turnInput) 
 		// 正文一个增量都没流出来时，result 里的最终答案兜底。
 		if c.Final != "" && full.Len() == 0 {
 			full.WriteString(c.Final)
-			m.emit("agent.delta", map[string]any{"id": a.ID, "delta": c.Final, "channelId": channelID})
+			m.emit("agent.delta", wire.DeltaEvent{ID: a.ID, Delta: c.Final, ChannelID: channelID})
 		}
 	}
 
@@ -161,11 +162,11 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, in turnInput) 
 		a.noteTurnReply(full.String())
 	}
 	if channelID != "" {
-		m.emit("agent.channel.reply", map[string]any{
-			"channelId": channelID,
-			"agentId":   a.ID,
-			"agentName": a.Name,
-			"text":      full.String(),
+		m.emit("agent.channel.reply", wire.AgentChannelReply{
+			ChannelID: channelID,
+			AgentID:   a.ID,
+			AgentName: a.Name,
+			Text:      full.String(),
 		})
 		a.setIdleOrQueued(m)
 		return
@@ -179,7 +180,7 @@ func (a *Agent) executeDoubao(m *Manager, runCtx context.Context, in turnInput) 
 	a.mu.Lock()
 	a.Messages = append(a.Messages, msg)
 	a.mu.Unlock()
-	m.emit("agent.message", map[string]any{"id": a.ID, "message": msg})
+	m.emit("agent.message", wire.MessageEvent{ID: a.ID, Message: msg})
 	a.setIdleOrQueued(m)
 }
 
