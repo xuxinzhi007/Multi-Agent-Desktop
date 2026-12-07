@@ -464,7 +464,7 @@ func applyCLIModel(mgr *agent.Manager, id, want string) error {
 }
 
 // applyCLIPermission 把 CLI 传入的审批档（--permission）落到刚建好的会话上。
-// 空串不动作；非法值经 approval.ParseMode 回落 auto，与 ModeOf 的默认一致。
+// 空串不动作。不认识的名字直接报错，不收成别的档。
 func applyCLIPermission(mgr *agent.Manager, id, want string) error {
 	want = strings.TrimSpace(want)
 	if want == "" || mgr == nil || id == "" {
@@ -473,7 +473,7 @@ func applyCLIPermission(mgr *agent.Manager, id, want string) error {
 	switch strings.ToLower(want) {
 	case "ask", "auto", "readonly", "full", "plan":
 	default:
-		return fmt.Errorf("未知权限档 %q（可选：ask / auto / full / readonly）", want)
+		return fmt.Errorf("未知权限档 %q（可选：ask / auto / full / readonly / plan）", want)
 	}
 	m := approval.ParseMode(want)
 	mgr.SetPermissionMode(id, string(m))
@@ -503,48 +503,74 @@ func rememberUserPermission(mode string) {
 	_ = cliSettings.SetPermissionMode(mode)
 }
 
-// seedRememberedChoices 在全局还没记下模型和审批档时，用最近一次有选择的会话补上。
+// seedRememberedChoices 在全局还没记下模型和审批档时，分别用最近一次真正写过该字段的根会话补上。
+// 一条会话只有模型、审批档是空的，不能挡住另一条会话上已经选好的档。
 func seedRememberedChoices(settings *config.Store, mgr *agent.Manager) {
 	if settings == nil || mgr == nil {
 		return
 	}
-	cfg, mode, ok := latestUserChoice(mgr)
 	st := settings.Get()
 	if st.LLM.Provider == "" || st.LLM.Model == "" {
-		if ok && cfg.Model != "" {
+		if cfg, ok := latestRememberedModel(mgr); ok {
 			mgr.SetLLMConfig(cfg)
 			_ = settings.SetLLM(cfg)
 		}
 	}
-	if strings.TrimSpace(st.PermissionMode) == "" && mode != "" {
-		_ = settings.SetPermissionMode(mode)
-		st.PermissionMode = mode
+	if strings.TrimSpace(st.PermissionMode) == "" {
+		if mode := latestRememberedMode(mgr); mode != "" {
+			_ = settings.SetPermissionMode(mode)
+			st.PermissionMode = mode
+		}
 	}
 	if strings.TrimSpace(st.PermissionMode) != "" {
 		mgr.SetPreferredPermission(st.PermissionMode)
 	}
 }
 
-func latestUserChoice(mgr *agent.Manager) (llm.Config, string, bool) {
-	var best *agent.Agent
+func latestRememberedModel(mgr *agent.Manager) (llm.Config, bool) {
+	var best llm.Config
 	var bestAt int64
+	found := false
 	for _, a := range mgr.List() {
-		if a.Snapshot().ParentID != "" {
+		sn := a.Snapshot()
+		if sn.ParentID != "" || sn.LLMCfg == nil {
+			continue
+		}
+		cfg := sn.LLMCfg
+		if cfg.Provider == "" || cfg.Model == "" || cfg.Provider == "mock" {
 			continue
 		}
 		at := sessionActivity(a)
-		if best == nil || at > bestAt {
-			best = a
-			bestAt = at
+		if found && at < bestAt {
+			continue
 		}
+		best = llm.Config{Provider: cfg.Provider, Model: cfg.Model, Thinking: cfg.Thinking, BaseURL: cfg.BaseURL}
+		bestAt = at
+		found = true
 	}
-	if best == nil {
-		return llm.Config{}, "", false
+	return best, found
+}
+
+func latestRememberedMode(mgr *agent.Manager) string {
+	var mode string
+	var bestAt int64
+	found := false
+	for _, a := range mgr.List() {
+		sn := a.Snapshot()
+		if sn.ParentID != "" {
+			continue
+		}
+		cur := strings.TrimSpace(sn.PermissionMode)
+		if cur == "" {
+			continue
+		}
+		at := sessionActivity(a)
+		if found && at < bestAt {
+			continue
+		}
+		mode = cur
+		bestAt = at
+		found = true
 	}
-	sn := best.Snapshot()
-	var cfg llm.Config
-	if sn.LLMCfg != nil && sn.LLMCfg.Provider != "" && sn.LLMCfg.Model != "" && sn.LLMCfg.Provider != "mock" {
-		cfg = llm.Config{Provider: sn.LLMCfg.Provider, Model: sn.LLMCfg.Model, Thinking: sn.LLMCfg.Thinking, BaseURL: sn.LLMCfg.BaseURL}
-	}
-	return cfg, strings.TrimSpace(sn.PermissionMode), cfg.Model != "" || sn.PermissionMode != ""
+	return mode
 }

@@ -19,6 +19,7 @@ import (
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/approval"
 	gwhost "multi-agent-desktop/internal/gateway/host"
+	"multi-agent-desktop/internal/loop"
 )
 
 var cliIO atomic.Pointer[headlessIO]
@@ -818,8 +819,8 @@ func (h *headlessIO) reportVerifyOutcome() {
 	if !failed {
 		return
 	}
-	if strings.Contains(detail, "operation not permitted") || strings.Contains(detail, "读不了工作区") {
-		fmt.Fprintf(h.errOut, "⚠ 检查没有跑起来：当前进程读不了工作区。这不是编译失败，改代码绕不过去。\n")
+	if reason, stop := loop.EnvironmentStop(detail); stop {
+		fmt.Fprintf(h.errOut, "⚠ %s\n", reason)
 		if detail != "" {
 			fmt.Fprintf(h.errOut, "   %s\n", detail)
 		}

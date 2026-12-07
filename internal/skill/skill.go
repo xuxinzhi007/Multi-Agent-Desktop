@@ -265,6 +265,7 @@ func DiscoverSkills(workDir string, primary interface{ List() []Skill }, globalD
 	for _, dir := range globalDirs {
 		add(scanSkillDir(dir, ScopeForGlobalDir(dir)))
 	}
+	add(builtinSkillList())
 	return out
 }
 
@@ -311,7 +312,58 @@ func ReadDiscoveredSkill(idOrName, workDir string, primary interface {
 			}
 		}
 	}
+	// 4. 内置技能。目录里有同名文件时前面已经返回，这里只补没有文件的名字。
+	if sk, ok := builtinSkill(want); ok {
+		return sk, true
+	}
 	return Skill{}, false
+}
+
+func builtinIDs() []string {
+	return []string{
+		"business-analysis",
+		"code-review",
+		"dev-workflow",
+		"prd-reverse",
+		"scenario-matrix",
+		"window-memory",
+		"parallel-triage",
+	}
+}
+
+func builtinSkillList() []Skill {
+	out := make([]Skill, 0, len(builtinIDs()))
+	for _, id := range builtinIDs() {
+		sk, ok := builtinSkill(id)
+		if !ok {
+			continue
+		}
+		sk.Body = ""
+		out = append(out, sk)
+	}
+	return out
+}
+
+func builtinSkill(name string) (Skill, bool) {
+	id := ""
+	for _, cand := range builtinIDs() {
+		if strings.EqualFold(cand, strings.TrimSpace(name)) {
+			id = cand
+			break
+		}
+	}
+	if id == "" {
+		return Skill{}, false
+	}
+	raw, ok := loadBuiltin(id)
+	if !ok {
+		return Skill{}, false
+	}
+	body := raw
+	if i := strings.Index(raw, "\n\n"); i >= 0 {
+		body = strings.TrimSpace(raw[i+2:])
+	}
+	return Skill{ID: id, Name: id, Description: body, Body: body, Scope: "builtin"}, true
 }
 
 func scanSkillDir(dir, scope string) []Skill {

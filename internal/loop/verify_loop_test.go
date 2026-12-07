@@ -53,6 +53,47 @@ func TestVerifyFailuresStopAfterThree(t *testing.T) {
 	}
 }
 
+func TestVerifyEnvironmentStopsImmediately(t *testing.T) {
+	cases := []struct {
+		out    string
+		reason string
+	}{
+		{"go: open go.mod: operation not permitted", "读不了工作区"},
+		{"write /tmp/x: no space left on device", "磁盘满了"},
+		{"exec: \"go\": executable file not found in $PATH", "命令不存在"},
+	}
+	for _, tc := range cases {
+		var calls atomic.Int32
+		reg := tool.NewRegistry()
+		reg.Register(&textVerify{n: &calls, text: tc.out})
+		m := &scriptedModel{turns: []llm.Turn{{Calls: []tool.Call{verifyCall()}}}}
+		r, _ := newRunner(m, reg)
+		st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
+		if st.Phase != PhaseFailed || !strings.Contains(st.StopReason, tc.reason) {
+			t.Fatalf("%q 应立刻停：phase=%s reason=%q", tc.out, st.Phase, st.StopReason)
+		}
+		if n := calls.Load(); n != 1 {
+			t.Fatalf("%q 不应再试，实际跑了 %d 次", tc.out, n)
+		}
+	}
+}
+
+type textVerify struct {
+	n    *atomic.Int32
+	text string
+}
+
+func (f *textVerify) Name() string        { return "verify" }
+func (f *textVerify) Description() string { return "verify" }
+func (f *textVerify) Writes() bool        { return false }
+func (f *textVerify) Schema() json.RawMessage {
+	return json.RawMessage(`{"type":"object","properties":{}}`)
+}
+func (f *textVerify) Execute(context.Context, json.RawMessage) tool.Result {
+	f.n.Add(1)
+	return tool.Result{Status: tool.StatusError, Content: f.text}
+}
+
 // 失败事实要写回上下文：模型下一轮必须能看见"它红了"，而不是靠系统提示自觉。
 func TestVerifyFailureIsInjectedIntoContext(t *testing.T) {
 	var calls atomic.Int32

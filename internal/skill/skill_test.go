@@ -7,6 +7,26 @@ import (
 	"testing"
 )
 
+func TestBuiltinSkillFillsGapWhenNoFile(t *testing.T) {
+	list := DiscoverSkills(t.TempDir(), nil, []string{})
+	found := false
+	for _, sk := range list {
+		if sk.Name == "business-analysis" {
+			found = true
+			if sk.Body != "" {
+				t.Fatal("发现阶段不应带正文")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("没有文件时也应列出内置的 business-analysis")
+	}
+	full, ok := ReadDiscoveredSkill("business-analysis", t.TempDir(), nil, []string{})
+	if !ok || !strings.Contains(full.Body, "分析业务") {
+		t.Fatalf("内置技能读不出来：ok=%v body=%q", ok, full.Body)
+	}
+}
+
 func TestSaveReadRoundTrip(t *testing.T) {
 	s, err := NewStore(t.TempDir())
 	if err != nil {

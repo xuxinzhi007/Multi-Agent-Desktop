@@ -439,6 +439,10 @@ func (v *Verify) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 			if overall == "ok" {
 				overall = "blocked"
 			}
+		case "environment":
+			if overall == "ok" || overall == "fail" {
+				overall = "environment"
+			}
 		case "canceled":
 			if overall == "ok" {
 				overall = "fail"
@@ -554,9 +558,9 @@ func (v *Verify) runStep(ctx context.Context, step verifyStep, timeout time.Dura
 	if runErr != nil {
 		ee, ok := runErr.(*exec.ExitError)
 		if !ok {
-			if hostAccessDenied(out) || hostAccessDenied(runErr.Error()) {
-				vc.Status = "blocked"
-				vc.ErrorLines = []string{"当前进程读不了工作区（operation not permitted）"}
+			if st, line := verifyEnvironmentStatus(out + "\n" + runErr.Error()); st != "" {
+				vc.Status = st
+				vc.ErrorLines = []string{line}
 				vc.RawTail = tailOutput(out, verifyRawTailBytes)
 				return vc
 			}
@@ -573,9 +577,9 @@ func (v *Verify) runStep(ctx context.Context, step verifyStep, timeout time.Dura
 		return vc
 	}
 
-	if hostAccessDenied(out) || hostAccessDenied(runErrString(runErr)) {
-		vc.Status = "blocked"
-		vc.ErrorLines = []string{"当前进程读不了工作区（operation not permitted）"}
+	if st, line := verifyEnvironmentStatus(out + "\n" + runErrString(runErr)); st != "" {
+		vc.Status = st
+		vc.ErrorLines = []string{line}
 		vc.RawTail = tailOutput(out, verifyRawTailBytes)
 		return vc
 	}
@@ -590,6 +594,21 @@ func (v *Verify) runStep(ctx context.Context, step verifyStep, timeout time.Dura
 
 func hostAccessDenied(s string) bool {
 	return strings.Contains(s, "operation not permitted")
+}
+
+// verifyEnvironmentStatus 把读不了目录、磁盘满、命令不存在收成停机原因。
+// 这类失败再跑一次也不会变成编译错误。
+func verifyEnvironmentStatus(s string) (status, line string) {
+	switch {
+	case hostAccessDenied(s):
+		return "blocked", "当前进程读不了工作区（operation not permitted）"
+	case strings.Contains(s, "no space left on device") || strings.Contains(s, "ENOSPC"):
+		return "environment", "磁盘满了，检查没有跑完"
+	case strings.Contains(s, "executable file not found") || strings.Contains(s, "command not found"):
+		return "environment", "检查要用的命令不存在"
+	default:
+		return "", ""
+	}
 }
 
 func runErrString(err error) string {
@@ -641,7 +660,7 @@ func parseFailure(kind, out string) (pkgs []string, lines []string, errCount int
 // renderVerifyReport 生成给模型看的人可读摘要。
 func renderVerifyReport(rep verifyReport) string {
 	var b strings.Builder
-	verb := map[string]string{"ok": "通过", "fail": "失败", "timeout": "超时", "canceled": "已停止", "blocked": "没有跑起来"}[rep.Status]
+	verb := map[string]string{"ok": "通过", "fail": "失败", "timeout": "超时", "canceled": "已停止", "blocked": "没有跑起来", "environment": "没有跑起来"}[rep.Status]
 	fmt.Fprintf(&b, "verify: %s（scope: %s，%d 条命令，共 %dms）", verb, rep.Scope, len(rep.Commands), rep.DurationMS)
 	if rep.Status == "blocked" {
 		b.WriteString("\n当前进程读不了工作区（operation not permitted）。检查没有执行，这不是编译错误。")
@@ -718,6 +737,8 @@ func renderVerifyReport(rep verifyReport) string {
 		}
 	} else if rep.Status == "blocked" {
 		b.WriteString("\n不要把这次改动说成已经完成，也不要改代码来绕过这个错误。进程能读工作区之后再跑 verify。")
+	} else if rep.Status == "environment" {
+		b.WriteString("\n这是环境问题（磁盘满或命令不存在），不是这次改动的编译失败。不要改代码绕过，也不要宣称完成。")
 	} else {
 		b.WriteString("\n检查未通过：修复上面的失败后重新调用 verify，通过前不要声称完成。")
 	}

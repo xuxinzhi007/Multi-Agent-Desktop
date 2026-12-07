@@ -8,9 +8,12 @@ import (
 	"strings"
 	"testing"
 
+	"path/filepath"
+
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/clitui"
+	"multi-agent-desktop/internal/config"
 	"multi-agent-desktop/internal/llm"
 )
 
@@ -165,6 +168,39 @@ func TestCLIOpeningShowsSavedModelWithoutSession(t *testing.T) {
 	got := mgr.LLMConfigFor(m.agentID)
 	if got.Provider != "deepseek" || got.Model != "deepseek-chat" {
 		t.Fatalf("新建会话未用开场显示的默认模型：%+v", got)
+	}
+}
+
+func TestSeedRememberedChoicesSeparately(t *testing.T) {
+	st, err := config.Open(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := agent.NewManager(llm.Config{}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	older := mgr.Create("old", "旧", "")
+	mgr.SetPermissionMode(older.ID, string(approval.ModeFull))
+	if err := mgr.SetAgentLLM(older.ID, llm.Config{Provider: "qoder", Model: "GLM-5.3-Flash"}); err != nil {
+		t.Fatal(err)
+	}
+	newer := mgr.Create("new", "新", "")
+	if err := mgr.SetAgentLLM(newer.ID, llm.Config{Provider: "qoder", Model: "DeepSeek-V4-Pro"}); err != nil {
+		t.Fatal(err)
+	}
+	mgr.SetPreferredPermission("")
+	mgr.SetLLMConfig(llm.Config{})
+
+	seedRememberedChoices(st, mgr)
+
+	if got := mgr.LLMConfig(); got.Provider != "qoder" || got.Model != "DeepSeek-V4-Pro" {
+		t.Fatalf("模型应取最近一条有模型的会话：%+v", got)
+	}
+	if mgr.PreferredPermission() != string(approval.ModeFull) {
+		t.Fatalf("审批档应取最近一条有档位的会话，空档不能挡住 full：%q", mgr.PreferredPermission())
+	}
+	saved := st.Get()
+	if saved.LLM.Model != "DeepSeek-V4-Pro" || saved.PermissionMode != string(approval.ModeFull) {
+		t.Fatalf("落盘应分开记住：llm=%+v mode=%q", saved.LLM, saved.PermissionMode)
 	}
 }
 
