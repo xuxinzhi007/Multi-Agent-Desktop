@@ -64,8 +64,12 @@ func TestVerifyEnvironmentStopsImmediately(t *testing.T) {
 	}
 	for _, tc := range cases {
 		var calls atomic.Int32
+		_, reason := tool.HostStop(tc.out)
+		if !strings.Contains(reason, tc.reason) {
+			t.Fatalf("%q 没有被 HostStop 认出来：%q", tc.out, reason)
+		}
 		reg := tool.NewRegistry()
-		reg.Register(&textVerify{n: &calls, text: tc.out})
+		reg.Register(&textVerify{n: &calls, text: tc.out, stop: reason})
 		m := &scriptedModel{turns: []llm.Turn{{Calls: []tool.Call{verifyCall()}}}}
 		r, _ := newRunner(m, reg)
 		st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
@@ -81,6 +85,7 @@ func TestVerifyEnvironmentStopsImmediately(t *testing.T) {
 type textVerify struct {
 	n    *atomic.Int32
 	text string
+	stop string
 }
 
 func (f *textVerify) Name() string        { return "verify" }
@@ -91,7 +96,7 @@ func (f *textVerify) Schema() json.RawMessage {
 }
 func (f *textVerify) Execute(context.Context, json.RawMessage) tool.Result {
 	f.n.Add(1)
-	return tool.Result{Status: tool.StatusError, Content: f.text}
+	return tool.Result{Status: tool.StatusError, Content: f.text, Meta: tool.Meta{HostStop: f.stop}}
 }
 
 // 失败事实要写回上下文：模型下一轮必须能看见"它红了"，而不是靠系统提示自觉。

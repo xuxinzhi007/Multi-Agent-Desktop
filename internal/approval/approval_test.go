@@ -461,6 +461,15 @@ func TestUnknownModeFallsBackToAuto(t *testing.T) {
 	if ParseMode("FULL") != ModeFull || ParseMode("plan") != ModePlan || ParseMode("readonly") != ModeReadOnly {
 		t.Fatal("ParseMode 应分别保留 full、plan、readonly")
 	}
+	if _, ok := Lookup("nope"); ok {
+		t.Fatal("不认识的名字不能进名册")
+	}
+	if _, ok := Lookup(""); ok {
+		t.Fatal("空串不是一档")
+	}
+	if ParseMode("") != ModeAuto || ParseMode("nope") != ModeAuto {
+		t.Fatal("读取时空和脏值才回落 auto")
+	}
 }
 
 // approveRemember 入队一张卡，按「允许并记住」决定，返回这张卡（带根标识）。

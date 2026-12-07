@@ -1917,15 +1917,13 @@ func (m *cliModel) cmdMode(arg string) string {
 		cur := m.currentPermissionMode()
 		return fmt.Sprintf("当前审批模式：%s。%s（可选 ask / auto / full / readonly / plan）", cur, permissionModeNotice(cur))
 	}
-	switch arg {
-	case "ask", "auto", "readonly", "full", "plan":
-		next := approval.ParseMode(arg)
-		m.applyPermissionMode(next)
-		m.showPermissionModeNotice(next)
-		return permissionModeNotice(next)
-	default:
+	next, ok := approval.Lookup(arg)
+	if !ok {
 		return "未知审批模式：" + arg + "（可选 ask / auto / full / readonly / plan）"
 	}
+	m.applyPermissionMode(next)
+	m.showPermissionModeNotice(next)
+	return permissionModeNotice(next)
 }
 
 func (m *cliModel) cmdCopy(arg string) string {

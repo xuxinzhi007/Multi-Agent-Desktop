@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/proc"
 )
 
@@ -52,26 +53,25 @@ var doubaoCommand = func(ctx context.Context, bin string, args ...string) *exec.
 	return exec.CommandContext(ctx, bin, args...)
 }
 
-// DoubaoPermissionMode 把本产品的权限档映射到豆包 CLI 的 --permission-mode。
-//
-// 豆包 CLI 只认 ask_always / ask_risky / always_allow。只读和计划没有对应档，
-// 工具又跑在 CLI 进程里，提示词拦不住写操作，所以这两种直接拒绝启动。
-//   - ask、未设置 → ask_always
-//   - auto → ask_risky
-//   - full → always_allow
-//   - readonly / plan → 错误
+// DoubaoPermissionMode 把本产品已经认定的权限档映射到豆包 CLI 的 --permission-mode。
+// 档位只认 approval.Lookup。空串按产品默认档 auto。豆包没有的档拒绝启动，不改写成别的档。
 func DoubaoPermissionMode(mode string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "full":
+	m, ok := approval.Lookup(mode)
+	if !ok {
+		if strings.TrimSpace(mode) != "" {
+			return "", fmt.Errorf("豆包 CLI 不认识权限档 %q", mode)
+		}
+		m = approval.ModeAuto
+	}
+	switch m {
+	case approval.ModeFull:
 		return "always_allow", nil
-	case "auto":
+	case approval.ModeAuto:
 		return "ask_risky", nil
-	case "ask", "":
+	case approval.ModeAsk:
 		return "ask_always", nil
-	case "readonly", "plan":
-		return "", fmt.Errorf("豆包 CLI 没有 %s 档，不能改成询问后继续跑", strings.ToLower(strings.TrimSpace(mode)))
 	default:
-		return "", fmt.Errorf("豆包 CLI 不认识权限档 %q", mode)
+		return "", fmt.Errorf("豆包 CLI 没有 %s 档，不能改成询问后继续跑", m)
 	}
 }
 

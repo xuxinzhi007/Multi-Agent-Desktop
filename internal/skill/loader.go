@@ -1,50 +1,7 @@
 package skill
 
-import (
-	"fmt"
-	"os"
-	"path/filepath"
-	"regexp"
-	"strings"
-)
-
-// ReadSkill 读取技能正文。找不到时返回错误。
-func ReadSkill(name string) (string, error) {
-	// 过滤非法字符：只允许字母/数字/连字符/下划线
-	name = regexp.MustCompile(`[^a-zA-Z0-9_-]`).ReplaceAllString(name, "_")
-	// 1. 用户级技能 (~/.mad/skill/)
-	userPath := filepath.Join(os.Getenv("HOME"), ".mad", "skill", name+".md")
-	if content, ok := loadFile(userPath); ok {
-		return content, nil
-	}
-
-	// 2. 项目级技能 (./skill/)
-	projectPath := filepath.Join("skill", name+".md")
-	if content, ok := loadFile(projectPath); ok {
-		return content, nil
-	}
-
-	// 3. 系统级技能 (内置兜底)
-	if content, ok := loadBuiltin(name); ok {
-		return content, nil
-	}
-
-	return "", fmt.Errorf("没有叫 %s 的技能", name)
-}
-
-// loadFile 安全加载文件（路径校验+脱敏）
-func loadFile(path string) (string, bool) {
-
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return "", false
-	}
-
-	// 敏感信息脱敏
-	return sanitize(string(content)), true
-}
-
-// loadBuiltin 加载系统内置技能
+// loadBuiltin 是没有技能文件时的兜底正文。发现和读取都走 DiscoverSkills / ReadDiscoveredSkill，
+// 再由那边调用这里。不要另开一套目录去读技能。
 func loadBuiltin(name string) (string, bool) {
 	switch name {
 	case "business-analysis":
@@ -63,9 +20,4 @@ func loadBuiltin(name string) (string, bool) {
 		return "# parallel-triage\n\n排查 bug / 改代码前的调研阶段如何并行提速：并发只读工具、delegate 切块、矛盾测试用 git log -S 裁定时间线。凡是要读多个文件或多路追溯时先看这个。", true
 	}
 	return "", false
-}
-
-// sanitize 敏感信息脱敏
-func sanitize(content string) string {
-	return strings.ReplaceAll(content, os.Getenv("GITLAB_TOKEN"), "[REDACTED]")
 }

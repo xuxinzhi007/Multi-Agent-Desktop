@@ -90,7 +90,7 @@ func TestBashNamesHostAccessDenied(t *testing.T) {
 	if res.Status != tool.StatusOK {
 		t.Fatalf("status = %q", res.Status)
 	}
-	if !strings.Contains(res.Content, "exit code 1") || !strings.Contains(res.Content, "读不了工作目录") {
+	if !strings.Contains(res.Content, "exit code 1") || !strings.Contains(res.Content, "读不了工作区") {
 		t.Fatalf("应点明是进程被拒绝，而不是命令写错：%q", res.Content)
 	}
 }

@@ -87,12 +87,8 @@ func (s *API) feishuSetMode(agentID, mode string) (bool, string) {
 	if s.mgr == nil || s.mgr.Approvals() == nil {
 		return false, ""
 	}
-	mode = strings.ToLower(strings.TrimSpace(mode))
-	var next approval.Mode
-	switch mode {
-	case "ask", "auto", "readonly", "full", "plan":
-		next = approval.ParseMode(mode)
-	default:
+	next, ok := approval.Lookup(mode)
+	if !ok {
 		return false, ""
 	}
 	s.mgr.SetPermissionMode(agentID, string(next))

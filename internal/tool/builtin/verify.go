@@ -461,6 +461,9 @@ func (v *Verify) Execute(ctx context.Context, raw json.RawMessage) tool.Result {
 	default:
 		res.Status = tool.StatusError
 	}
+	if _, reason := tool.HostStop(res.Content); reason != "" {
+		res.Meta.HostStop = reason
+	}
 	res.Meta.ExitCode = overallCode
 	res.Meta.DurationMS = rep.DurationMS
 	res.Meta.Path = strings.Join(verifyCommands(rep.Commands), " | ")
@@ -558,7 +561,7 @@ func (v *Verify) runStep(ctx context.Context, step verifyStep, timeout time.Dura
 	if runErr != nil {
 		ee, ok := runErr.(*exec.ExitError)
 		if !ok {
-			if st, line := verifyEnvironmentStatus(out + "\n" + runErr.Error()); st != "" {
+			if st, line := tool.HostStop(out + "\n" + runErr.Error()); st != "" {
 				vc.Status = st
 				vc.ErrorLines = []string{line}
 				vc.RawTail = tailOutput(out, verifyRawTailBytes)
@@ -577,7 +580,7 @@ func (v *Verify) runStep(ctx context.Context, step verifyStep, timeout time.Dura
 		return vc
 	}
 
-	if st, line := verifyEnvironmentStatus(out + "\n" + runErrString(runErr)); st != "" {
+	if st, line := tool.HostStop(out + "\n" + runErrString(runErr)); st != "" {
 		vc.Status = st
 		vc.ErrorLines = []string{line}
 		vc.RawTail = tailOutput(out, verifyRawTailBytes)
@@ -590,25 +593,6 @@ func (v *Verify) runStep(ctx context.Context, step verifyStep, timeout time.Dura
 	// 不该逼模型去修无关代码；基线绿而现在红的测试要点名是本次引入。
 	v.attributeFailure(ctx, step, &vc, out, timeout)
 	return vc
-}
-
-func hostAccessDenied(s string) bool {
-	return strings.Contains(s, "operation not permitted")
-}
-
-// verifyEnvironmentStatus 把读不了目录、磁盘满、命令不存在收成停机原因。
-// 这类失败再跑一次也不会变成编译错误。
-func verifyEnvironmentStatus(s string) (status, line string) {
-	switch {
-	case hostAccessDenied(s):
-		return "blocked", "当前进程读不了工作区（operation not permitted）"
-	case strings.Contains(s, "no space left on device") || strings.Contains(s, "ENOSPC"):
-		return "environment", "磁盘满了，检查没有跑完"
-	case strings.Contains(s, "executable file not found") || strings.Contains(s, "command not found"):
-		return "environment", "检查要用的命令不存在"
-	default:
-		return "", ""
-	}
 }
 
 func runErrString(err error) string {

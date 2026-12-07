@@ -335,7 +335,7 @@ func toAgentView(a *agent.Agent) AgentView {
 		Messages:       s.Messages,
 		QueueLen:       s.QueueLen,
 		Backend:        s.Backend,
-		Runtime:        viewRuntime(s.Runtime),
+		Runtime:        agent.DisplayRuntime(s.Runtime),
 		ACP:            s.ACP.Copy(),
 		RuntimeState:   s.RuntimeState(),
 		RuntimeError:   s.RuntimeError(),
@@ -355,19 +355,6 @@ func toAgentView(a *agent.Agent) AgentView {
 		SeesImages:     seesModel(s.LLMCfg),
 		Proposal:       s.Proposal,
 		CtxCovered:     s.Compacted(),
-	}
-}
-
-// viewRuntime 把落盘的运行时交给前端。空和旧的 loop 是 native。
-// 不认识的值原样返回，不显示成原生。
-func viewRuntime(r string) string {
-	switch strings.TrimSpace(r) {
-	case "", agent.RuntimeNative, "loop":
-		return agent.RuntimeNative
-	case agent.RuntimeACP:
-		return agent.RuntimeACP
-	default:
-		return strings.TrimSpace(r)
 	}
 }
 
@@ -418,7 +405,7 @@ func agentViewFromMap(m map[string]any) AgentView {
 	}
 	v.BlockedReason, _ = m["blockedReason"].(string)
 	if s, ok := m["runtime"].(string); ok {
-		v.Runtime = viewRuntime(s)
+		v.Runtime = agent.DisplayRuntime(s)
 	} else {
 		v.Runtime = agent.RuntimeNative
 	}
@@ -1085,7 +1072,7 @@ func agentViewFromConfig(c wire.AgentConfigEvent) AgentView {
 		CreatedAt:      c.CreatedAt,
 		QueueLen:       c.QueueLen,
 		Backend:        c.Backend,
-		Runtime:        viewRuntime(c.Runtime),
+		Runtime:        agent.DisplayRuntime(c.Runtime),
 		ACP:            c.ACP.Copy(),
 		RuntimeState:   c.RuntimeState,
 		RuntimeError:   c.RuntimeError,

@@ -19,7 +19,7 @@ import (
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/approval"
 	gwhost "multi-agent-desktop/internal/gateway/host"
-	"multi-agent-desktop/internal/loop"
+	"multi-agent-desktop/internal/tool"
 )
 
 var cliIO atomic.Pointer[headlessIO]
@@ -819,7 +819,7 @@ func (h *headlessIO) reportVerifyOutcome() {
 	if !failed {
 		return
 	}
-	if reason, stop := loop.EnvironmentStop(detail); stop {
+	if _, reason := tool.HostStop(detail); reason != "" {
 		fmt.Fprintf(h.errOut, "⚠ %s\n", reason)
 		if detail != "" {
 			fmt.Fprintf(h.errOut, "   %s\n", detail)

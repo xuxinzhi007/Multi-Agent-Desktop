@@ -32,15 +32,15 @@ export type RuntimeBadge = {
   configured: boolean
 }
 
-/** 空值、native、旧的 loop 是原生；acp 是外部进程。其他值不当成这两档里的任何一档。 */
+/** 只认服务端 CanonicalRuntime 收过的 native / acp。空字符串是字段还没到。旧的 loop 不在这里再收一次。 */
 export function knownRuntime(runtime?: string): RuntimeKind | '' {
   const rt = runtime?.trim() ?? ''
   if (rt === 'acp') return 'acp'
-  if (rt === '' || rt === 'native' || rt === 'loop') return 'native'
+  if (rt === '' || rt === 'native') return 'native'
   return ''
 }
 
-/** 会话徽章文案。空值和旧的 loop 按 native。其他未识别的值原样显示，不写成原生。 */
+/** 会话徽章文案。不认识的值原样显示，不写成原生。 */
 export function runtimeBadge(agent: { runtime?: string; acp?: ACPConfig }): RuntimeBadge {
   const rt = agent.runtime?.trim() ?? ''
   if (rt === 'acp') {
@@ -49,7 +49,7 @@ export function runtimeBadge(agent: { runtime?: string; acp?: ACPConfig }): Runt
     const name = agent.acp?.name?.trim() || acpBasename(cmd)
     return { label: `ACP · ${name}`, configured: true }
   }
-  if (rt === '' || rt === 'native' || rt === 'loop') {
+  if (rt === '' || rt === 'native') {
     return { label: '原生', configured: true }
   }
   return { label: rt, configured: false }

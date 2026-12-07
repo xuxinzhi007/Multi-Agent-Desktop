@@ -593,6 +593,7 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 		verifyFailed := false
 		verifyOK := false
 		verifyDetail := ""
+		hostStop := ""
 		for i, c := range turn.Calls {
 			if !outcomes[i].invoked {
 				// 取消前未派发：与改动前逐条 break 一致，不回填消息、不计预算。
@@ -630,6 +631,9 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 					if verifyDetail == "" {
 						verifyDetail = res.Content
 					}
+					if hostStop == "" {
+						hostStop = res.Meta.HostStop
+					}
 				}
 			}
 		}
@@ -639,9 +643,9 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 		// 把失败摘要串成一条消息，它下一轮就无法假装没看见。
 		switch {
 		case verifyFailed:
-			if reason, stop := EnvironmentStop(verifyDetail); stop {
+			if hostStop != "" {
 				st.Phase = PhaseFailed
-				st.StopReason = reason
+				st.StopReason = hostStop
 				r.emit(Event{Kind: "failed", Phase: st.Phase, Iter: st.Iteration, Reason: st.StopReason})
 				r.checkpoint(runCtx, st)
 				return st
@@ -697,20 +701,6 @@ const maxVerifyFails = 3
 
 // maxTruncRetries 是输出截断的连续重试上限（对齐 pi：截断不硬失败，引导拆小重试）。
 const maxTruncRetries = 3
-
-// EnvironmentStop 识别检查没跑起来的环境原因。再试也不会变成编译通过。
-func EnvironmentStop(detail string) (string, bool) {
-	switch {
-	case strings.Contains(detail, "operation not permitted") || strings.Contains(detail, "读不了工作区"):
-		return "当前进程读不了工作区（operation not permitted），检查没有跑起来。这不是这次改动的编译失败。", true
-	case strings.Contains(detail, "no space left on device") || strings.Contains(detail, "ENOSPC") || strings.Contains(detail, "磁盘满"):
-		return "磁盘满了，检查没有跑完。这不是这次改动的编译失败。", true
-	case strings.Contains(detail, "executable file not found") || strings.Contains(detail, "command not found") || strings.Contains(detail, "命令不存在"):
-		return "检查要用的命令不存在。这不是这次改动的编译失败。", true
-	default:
-		return "", false
-	}
-}
 
 // verifyNudge 把失败事实压成一条给模型看的系统消息。
 func verifyNudge(detail string, n int) string {

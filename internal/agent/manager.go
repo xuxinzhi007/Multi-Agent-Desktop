@@ -1406,6 +1406,14 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 		m.goSave()
 	}
 
+	// 不认识的运行时不按 native 跑。空和旧的 loop 已在 CanonicalRuntime 里收成 native。
+	if _, known := CanonicalRuntime(a.Runtime); !known {
+		cancel()
+		m.finish(a, StatusError, fmt.Sprintf("不认识的运行时 %q，只能是 native 或 acp", strings.TrimSpace(a.Runtime)))
+		m.goSave()
+		return
+	}
+
 	// 空 backend 和旧的 claude / codex 都进 loop。mock 仍走内置假回复。
 	backend := canonicalBackend(a.Backend)
 	if backend != a.Backend {
@@ -1802,7 +1810,7 @@ func (a *Agent) Snapshot() *Agent {
 		HistoryRev:     a.HistoryRev,
 		QueueLen:       a.QueueLen,
 		Backend:        a.Backend,
-		Runtime:        normalizeRuntime(a.Runtime),
+		Runtime:        DisplayRuntime(a.Runtime),
 		ACP:            a.ACP.Copy(),
 		WorkDir:        a.WorkDir,
 		runtimeState:   a.runtimeState,
@@ -1855,7 +1863,7 @@ func (a *Agent) viewMap() wire.AgentConfigEvent {
 		Messages:       append([]llm.Message(nil), a.Messages...),
 		QueueLen:       a.QueueLen,
 		Backend:        a.Backend,
-		Runtime:        normalizeRuntime(a.Runtime),
+		Runtime:        DisplayRuntime(a.Runtime),
 		ACP:            a.ACP.Copy(),
 		RuntimeState:   a.runtimeState,
 		RuntimeError:   a.runtimeError,
@@ -1974,11 +1982,11 @@ func clipBio(s string) string {
 // 审批中心的状态是运行期的，会话上的这一份才是重启后能恢复的依据。
 // 已经在的子会话跟着改。新建的协助若停在默认档，会继续弹主会话已经放开的审批。
 func (m *Manager) SetPermissionMode(id, mode string) {
-	mode = strings.TrimSpace(mode)
-	if mode == "" {
+	parsed, ok := approval.Lookup(mode)
+	if !ok {
 		return
 	}
-	mode = string(approval.ParseMode(mode))
+	mode = string(parsed)
 	if !m.writePermission(id, mode) {
 		return
 	}
@@ -2020,11 +2028,14 @@ func (m *Manager) writePermission(id, mode string) bool {
 	if !ok {
 		return false
 	}
+	parsed, ok := approval.Lookup(mode)
+	if !ok {
+		return false
+	}
 	a.mu.Lock()
-	a.PermissionMode = mode
+	a.PermissionMode = string(parsed)
 	a.mu.Unlock()
 	if c := m.Approvals(); c != nil {
-		parsed := approval.ParseMode(mode)
 		c.SetMode(id, parsed)
 		c.ResolvePendingForMode(id, parsed)
 	}

@@ -90,23 +90,32 @@ const (
 	ModePlan     Mode = "plan"
 )
 
-// ParseMode 把界面传来的字符串收成一档。
-// 空值与不认识的值回落 auto。plan 和 readonly 各自保留。full 保持独立。
-func ParseMode(s string) Mode {
+// Lookup 是权限档的唯一名册。五档各自独立，不把某一档收成另一档。
+// 空串和不认识的名字 ok=false，调用方不得改写成别的档再落盘。
+func Lookup(s string) (Mode, bool) {
 	switch Mode(strings.ToLower(strings.TrimSpace(s))) {
 	case ModeAsk:
-		return ModeAsk
-	case ModeReadOnly:
-		return ModeReadOnly
-	case ModePlan:
-		return ModePlan
-	case ModeFull:
-		return ModeFull
+		return ModeAsk, true
 	case ModeAuto:
-		return ModeAuto
+		return ModeAuto, true
+	case ModeFull:
+		return ModeFull, true
+	case ModeReadOnly:
+		return ModeReadOnly, true
+	case ModePlan:
+		return ModePlan, true
 	default:
-		return ModeAuto
+		return "", false
 	}
+}
+
+// ParseMode 只用于读取已经落盘的值。空和脏值按默认档 auto。
+// 用户新传入的字符串走 Lookup，不走这里。
+func ParseMode(s string) Mode {
+	if m, ok := Lookup(s); ok {
+		return m
+	}
+	return ModeAuto
 }
 
 // CycleModes 是 Shift+Tab 的顺序：ask → auto → full → readonly → plan，再回到 ask。
@@ -280,8 +289,12 @@ func (c *Center) SetMode(agentID string, m Mode) {
 	if c == nil || agentID == "" {
 		return
 	}
+	parsed, ok := Lookup(string(m))
+	if !ok {
+		return
+	}
 	c.mu.Lock()
-	c.modes[agentID] = ParseMode(string(m))
+	c.modes[agentID] = parsed
 	c.mu.Unlock()
 }
 

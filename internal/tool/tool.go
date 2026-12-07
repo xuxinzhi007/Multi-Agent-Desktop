@@ -55,6 +55,9 @@ type Meta struct {
 	// （派出去的子任务替它改了）。循环据此在收尾前要求 verify，
 	// 和直接调用写文件工具同一个待遇。
 	WroteCode bool `json:"wroteCode,omitempty"`
+	// HostStop 非空表示这次失败是环境没跑起来，循环应停，不要再试。
+	// 原因只由 HostStop 写入，调用方不要另写一套关键词。
+	HostStop string `json:"hostStop,omitempty"`
 }
 
 // Preview 是执行前能给用户看的说明。

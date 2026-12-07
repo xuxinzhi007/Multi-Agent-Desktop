@@ -470,12 +470,10 @@ func applyCLIPermission(mgr *agent.Manager, id, want string) error {
 	if want == "" || mgr == nil || id == "" {
 		return nil
 	}
-	switch strings.ToLower(want) {
-	case "ask", "auto", "readonly", "full", "plan":
-	default:
+	m, ok := approval.Lookup(want)
+	if !ok {
 		return fmt.Errorf("未知权限档 %q（可选：ask / auto / full / readonly / plan）", want)
 	}
-	m := approval.ParseMode(want)
 	mgr.SetPermissionMode(id, string(m))
 	rememberUserPermission(string(m))
 	return nil

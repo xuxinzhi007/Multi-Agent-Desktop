@@ -194,7 +194,7 @@ var _ = json.Marshal
 func TestDoubaoPermissionModeMapping(t *testing.T) {
 	cases := map[string]string{
 		"ask":  "ask_always",
-		"":     "ask_always",
+		"":     "ask_risky",
 		"auto": "ask_risky",
 		"full": "always_allow",
 		"FULL": "always_allow",

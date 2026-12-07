@@ -20,26 +20,36 @@ const (
 	RuntimeACP    = "acp"
 )
 
-// normalizeRuntime 把落盘/界面传来的运行时字符串收成合法值。
-// 返回空串表示非法（API 层据此报错）。
-func normalizeRuntime(raw string) string {
+// CanonicalRuntime 是运行时的唯一判定。空串和旧的 loop 是 native。
+// 不认识的值 known=false，不得当成 native 去跑。
+func CanonicalRuntime(raw string) (kind string, known bool) {
 	switch strings.TrimSpace(raw) {
-	case "", "native", "loop":
-		return RuntimeNative
-	case "acp":
-		return RuntimeACP
+	case "", RuntimeNative, "loop":
+		return RuntimeNative, true
+	case RuntimeACP:
+		return RuntimeACP, true
+	default:
+		return "", false
 	}
-	return ""
 }
 
-// EffectiveRuntime 返回这个会话当前生效的运行时，恒为 native 或 acp。
+// DisplayRuntime 给界面和落盘。认识的收成 native 或 acp，不认识的保留原文。
+func DisplayRuntime(raw string) string {
+	if kind, known := CanonicalRuntime(raw); known {
+		return kind
+	}
+	return strings.TrimSpace(raw)
+}
+
+// EffectiveRuntime 返回这个会话当前生效的运行时。不认识时返回空串。
 func (a *Agent) EffectiveRuntime() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if normalizeRuntime(a.Runtime) == RuntimeACP {
-		return RuntimeACP
+	kind, known := CanonicalRuntime(a.Runtime)
+	if !known {
+		return ""
 	}
-	return RuntimeNative
+	return kind
 }
 
 // SetRuntime 设置会话运行时与 ACP 启动配置。
@@ -49,12 +59,12 @@ func (m *Manager) SetRuntime(id, runtime string, acp *ACPConfig) error {
 	if !ok {
 		return fmt.Errorf("agent %s not found", id)
 	}
-	norm := normalizeRuntime(runtime)
-	if norm == "" {
+	kind, known := CanonicalRuntime(runtime)
+	if !known {
 		return fmt.Errorf("运行时只能是 native 或 acp")
 	}
 	a.mu.Lock()
-	a.Runtime = norm
+	a.Runtime = kind
 	if acp != nil {
 		cp := *acp
 		cp.Args = cleanEnvList(cp.Args)

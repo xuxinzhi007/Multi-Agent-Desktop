@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 
 	"multi-agent-desktop/internal/approval"
 	"multi-agent-desktop/internal/audit"
@@ -105,7 +106,10 @@ func (s *API) SetAgentPermission(agentID, mode string) (string, error) {
 	if c == nil {
 		return "", fmt.Errorf("这个部署没有装审批中心")
 	}
-	m := approval.ParseMode(mode)
+	m, ok := approval.Lookup(mode)
+	if !ok {
+		return "", fmt.Errorf("未知权限档 %q（可选：ask / auto / full / readonly / plan）", strings.TrimSpace(mode))
+	}
 	c.SetMode(agentID, m)
 	s.mgr.SetPermissionMode(agentID, string(m))
 	rememberUserPermission(string(m))
