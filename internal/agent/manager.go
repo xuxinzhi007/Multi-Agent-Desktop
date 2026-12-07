@@ -580,12 +580,10 @@ func (m *Manager) createWith(id, name, role, parentID string, inheritLLM bool) *
 		queue:     make(chan PromptRequest, 32),
 		done:      make(chan struct{}),
 	}
-	// 新会话直接继承当前选中的模型，不留在「没选模型」的空档。
-	// 空档下 EffectiveLLM 返回零值配置，会话跑不起来，用户还得手动再选一次。
-	// 只在用户显式新建时继承；程序内部建的子会话由调用方自己定（见 delegate / create_agent）。
+	// 用户新建的会话带上当前默认模型。没把某一档记成当前时，用已保存连接里第一个能用的。
+	// 子会话不走这里，由调用方自己定。
 	if inheritLLM {
-		if cfg := m.llmCfg; cfg.Provider != "" {
-			cfg = llm.ApplyDefaults(cfg)
+		if cfg, ok := m.defaultModelLocked(); ok {
 			a.LLMCfg = &cfg
 			if cfg.Provider == llm.DoubaoCLIProvider {
 				a.Backend = "doubao"

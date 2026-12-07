@@ -23,15 +23,18 @@ export interface AgentDiag {
   lastError?: string;
 }
 
-/** AgentLoopEvent 是循环的一次结局（done / failed）。 */
 export interface AgentLoopEvent {
   id: string;
   kind: string;
-  iter: number;
+  iter?: number;
   reason?: string;
+  promptTokens?: number;
+  cachedReadTokens?: number;
+  ctxUsed?: number;
+  ctxLimit?: number;
+  ctxBudget?: string;
 }
 
-/** AgentReasoningEvent 是思考模式这一轮的推理文本。 */
 export interface AgentReasoningEvent {
   id: string;
   reasoning: string;
@@ -61,40 +64,20 @@ export interface AgentState {
   busy: string;
 }
 
-/**
- * AgentCompactEvent 是一轮当中窗口快满时，循环自己压了一次上下文。
- * 这是一次真实的模型调用（花钱、耗时），而且会把前缀重写、
- * 后面的缓存命中注定失效，所以界面上必须能看到，不能只发生在后台。
- */
-export interface AgentCompactEvent {
-  id: string;
-  /** start | done | failed */
-  phase: string;
-  text?: string;
-  summary?: string;
-}
-
-/**
- * AgentStoppedEvent 记录「为什么停」。用户按停止和预算用尽是两回事，
- * 界面要能说清是哪一种，否则用户不知道为什么没跑完。
- */
 export interface AgentStoppedEvent {
   id: string;
   reason: string;
-  iter: number;
-  used: number;
+  iter?: number;
+  used?: number;
 }
 
-/** AgentToolEvent 是一次 loop 内工具调用的开始或结束。 */
 export interface AgentToolEvent {
   id: string;
   callId?: string;
   tool: string;
-  /** start | end */
   phase: string;
   status?: string;
   content?: string;
-  /** DurationMS / Path / Diff 只有 end 阶段有：CLI 用它显示耗时与改动。 */
   durationMs?: number;
   path?: string;
   diff?: string;
@@ -158,7 +141,6 @@ export interface AgentView {
   ctxCovered?: number;
 }
 
-/** ApprovalDone 是一张审批卡已经有结果。 */
 export interface ApprovalDone {
   id: string;
   allow: boolean;
@@ -167,7 +149,6 @@ export interface ApprovalDone {
   reason?: string;
 }
 
-/** ApprovalView 是一张等待用户决定的写操作卡片。 */
 export interface ApprovalView {
   id: string;
   agentId: string;
@@ -177,13 +158,9 @@ export interface ApprovalView {
   detail: string;
   diff?: string;
   createdAt: number;
-  /** Root 是这次调用命中的工作区根；「以后都允许」按 工具 + 这个根 记忆。 */
   root?: string;
-  /** Sig 是 bash 的命令族签名；文件工具为空。 */
   sig?: string;
-  /** Why 说明为什么现在要问（当前权限档 + 这次为什么不能自动放行）。 */
   why?: string;
-  /** RootAgentID / RootAgentName 是申请方所属的根会话；子会话申请时与 AgentID 不同。 */
   rootAgentId?: string;
   rootAgentName?: string;
   parentId?: string;
@@ -239,6 +216,13 @@ export interface ChannelMessage {
   deliveries?: Delivery[];
 }
 
+export interface CompactEvent {
+  id: string;
+  phase: string;
+  text?: string;
+  summary?: string;
+}
+
 export interface Config {
   provider: string;
   baseUrl: string;
@@ -253,6 +237,8 @@ export interface Config {
 export interface CreateAgentRequest {
   name: string;
   role: string;
+  /** Persona 是写进系统提示的职责指令；空则回落 Role。 */
+  persona?: string;
 }
 
 export interface Delivery {
@@ -261,7 +247,6 @@ export interface Delivery {
   reason?: string;
 }
 
-/** DeltaEvent 是流式输出片段。 */
 export interface DeltaEvent {
   id: string;
   delta: string;
@@ -304,7 +289,6 @@ export interface Entry {
   workDir?: string;
 }
 
-/** ErrorEvent 是错误。 */
 export interface ErrorEvent {
   id: string;
   error: string;
@@ -390,7 +374,6 @@ export interface File {
   findings: Finding[];
 }
 
-/** FileIntentEvent 是一次写操作的意图（审批已通过、尚未落盘）。 */
 export interface FileIntentEvent {
   agentId: string;
   agentName: string;
@@ -476,6 +459,7 @@ export interface HistoryMessage {
   timestamp?: number;
   reasoning?: string;
   viewIndex: number;
+  rev?: number;
 }
 
 export interface ImageFile {
@@ -573,14 +557,13 @@ export interface Message {
   reasoning?: string;
 }
 
-/** MessageEvent 是一条完整消息。 */
 export interface MessageEvent {
   id: string;
   message: Message;
   tokensIn?: number;
   tokensOut?: number;
-  /** Aside 表示这是主任务还在跑时对旁问的单独回答，不能当成这一轮已经结束。 */
   aside?: boolean;
+  partial?: boolean;
 }
 
 /**
@@ -821,15 +804,12 @@ export interface SkillView {
   updatedAt: number;
 }
 
-/** StatusEvent 是 agent 状态变化。 */
 export interface StatusEvent {
   id: string;
   status: string;
-  /** Busy 非空时，这个会话正在该群里回答。 */
   busy?: string;
 }
 
-/** SteerEvent 是用户在一轮还在跑时插话后立刻可见的回应：停下、接管或旁边先答一句。 */
 export interface SteerEvent {
   id: string;
   intent: string;
@@ -867,7 +847,6 @@ export interface ToolCall {
   input: unknown;
 }
 
-/** ToolStartEvent 是工具调用开始。 */
 export interface ToolStartEvent {
   id: string;
   agentId: string;
@@ -917,7 +896,7 @@ export const API = {
   agentMessagesBefore(id: string, before: number, limit: number): Promise<HistoryMessage[]> {
     return call("API.AgentMessagesBefore", id, before, limit);
   },
-  /** AgentPermission 返回这个会话的权限模式：ask / auto / full / readonly / plan。 */
+  /** AgentPermission 返回这个会话的权限模式：ask / auto / full / readonly。 */
   agentPermission(agentID: string): Promise<string> {
     return call("API.AgentPermission", agentID);
   },
@@ -968,11 +947,15 @@ export const API = {
   clearAgentLLM(agentId: string): Promise<AgentView> {
     return call("API.ClearAgentLLM", agentId);
   },
-  /** CreateAgent 新建一个 agent。 */
+  /**
+   * CreateAgent 新建一个 agent。名字必须唯一：重复会直接报错，
+   * 否则防串话规则（"list_agents 里名字和你相同的才是你"）悬空，
+   * 同名会话谁也说不清自己是谁。
+   */
   createAgent(req: CreateAgentRequest): Promise<AgentView> {
     return call("API.CreateAgent", req);
   },
-  /** CreateCLIAgent 新建一个 CLI backend 的 agent。 */
+  /** CreateCLIAgent 新建一个 CLI backend 的 agent。同样要求名字唯一。 */
   createCLIAgent(name: string, role: string, backend: string): Promise<AgentView> {
     return call("API.CreateCLIAgent", name, role, backend);
   },
@@ -1372,10 +1355,10 @@ export const API = {
    * SetAgentPermission 改这个会话的权限模式。
    *
    * 	ask      谨慎模式：每次写操作都问
-   * 	auto     默认档：工作区根内的文件编辑自动放行；bash 与其他写操作仍走审批
-   * 	full     全部放开：写文件和命令都不再询问（危险）；不是 auto
+   * 	auto     默认档：工作区根内的文件编辑直接执行；命令仍走审批
+   * 	full     全部放开：写文件和命令都不再询问。不是 auto。工作目录边界和危险命令拦截仍然有效
    * 	readonly 只读，写操作直接拒绝
-   * 	plan     计划模式：可阅读并给出计划，写文件与会改环境的命令直接拒绝
+   * 	plan     计划：只读命令可以执行，写文件和会改环境的命令直接拒绝
    *
    * 工作目录是工具层的硬边界，任何一档都放不开它；
    * shellguard 对危险命令的拦截也不受模式影响。
@@ -1385,7 +1368,10 @@ export const API = {
   setAgentPermission(agentID: string, mode: string): Promise<string> {
     return call("API.SetAgentPermission", agentID, mode);
   },
-  /** SetAgentProfile 改给人看的名字和简介，立刻保存并显示。 */
+  /**
+   * SetAgentProfile 改给人看的名字和简介，立刻保存并显示。
+   * 改名同样要求唯一：与 create_agent 工具、set_profile 工具同一道门。
+   */
   setAgentProfile(id: string, name: string, role: string): Promise<AgentView> {
     return call("API.SetAgentProfile", id, name, role);
   },
@@ -1523,8 +1509,11 @@ export const events = {
   /** 知识库事件。 */
   knowledgeChanged: event<Note>("knowledge.changed"),
   knowledgeDeleted: event<string>("knowledge.deleted"),
-  /** 上下文自动压缩的进度（start / done / failed）。 */
-  agentCompact: event<AgentCompactEvent>("agent.compact"),
+  /**
+   * 上下文自动压缩的进度（start / done / failed）。这吓不只是一次模型调用，
+   * 它真金白银花钱、还会把更早的对话换掉，界面上必须能看到。
+   */
+  agentCompact: event<CompactEvent>("agent.compact"),
   /**
    * 写操作审批：卡片出现、卡片结束。后端还会用 ListApprovals 补状态，
    * 保证界面刷新/重开后不会漏掉正在等的那一张。

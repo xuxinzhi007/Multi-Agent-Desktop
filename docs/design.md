@@ -593,6 +593,8 @@ CLI 的 attach 模式（`cli_attach.go`）订阅执行端的 `GET /api/events`�
 
 CLI 状态栏（`cli_tui_status.go`）最左边显示 `⚠ 执行端断开·重连中`，放在最前面是为了不被 `fitWidth` 截掉。
 
+桌面窗口在执行端已经占着 `127.0.0.1:8780` 时只设 `desktopRemote`，跳过 `SetStore`，也不订阅 `/api/events`，也不把 `mygo` 调用转到 `/api/rpc`。终端的 `adoptRemoteSessions` 不会在窗口上跑。结果是执行端里有会话，窗口侧栏是空的。这条还没修，记录在 `docs/troubleshooting/known-issues.md` 第 27 条。窗口不该再开一份会话库；会话类调用走已有的 RPC，置顶、保活留在本进程。
+
 ---
 
 ## 6. 交互体验设计

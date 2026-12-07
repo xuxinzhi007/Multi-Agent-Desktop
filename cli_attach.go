@@ -404,16 +404,15 @@ func (r *remoteRuntime) streamOnce(ctx context.Context, fn func(event string, da
 					replayed := uint64(anyToInt(mp["replayed"]))
 					switch {
 					case last < since:
-						// 序号比我还小：执行端重启过（或换了库），补发天然对不上。
+						// 序号比我还小：执行端重启过。事件号对不上，正文以执行端记录为准。
 						resynced = true
 						if last > seen {
 							seen = last
 						}
-						fn("runtime.resync", map[string]any{"reason": "执行端重启过，事件号从头开始了"})
+						fn("runtime.resync", map[string]any{"reason": "执行端重启过，已按那边的记录重新显示"})
 					case last-since > replayed:
 						resynced = true
-						fn("runtime.resync", map[string]any{"reason": fmt.Sprintf(
-							"断线期间漏了 %d 条，只补回 %d 条", last-since, replayed)})
+						fn("runtime.resync", map[string]any{"reason": "事件流有一段没接上，已按执行端的记录重新显示"})
 					}
 				}
 			}
@@ -600,10 +599,8 @@ func (m *cliModel) pullRemoteTranscript(id string) (int, error) {
 
 // resyncFromExecutor 拿执行端上的记录重建当前会话的显示。
 //
-// 事件流有补发缓冲，但缓冲会満（256 条），执行端重启还会把序号归零——
-// 这两种情况下漏掉的那一段永远补不回来了。而丢掉的是对话本身，屏幕上
-// 看着一点异常也没有，只是少了几轮。所以一旦发现缺口就整体对账：
-// 本地快照、cells、工具列表全按执行端上的真相重建。
+// 事件流的补发缓冲会满，执行端重启还会把序号归零。这两件事都不等于对话丢了：
+// 对话在执行端。对不上就按执行端的记录重画当前会话。
 //
 // 还没发出去的那几条（queued）执行端上没有，重建会抹掉，得先拎出来。
 func (m *cliModel) resyncFromExecutor(reason string) {

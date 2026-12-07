@@ -134,6 +134,38 @@ function messageIdentity(m: IndexedMessage): string {
   return `${m.role}\0${m.timestamp ?? 0}\0${m.content}`
 }
 
+/**
+ * 用执行端上的最新一页盖住本地尾部。
+ * 更早翻出来的页留着。还没写进执行端的用户消息也留着。
+ */
+export function mergeLatestMessages<T extends IndexedMessage>(current: readonly T[], latest: readonly T[]): T[] {
+  if (latest.length === 0) return [...current]
+  const pageStart = oldestViewIndex(latest)
+  const older = pageStart === undefined
+    ? []
+    : current.filter((m) => {
+        const i = viewIndexOf(m)
+        return i !== undefined && i < pageStart
+      })
+  const seen = new Set<string>()
+  const out: T[] = []
+  for (const m of [...older, ...latest]) {
+    const key = messageIdentity(m)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(m)
+  }
+  for (const m of current) {
+    if (viewIndexOf(m) !== undefined || m.role !== 'user') continue
+    if (latest.some((x) => x.role === 'user' && x.content === m.content)) continue
+    const key = messageIdentity(m)
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(m)
+  }
+  return out
+}
+
 /** 把更早的一页接到前面。同一下标或同一条正文只留一份。 */
 export function mergeOlderMessages<T extends IndexedMessage>(older: readonly T[], current: readonly T[]): T[] {
   const seen = new Set(current.map(messageIdentity))

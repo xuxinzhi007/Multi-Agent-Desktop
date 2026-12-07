@@ -1981,9 +1981,7 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		m.execDown = false
 		m.pushSystem("执行端回来了，接着说。")
 	case "runtime.resync":
-		// 重连时发现的缺口补不回来了：补发缓冲只有 256 条，执行端重启还会把
-		// 事件号归零。丢的是对话本身，而屏幕上看不出任何异常，只是少了几轮。
-		// 所以发现缺口就拿执行端上的记录重建当前会话。
+		// 事件号对不上时，不靠缓冲把缺的那截猜回来，直接读执行端上的会话。
 		reason := payloadMap(msg.data)
 		why, _ := reason["reason"].(string)
 		if why == "" {

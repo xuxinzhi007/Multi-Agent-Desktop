@@ -94,6 +94,48 @@ func (m *Manager) LLMConfig() llm.Config {
 	return m.llmCfg
 }
 
+// DefaultModel 是新建会话和还没选模型的会话要用的那一档。
+// 先用当前记下的，没有再用已保存连接里第一个带模型名的。密钥不放进这份结果。
+func (m *Manager) DefaultModel() (llm.Config, bool) {
+	if m == nil {
+		return llm.Config{}, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.defaultModelLocked()
+}
+
+func (m *Manager) defaultModelLocked() (llm.Config, bool) {
+	if cfg, ok := usableModel(m.llmCfg); ok {
+		return cfg, true
+	}
+	for _, p := range m.providers {
+		if cfg, ok := usableModel(p); ok {
+			return cfg, true
+		}
+	}
+	return llm.Config{}, false
+}
+
+func usableModel(cfg llm.Config) (llm.Config, bool) {
+	if cfg.Provider == "" {
+		return llm.Config{}, false
+	}
+	if _, dropped := llm.DroppedProvider(cfg.Provider); dropped {
+		return llm.Config{}, false
+	}
+	hadModel := cfg.Model != ""
+	cfg = llm.ApplyDefaults(cfg)
+	if cfg.Model == "" {
+		return llm.Config{}, false
+	}
+	if !hadModel && cfg.Provider != llm.DoubaoCLIProvider {
+		return llm.Config{}, false
+	}
+	cfg.APIKey = ""
+	return cfg, true
+}
+
 // LLMConfigFor 返回这个会话自己的模型。没有该会话，或它还没选模型，就返回空配置。
 func (m *Manager) LLMConfigFor(id string) llm.Config {
 	a, ok := m.Get(id)

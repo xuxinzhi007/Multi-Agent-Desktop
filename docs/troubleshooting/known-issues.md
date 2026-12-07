@@ -25,6 +25,7 @@
 | 23 | 桌面已处理完的审批，网页还挂着；点下去报「审批已失效或已完成」 | 对账（连上/聚焦/失效即收卡） |
 | 24 | 并行会话静默覆盖同一个文件（锚点唯一 ≠ 文件未变） | Go test（`filestate_test.go`） |
 | 25 | 活干完了界面还显示「执行中」（事件流丢一条 idle 就永久卡住） | Go test + 前端对账 |
+| 27 | 执行端已有会话，后开的桌面窗口是空的 | 未修 |
 
 ---
 
@@ -567,3 +568,11 @@
 **判断**：不是本次改动引入，是既有测试对并发密度敏感。这两个 fleet 测试各自建 3–4 个 agent、走 mock LLM 的排队通道，整包并行时 mock 响应被拉长，超过测试内的 60s ctx 后就永久等下去（`beginAsk` 的等待边没有 ctx 兜底）。
 
 **规避**：本地整包回归用 `go test ./internal/agent/ -skip 'TestFleet(ConnectivityMatrix|ThreeHopRelay)'`，改这两个测试时单独 `-run` 跑。真要修，得给 `askAgentTool` 的等待加 ctx 取消（现在只有 `ctx` 传给 Execute，等待边本身不看 ctx），属独立任务，不在上下文预算这期做。
+
+## 27. 执行端已有会话，后开的桌面窗口是空的
+
+- **现象**（2026-12-07）：用户看到终端和网页开着，桌面窗口没有会话数据。当晚对着正在跑的进程核对，不是只看代码。执行端 pid 12300 听在 `127.0.0.1:8780`，`/api/status` 为 `agents: 20`，并且打开着 `sessions.db`。桌面窗口 pid 11720 没有打开 `sessions.db`。它到 8780 有一条连接，和每秒探活留着的连接对得上，不能据此说界面已经在读会话。屏幕录制权限没开，窗口里的像素没有截到。日志里有一句「这个窗口只作界面」。Chrome 同时连着 5173 和 8780。
+- **根因**：`main.go` 在网关已占用时把 `desktopRemote` 设为真，随后跳过 `mgr.SetStore`，也不 `listenGateway`。`ListAgents` 仍读本进程的空 `Manager`。终端在 `headless.go` 里调用 `adoptRemoteSessions`，发消息走 `remoteRuntime.Prompt`，事件走 `GET /api/events`。这三步没有接到桌面的 `mygo.Bind`。`watchExecutor` 只在执行端消失后重新拉起进程。
+- **为什么没被及早发现**：桌面单独启动时自己就是执行端，名单从 `sessions.db` 来，这条路径是绿的。测试没有「8780 已被占用，再开窗口」这一支。`adoptRemoteSessions` 的测试覆盖的是终端。
+- **解决方案**：尚未改。窗口不另开一份会话库。会话、消息、审批、模型、频道、飞书转到已有的 `POST /api/rpc`，事件从 `GET /api/events` 进 `emitToWindow`。置顶和保活留在本进程。不要只调用 `AdoptRemote`：它不起 worker，本地 `Prompt` 会进没人消费的队列；`ListAgents` 也不带消息正文。
+- **预防措施与护栏**：修的时候补一条测试：网关已在听，桌面进程的 `ListAgents` 返回执行端上的会话，而不是空切片。窗口本地的 `Manager` 不调用 `SetStore`。

@@ -308,6 +308,11 @@ func TestSystemPromptSeparatesConcurrencyFromDelegation(t *testing.T) {
 	if !strings.Contains(static, "不得靠自己推断") {
 		t.Fatalf("系统提示应当禁止对工具行为做推断：\n%s", static)
 	}
+	for _, want := range []string{"第一批就读那几处", "不要再把同一种现象的其他文件逐个打开", "指出要改的位置后结束"} {
+		if !strings.Contains(static, want) {
+			t.Fatalf("系统提示缺 %q：\n%s", want, static)
+		}
+	}
 }
 
 // 回传清单按文件累计：同一个文件改两次只列一行，合并 diff 按文件拆开统计。

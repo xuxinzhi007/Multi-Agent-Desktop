@@ -616,6 +616,16 @@ func TestCreateWithBackendInheritsSelectedModel(t *testing.T) {
 	}
 }
 
+func TestCreateWithBackendUsesSavedProviderWhenGlobalEmpty(t *testing.T) {
+	m := NewManager(llm.Config{}, func(string, any) {})
+	m.SetProviders([]llm.Config{{Provider: "qoder", Model: "DeepSeek-V4-Flash"}})
+	a := m.CreateWithBackend("", "新会话", "通用", "loop")
+	got := a.EffectiveLLM(m)
+	if got.Provider != "qoder" || got.Model != "DeepSeek-V4-Flash" {
+		t.Fatalf("该用已保存的模型，拿到 %+v", got)
+	}
+}
+
 func TestCreateWithBackendWithoutGlobalModelStaysEmpty(t *testing.T) {
 	m := NewManager(llm.Config{}, func(string, any) {})
 	a := m.CreateWithBackend("", "新会话", "通用", "loop")

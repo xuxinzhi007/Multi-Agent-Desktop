@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/mcp"
 )
 
 // 飞书回合提示是渠道开关派生内容，归动态段；静态段不许带渠道提示。
@@ -175,6 +176,32 @@ func TestSystemPromptDynamicContentStaysInDynamic(t *testing.T) {
 
 // 拼接顺序：静态段在前、动态段在后；动态段内容接在静态段之后。
 // 历史消息在系统消息之后的顺序是 loop.Runner.context() 的既有行为，未改动。
+func TestEmptyWorkDirSaysSo(t *testing.T) {
+	got := loopSystemPromptDynamic("", nil, false)
+	if strings.Contains(got, "工作目录：") {
+		t.Fatalf("没文件夹不该编一个目录：%s", got)
+	}
+	if !strings.Contains(got, "还没有文件夹") || !strings.Contains(got, "可以直接对话") {
+		t.Fatalf("没文件夹应说明还能对话：%s", got)
+	}
+}
+
+func TestPrepareNativeLoopWithoutFolder(t *testing.T) {
+	m := NewManager(llm.Config{Provider: "qoder", Model: "Auto"}, func(string, any) {})
+	m.SetMCP(mcp.NewManager())
+	a := m.CreateWithBackend("", "聊", "助手", "loop")
+	b, fail := prepareNativeLoop(m, a, context.Background(), turnInput{Text: "你好"})
+	if fail != "" {
+		t.Fatal(fail)
+	}
+	if b == nil || b.workDir != "" {
+		t.Fatalf("没文件夹的一轮不该带目录：%+v", b)
+	}
+	if b.exec == nil {
+		t.Fatal("没文件夹也要能开始这一轮")
+	}
+}
+
 func TestSystemPromptSegmentOrder(t *testing.T) {
 	static := loopSystemPromptStatic(identity{Name: "后端", ID: "a1"})
 	dynamic := loopSystemPromptDynamic(t.TempDir(), nil, false)

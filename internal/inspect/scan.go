@@ -310,21 +310,113 @@ func checkGoFile(rel string, src []byte) []note {
 	if err != nil || bytes.Equal(formatted, src) {
 		return nil
 	}
-	return []note{{cat: "Go", insp: "gofmt", sev: "weak", msg: "gofmt 会改这个文件", path: rel, line: 1}}
+	line := firstDiffLine(src, formatted)
+	return []note{{
+		cat: "Go", insp: "gofmt", sev: "weak",
+		msg: "gofmt 会改这个文件，第一处不同在第 " + itoa(line) + " 行", path: rel, line: line,
+	}}
+}
+
+// firstDiffLine 逐行比对两份源码，返回第一处不同的行号（从 1 开始）。
+// 只差在行数上时，返回多出来的那一行。
+func firstDiffLine(got, want []byte) int {
+	a := bytes.Split(got, []byte("\n"))
+	b := bytes.Split(want, []byte("\n"))
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if !bytes.Equal(a[i], b[i]) {
+			return i + 1
+		}
+	}
+	return n + 1
 }
 
 func checkJSON(rel string, src []byte) *note {
+	body := src
+	if allowsJSONComments(rel) {
+		body = stripJSONComments(src)
+	}
 	var v any
-	err := json.Unmarshal(src, &v)
+	err := json.Unmarshal(body, &v)
 	if err == nil {
 		return nil
 	}
 	line := 1
 	var se *json.SyntaxError
 	if errors.As(err, &se) && se.Offset > 0 {
-		line = 1 + bytes.Count(src[:se.Offset], []byte("\n"))
+		line = 1 + bytes.Count(body[:se.Offset], []byte("\n"))
 	}
 	return &note{cat: "JSON 和 JSON5", insp: "语法", sev: "syntax", msg: err.Error(), path: rel, line: line}
+}
+
+// allowsJSONComments 只放宽 TypeScript 那一系自己的配置文件。
+// tsconfig.json / tsconfig.app.json 这类文件按官方 schema 就允许注释，
+// 拿严格 JSON 去解会把本来合法的文件报成语法错误。
+func allowsJSONComments(rel string) bool {
+	base := rel
+	if i := strings.LastIndex(base, "/"); i >= 0 {
+		base = base[i+1:]
+	}
+	if !strings.HasSuffix(base, ".json") {
+		return false
+	}
+	name := strings.TrimSuffix(base, ".json")
+	return name == "tsconfig" || name == "jsconfig" || strings.HasPrefix(name, "tsconfig.")
+}
+
+// stripJSONComments 把 // 和 /* */ 注释改成空格，换行保留，
+// 这样字节偏移和行号仍然对得上原文件，报错行不会跑偏。
+func stripJSONComments(src []byte) []byte {
+	out := append([]byte(nil), src...)
+	inStr, esc := false, false
+	for i := 0; i < len(out); {
+		c := out[i]
+		if inStr {
+			switch {
+			case esc:
+				esc = false
+			case c == '\\':
+				esc = true
+			case c == '"':
+				inStr = false
+			}
+			i++
+			continue
+		}
+		if c == '"' {
+			inStr = true
+			i++
+			continue
+		}
+		if c == '/' && i+1 < len(out) && out[i+1] == '/' {
+			for i < len(out) && out[i] != '\n' {
+				out[i] = ' '
+				i++
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(out) && out[i+1] == '*' {
+			out[i], out[i+1] = ' ', ' '
+			i += 2
+			for i < len(out) {
+				if out[i] == '*' && i+1 < len(out) && out[i+1] == '/' {
+					out[i], out[i+1] = ' ', ' '
+					i += 2
+					break
+				}
+				if out[i] != '\n' {
+					out[i] = ' '
+				}
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	return out
 }
 
 var (
@@ -417,6 +509,9 @@ var secretRes = []*regexp.Regexp{
 }
 
 func checkSecret(rel string, src []byte) *note {
+	if isFixturePath(rel) {
+		return nil
+	}
 	s := string(src)
 	for _, re := range secretRes {
 		if loc := re.FindStringIndex(s); loc != nil {
@@ -427,6 +522,20 @@ func checkSecret(rel string, src []byte) *note {
 		}
 	}
 	return nil
+}
+
+// isFixturePath 认测试夹具：_test.go 和 testdata/ 里的文件。
+// 那里的密钥字串是拿来测扫描器的，报出来只会盖掉真问题；
+// 代价是粘贴进测试文件的真密钥也不会被这里看到，那种靠人工评审和仓库级扫描器援。
+func isFixturePath(rel string) bool {
+	base := rel
+	if i := strings.LastIndex(rel, "/"); i >= 0 {
+		base = rel[i+1:]
+	}
+	if strings.HasSuffix(base, "_test.go") {
+		return true
+	}
+	return rel == "testdata" || strings.HasPrefix(rel, "testdata/") || strings.Contains(rel, "/testdata/")
 }
 
 func lineOf(body, frag string) int {

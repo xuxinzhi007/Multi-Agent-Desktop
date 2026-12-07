@@ -17,7 +17,7 @@ import {
 } from '../mygo'
 import { toastInfo } from '../components/Toast'
 import { linkParents } from './agent-tree'
-import { bodyOf, historyRevOf, mergeOlderMessages, oldestViewIndex, sortAgentMessages, sortChannelMessages } from './message'
+import { bodyOf, historyRevOf, mergeLatestMessages, mergeOlderMessages, oldestViewIndex, sortAgentMessages, sortChannelMessages } from './message'
 import type { ToolCall } from '../components/Inspector'
 
 export type LLMConfig = Config
@@ -315,17 +315,42 @@ export function useBackend() {
         })),
       )
 
-    // 多端对账：桌面端处理掉一张卡时，网页端靠 `tool.approval.done` 收卡；
-    // 但 SSE 断线/重连期间的事件没有补发（服务端不做缓冲，也没有 Last-Event-ID），
-    // 于是网页会一直显示一张已失效的卡，点下去报「审批已失效或已完成」。
-    //
-    // 三条对账路径，成本都很低、都不做定时轮询：
-    //   1) 网关每次连上（含重连）发 `gateway.connected` → 全量覆盖；
-    //   2) 窗口重新获得焦点 / 从后台切回可见 → 全量覆盖（跨端操作后的主路径）；
-    //   3) 决定失败且原因是「已失效」→ 单张收卡（见 decideApproval）。
+    // 事件流只负责正在发生的事。断线、退出某个界面、执行端重启，
+    // 缓冲里那几百条接不上是正常的。会话正文在执行端，重连后读那一页。
+    const pullOpen = () => {
+      const id = openedRef.current
+      if (!id) return
+      const ticket = ++pageGen.current
+      API.agentMessages(id, PAGE)
+        .then((messages) => {
+          if (!alive || pageGen.current !== ticket || openedRef.current !== id) return
+          const list = messages ?? []
+          setState((s) => {
+            if (s.opened !== id) return s
+            const cur = s.agents.find((a) => a.id === id)
+            const rev = list.length > 0 ? historyRevOf(list[0]) : s.historyRev[id] ?? 0
+            const sameRev = s.historyRev[id] === undefined || s.historyRev[id] === rev
+            const next = sortAgentMessages(sameRev ? mergeLatestMessages(cur?.messages ?? [], list) : list)
+            const start = oldestViewIndex(next)
+            return {
+              ...s,
+              hasOlder: { ...s.hasOlder, [id]: typeof start === 'number' && start > 0 },
+              historyRev: { ...s.historyRev, [id]: rev },
+              agents: s.agents.map((a) =>
+                a.id === id ? { ...a, messages: next, last: lastFrom(next) || a.last } : a,
+              ),
+            }
+          })
+        })
+        .catch(() => {})
+    }
+
+    // 多端对账：另一边处理掉一张卡时，这边靠事件收卡。
+    // 事件没送到时，连上、回到窗口，都按执行端的现状盖一次。
     const resync = () => {
       pullApprovals()
       pullAgents()
+      pullOpen()
     }
 
     // 状态对账：事件是主路径，但断线窗口里丢一条 idle，界面就永久停在「执行中」——
