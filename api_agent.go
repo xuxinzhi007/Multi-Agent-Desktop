@@ -218,7 +218,7 @@ func (s *API) CreateSupervisor(req SupervisorRequest) (AgentView, error) {
 		}
 	}
 	view := toAgentView(a)
-	AgentConfig.Emit(s.win, catalogView(view))
+	s.mgr.EmitConfig(a.ID)
 
 	if err := s.mgr.Prompt(context.Background(), agent.PromptRequest{AgentID: a.ID, Text: goal}); err != nil {
 		return view, err
@@ -301,9 +301,8 @@ func (s *API) SetAgentWorktree(agentId string, on bool) (AgentView, error) {
 	if !ok {
 		return AgentView{}, fmt.Errorf("agent %s not found", agentId)
 	}
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, catalogView(v))
-	return v, nil
+	s.mgr.EmitConfig(agentId)
+	return toAgentView(a), nil
 }
 
 func (s *API) agentViewOf(agentId string) (AgentView, error) {
@@ -311,9 +310,8 @@ func (s *API) agentViewOf(agentId string) (AgentView, error) {
 	if !ok {
 		return AgentView{}, fmt.Errorf("agent %s not found", agentId)
 	}
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, catalogView(v))
-	return v, nil
+	s.mgr.EmitConfig(agentId)
+	return toAgentView(a), nil
 }
 
 // MergeAgentWorktree 把这个会话的隔离工作树合回主仓当前分支。
@@ -399,9 +397,8 @@ func (s *API) SetAgentRuntime(req AgentRuntimeRequest) (AgentView, error) {
 	if !ok {
 		return AgentView{}, fmt.Errorf("agent %s not found", req.AgentID)
 	}
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, catalogView(v))
-	return v, nil
+	s.mgr.EmitConfig(req.AgentID)
+	return toAgentView(a), nil
 }
 
 // cleanArgList 去掉空白项。环境变量在这里不拆 KEY=VALUE，原样交给子进程。
@@ -425,9 +422,8 @@ func (s *API) SetAgentLLM(agentId string, cfg LLMConfig) (AgentView, error) {
 	if !ok {
 		return AgentView{}, fmt.Errorf("agent %s not found", agentId)
 	}
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, catalogView(v))
-	return v, nil
+	s.mgr.EmitConfig(agentId)
+	return toAgentView(a), nil
 }
 
 // ClearAgentLLM 清掉这个会话自己的模型。清掉之后它没有模型，直到再次选择。
@@ -439,9 +435,8 @@ func (s *API) ClearAgentLLM(agentId string) (AgentView, error) {
 	if !ok {
 		return AgentView{}, fmt.Errorf("agent %s not found", agentId)
 	}
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, catalogView(v))
-	return v, nil
+	s.mgr.EmitConfig(agentId)
+	return toAgentView(a), nil
 }
 
 // GetAgentConfig 返回这个会话自己选的模型。地址和 Key 来自该厂商已保存的连接。
@@ -463,9 +458,8 @@ func (s *API) SetAgentExtraDirs(agentID string, dirs []string) (AgentView, error
 	if !ok {
 		return AgentView{}, fmt.Errorf("agent %s not found", agentID)
 	}
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, catalogView(v))
-	return v, nil
+	s.mgr.EmitConfig(agentID)
+	return toAgentView(a), nil
 }
 
 // AgentState 是「只要状态、不要消息」的轻量快照。

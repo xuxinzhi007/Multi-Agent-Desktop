@@ -21,7 +21,7 @@ func (s *API) UpsertNote(n KnowledgeNote) (KnowledgeNote, error) {
 	if err != nil {
 		return KnowledgeNote{}, err
 	}
-	KnowledgeChanged.Emit(s.win, saved)
+	s.publish("knowledge.changed", saved)
 	return saved, nil
 }
 
@@ -44,7 +44,7 @@ func (s *API) DeleteNote(id string) bool {
 	}
 	ok := s.kb.Delete(id)
 	if ok {
-		KnowledgeDeleted.Emit(s.win, id)
+		s.publish("knowledge.deleted", id)
 	}
 	return ok
 }
@@ -104,10 +104,9 @@ func (s *API) AttachNoteToAgent(noteId, agentId string) (AgentView, error) {
 		return AgentView{}, err
 	}
 
+	s.mgr.EmitConfig(agentId)
 	a, _ := s.mgr.Get(agentId)
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, catalogView(v))
-	return v, nil
+	return toAgentView(a), nil
 }
 
 // DetachNoteFromAgent 从 agent 移除知识笔记。
@@ -118,10 +117,9 @@ func (s *API) DetachNoteFromAgent(noteId, agentId string) (AgentView, error) {
 	if err := s.mgr.DetachNote(agentId, noteId); err != nil {
 		return AgentView{}, err
 	}
+	s.mgr.EmitConfig(agentId)
 	a, _ := s.mgr.Get(agentId)
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, catalogView(v))
-	return v, nil
+	return toAgentView(a), nil
 }
 
 // GetAgentKnowledge 返回 agent 附加的知识笔记 ID 列表。

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -322,6 +323,37 @@ func TestAPISessionConfig(t *testing.T) {
 	}
 	if _, err := s.SetAgentLLM("NOPE", cfg); err == nil {
 		t.Error("SetAgentLLM(\"NOPE\") = nil error, want error")
+	}
+}
+
+// 网页连的执行端没有窗口。这些操作必须把事件送到总线上，不能在 Emit(nil) 上崩掉。
+func TestNilWindowStillPublishes(t *testing.T) {
+	var got []string
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "m"}, func(ev string, _ any) {
+		got = append(got, ev)
+	})
+	t.Cleanup(func() {
+		for _, a := range mgr.List() {
+			mgr.Stop(a.ID)
+			mgr.Delete(a.ID)
+		}
+		mgr.WaitSaves()
+		mgr.CloseStore()
+	})
+	s := &API{mgr: mgr, channels: channel.NewManager()}
+	a, err := s.CreateAgent(CreateAgentRequest{Name: "网页", Role: "r"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetAgentWorkDir(a.ID, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	s.SetLLMConfig(LLMConfig{Provider: "mock", Model: "m2"})
+	s.CreateChannel("房间", nil, "discuss")
+	for _, ev := range []string{"agent.config", "llm.config", "channel.created"} {
+		if !slices.Contains(got, ev) {
+			t.Errorf("nil window dropped %s, got %v", ev, got)
+		}
 	}
 }
 

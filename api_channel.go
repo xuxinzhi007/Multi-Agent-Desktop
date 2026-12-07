@@ -16,7 +16,7 @@ import (
 // CreateChannel 新建频道。policy 为空时由 channel 包回落 discuss。
 func (s *API) CreateChannel(name string, members []string, policy string) channel.Channel {
 	ch := s.channels.Create("", name, members, channel.TurnPolicy(policy))
-	ChannelCreated.Emit(s.win, ch)
+	s.publish("channel.created", ch)
 	return ch
 }
 
@@ -27,7 +27,7 @@ func (s *API) SetChannelSpeaker(channelId, agentId string) (channel.Channel, err
 	if err != nil {
 		return channel.Channel{}, err
 	}
-	ChannelCreated.Emit(s.win, ch)
+	s.publish("channel.created", ch)
 	return ch, nil
 }
 
@@ -41,7 +41,7 @@ func (s *API) DeleteChannel(id string) bool {
 	if s.channels == nil || !s.channels.Delete(id) {
 		return false
 	}
-	ChannelDeleted.Emit(s.win, id)
+	s.publish("channel.deleted", id)
 	return true
 }
 
@@ -73,7 +73,7 @@ func (s *API) postChannel(ctx context.Context, channelId, fromId, fromName, text
 	}
 
 	// 2. 推消息到前端。
-	emitChannelMessage(msg, s.win)
+	s.publish("channel.message", msg)
 
 	// 3. 取频道快照
 	ch, ok := s.channels.Get(channelId)
@@ -162,7 +162,7 @@ func (s *API) postChannel(ctx context.Context, channelId, fromId, fromName, text
 		log.Printf("set deliveries: %v", err)
 	} else {
 		// 重发同一 ID 的事件；前端按 ID 去重并覆盖旧记录
-		emitChannelMessage(msg, s.win)
+		s.publish("channel.message", msg)
 	}
 
 	if len(errs) > 0 {
@@ -189,7 +189,7 @@ func (s *API) InviteToChannel(channelId, agentId, byId string) (channel.Channel,
 		return channel.Channel{}, err
 	}
 	s.noteMemberChange(ch, fmt.Sprintf("%s 邀请 %s 加入", s.actorName(byId), target.Snapshot().Name))
-	ChannelCreated.Emit(s.win, ch)
+	s.publish("channel.created", ch)
 	return ch, nil
 }
 
@@ -207,7 +207,7 @@ func (s *API) KickFromChannel(channelId, agentId, byId string) (channel.Channel,
 		return channel.Channel{}, err
 	}
 	s.noteMemberChange(ch, fmt.Sprintf("%s 把 %s 移出", s.actorName(byId), name))
-	ChannelCreated.Emit(s.win, ch)
+	s.publish("channel.created", ch)
 	return ch, nil
 }
 
@@ -229,7 +229,7 @@ func (s *API) noteMemberChange(ch channel.Channel, text string) {
 		log.Printf("channel member note: %v", err)
 		return
 	}
-	emitChannelMessage(msg, s.win)
+	s.publish("channel.message", msg)
 }
 
 // Channels 实现 agent.ChannelRoster：给 agent 工具看有哪些群。

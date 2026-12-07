@@ -136,6 +136,12 @@ function shellAgent<T extends Agent>(a: T): T {
   return { ...a, last: a.last || lastFrom(a.messages) }
 }
 
+// 执行端配置事件带的是 llmCfg。页面读的是 llm，这里补上，模型芯片才跟着变。
+function configView(a: Agent & { llmCfg?: Agent['llm'] | null }): Agent {
+  if (a.llm || !('llmCfg' in a)) return a
+  return { ...a, llm: a.llmCfg ?? undefined }
+}
+
 export function useBackend() {
   const [state, setState] = useState<State>(EMPTY)
   const stateRef = useRef(state)
@@ -852,7 +858,8 @@ export function useBackend() {
     sub(events.workdir, ({ dir }) => setState((s) => ({ ...s, workDir: dir })))
 
     // 会话级配置变更：整体替换该 agent
-    sub(events.agentConfig, (a) =>
+    sub(events.agentConfig, (raw) => {
+      const a = configView(raw as Agent & { llmCfg?: Agent['llm'] | null })
       setState((s) => ({
         ...s,
         agents: s.agents.map((x) => {
@@ -861,8 +868,8 @@ export function useBackend() {
           if (s.opened === a.id) return { ...x, ...a, parentId, messages: x.messages, last: a.last || x.last }
           return shellAgent({ ...x, ...a, parentId, messages: x.messages })
         }),
-      })),
-    )
+      }))
+    })
 
     // 频道
     sub(events.channelDeleted, (id) =>
@@ -1085,11 +1092,25 @@ export function useBackend() {
             throw e
           })
       }
-      case 'agent.clearLLM':
-        return API.clearAgentLLM((data as { id: string }).id).catch((e) => {
-          console.error('clearAgentLLM failed', e)
-          return null
-        })
+      case 'agent.clearLLM': {
+        const id = (data as { id: string }).id
+        return API.clearAgentLLM(id)
+          .then((view) => {
+            if (view?.id) {
+              setState((s) => ({
+                ...s,
+                agents: s.agents.map((x) =>
+                  x.id === view.id ? { ...x, ...view, messages: x.messages } : x,
+                ),
+              }))
+            }
+            return view
+          })
+          .catch((e) => {
+            toastError(e instanceof Error ? e.message : '模型没有清掉')
+            throw e
+          })
+      }
       case 'agent.llm': {
         const { id, cfg } = data as { id: string; cfg: Config }
         return API.setAgentLLM(id, cfg)
@@ -1110,8 +1131,8 @@ export function useBackend() {
             return view
           })
           .catch((e) => {
-            console.error('setAgentLLM failed', e)
-            return null
+            toastError(e instanceof Error ? e.message : '模型没有换上')
+            throw e
           })
       }
       case 'channel.create': {
@@ -1121,8 +1142,8 @@ export function useBackend() {
       case 'channel.speaker': {
         const { channelId, agentId } = data as { channelId: string; agentId: string }
         return API.setChannelSpeaker(channelId, agentId).catch((e) => {
-          console.error('setChannelSpeaker failed', e)
-          return null
+          toastError(e instanceof Error ? e.message : '发言人没有换上')
+          throw e
         })
       }
       case 'channel.delete':

@@ -74,18 +74,18 @@ func (s *API) RunShell(ctx context.Context, req ShellRequest) {
 			delete(s.shellBusy, key)
 			s.shellMu.Unlock()
 		}()
-		ShellStart.Emit(s.win, ShellEvent{AgentID: req.AgentID, Command: req.Command})
+		s.publish("shell.start", ShellEvent{AgentID: req.AgentID, Command: req.Command})
 		res := s.runner.RunInStream(ctx, dir, req.Command, func(chunk string) {
 			if chunk == "" {
 				return
 			}
-			ShellOutput.Emit(s.win, ShellOutputEvent{
+			s.publish("shell.output", ShellOutputEvent{
 				AgentID: req.AgentID,
 				Command: req.Command,
 				Chunk:   chunk,
 			})
 		})
-		ShellResult_.Emit(s.win, ShellResultEvent{
+		s.publish("shell.result", ShellResultEvent{
 			AgentID: req.AgentID,
 			Command: req.Command,
 			Result:  res,
@@ -113,7 +113,7 @@ func (s *API) SetWorkDir(dir string) string {
 			log.Printf("persist workdir: %v", err)
 		}
 	}
-	WorkDirEvt.Emit(s.win, WorkDirEvent{Dir: dir})
+	s.publish("workdir", WorkDirEvent{Dir: dir})
 	return dir
 }
 

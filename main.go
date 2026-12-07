@@ -1616,6 +1616,42 @@ func emitToWindow(win *mygo.Window, mgr *agent.Manager, chMgr *channel.Manager, 
 			if n, ok := noteFromEvent(data); ok {
 				KnowledgeChanged.Emit(win, n)
 			}
+		case "knowledge.deleted":
+			if id, ok := data.(string); ok {
+				KnowledgeDeleted.Emit(win, id)
+			}
+		case "shell.start":
+			if v, ok := data.(ShellEvent); ok {
+				ShellStart.Emit(win, v)
+			}
+		case "shell.output":
+			if v, ok := data.(ShellOutputEvent); ok {
+				ShellOutput.Emit(win, v)
+			}
+		case "shell.result":
+			if v, ok := data.(ShellResultEvent); ok {
+				ShellResult_.Emit(win, v)
+			}
+		case "llm.config":
+			if v, ok := data.(LLMConfig); ok {
+				LLMConfigEvt.Emit(win, v)
+			}
+		case "workdir":
+			if v, ok := data.(WorkDirEvent); ok {
+				WorkDirEvt.Emit(win, v)
+			}
+		case "channel.created":
+			if v, ok := data.(channel.Channel); ok {
+				ChannelCreated.Emit(win, v)
+			}
+		case "channel.deleted":
+			if id, ok := data.(string); ok {
+				ChannelDeleted.Emit(win, id)
+			}
+		case "channel.message":
+			if v, ok := data.(channel.Message); ok {
+				ChannelMessage.Emit(win, v)
+			}
 		case "agent.compact":
 			// 负载已经是 wire.CompactEvent（runtime_backend 发的）。但跨进程
 			// 路径上可能还是 map，统一经 PayloadMap 转一道再解，和
@@ -1647,6 +1683,15 @@ func emitToWindow(win *mygo.Window, mgr *agent.Manager, chMgr *channel.Manager, 
 			}
 		}
 	}
+}
+
+// publish 把事件交给会话总线。执行端没有窗口，直接 Emit(nil) 会崩，
+// 网页也就收不到这次操作的结果。总线再分给窗口和网页。
+func (s *API) publish(event string, data any) {
+	if s == nil || s.mgr == nil {
+		return
+	}
+	s.mgr.Emit(event, data)
 }
 
 // planRunner 把计划任务接到现有会话队列；只入队 Prompt，不伪造回复，也不自动批准工具。

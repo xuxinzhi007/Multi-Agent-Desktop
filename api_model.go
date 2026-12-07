@@ -38,7 +38,7 @@ func (s *API) SetLLMConfig(cfg LLMConfig) LLMConfig {
 		s.rememberProvider(cfg)
 	}
 	pub := llm.Redacted(cfg)
-	LLMConfigEvt.Emit(s.win, pub)
+	s.publish("llm.config", pub)
 	return pub
 }
 
@@ -208,13 +208,13 @@ func (s *API) SaveProvider(ctx context.Context, cfg LLMConfig) (ProviderEndpoint
 		if s.settings != nil {
 			_ = s.settings.SetLLM(base)
 		}
-		LLMConfigEvt.Emit(s.win, llm.Redacted(base))
+		s.publish("llm.config", llm.Redacted(base))
 	} else if base.Provider == "" || base.Provider == "mock" {
 		s.mgr.SetLLMConfig(cfg)
 		if s.settings != nil {
 			_ = s.settings.SetLLM(cfg)
 		}
-		LLMConfigEvt.Emit(s.win, llm.Redacted(cfg))
+		s.publish("llm.config", llm.Redacted(cfg))
 	}
 	s.mgr.ApplyProviderCreds(cfg.Provider, cfg.APIKey, cfg.BaseURL)
 	ep := s.endpointFor(ctx, cfg.Provider, cfg, true)
@@ -244,7 +244,7 @@ func (s *API) LoginQoder(ctx context.Context) (ProviderEndpoint, error) {
 		if s.settings != nil {
 			_ = s.settings.SetLLM(next)
 		}
-		LLMConfigEvt.Emit(s.win, llm.Redacted(next))
+		s.publish("llm.config", llm.Redacted(next))
 	}
 	s.mgr.ApplyProviderCreds("qoder", cfg.APIKey, cfg.BaseURL)
 	return s.endpointFor(ctx, "qoder", cfg, true), nil
