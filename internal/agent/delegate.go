@@ -314,10 +314,6 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 			"子会话上限 %d 个，已有 %d 个在忙，装不下 %d 个子任务。合并到 %d 个以内，或改用 ask_agent 找现有会话。",
 			maxChildAgents, busy, len(tasks), max(maxChildAgents-busy, 0))}
 	}
-	if opts.baseDir == "" {
-		return spawnReport{}, spawnError{"这个会话还没有文件夹"}
-	}
-
 	budget := delegateTimeout
 	if opts.budgetMS > 0 {
 		budget = min(time.Duration(opts.budgetMS)*time.Millisecond, delegateTimeout)
@@ -329,6 +325,16 @@ func runSpawnReport(ctx context.Context, m *Manager, opts spawnOpts) (spawnRepor
 	// 先把每个任务的形态定下来：显式入参 > 顶层 mode > 文本推断（或旧调用方兜底 write）。
 	for i := range tasks {
 		tasks[i].Mode = resolveSpawnMode(tasks[i], opts)
+	}
+	needsDir := false
+	for _, t := range tasks {
+		if t.Mode != spawnModeResearch {
+			needsDir = true
+			break
+		}
+	}
+	if needsDir && opts.baseDir == "" {
+		return spawnReport{}, spawnError{"这个会话还没有文件夹"}
 	}
 	// 准确的兄弟分工：把其他任务的名字+边界注入每个子任务，让它知道哪些归别人。
 	// 这是从 spawn 计划来的准确共享状态，替代子任务靠 git status 的 M 标记猜。
@@ -689,6 +695,13 @@ func normalizeSpawnMode(s string) (string, bool) {
 // 联网工具只给 research。read 是「读这个仓库」，research 是「查这个仓库之外」。
 func readOnlyRegistry(workDir string, extra []string, mode string) *tool.Registry {
 	reg := tool.NewRegistry()
+	if strings.TrimSpace(workDir) == "" {
+		if mode == spawnModeResearch {
+			reg.Register(&builtin.WebFetch{})
+			reg.Register(&builtin.WebSearch{})
+		}
+		return reg
+	}
 	reg.Register(&builtin.ReadFile{WorkDir: workDir, ExtraDirs: extra})
 	reg.Register(&builtin.Grep{WorkDir: workDir, ExtraDirs: extra})
 	reg.Register(&builtin.Glob{WorkDir: workDir, ExtraDirs: extra})
@@ -777,7 +790,7 @@ func (m *Manager) runTransient(ctx context.Context, parent *Agent, t spawnTask, 
 	if workDirOverride != "" {
 		workDir = workDirOverride
 	}
-	if workDir == "" {
+	if workDir == "" && t.Mode != spawnModeResearch {
 		return "", spawnError{"这个会话还没有文件夹"}
 	}
 	extra := parent.EffectiveExtraDirs()
@@ -1146,8 +1159,8 @@ func (e transientSubtaskEmitter) Emit(ev loop.Event) {
 // 没有 verify 也没有 list_notes，照抄过去等于要求它调用不存在的工具，白跑一轮再被拒。
 // 这里每一条提到的工具都必须在对应的工具表里（readOnlyRegistry / workRegistry）。
 func subagentSystemPrompt(who identity, mode, workDir string, extra []string) string {
-	static, tail := subagentSystemParts(who, mode)
-	tail = append(tail, workspaceRootLine(workDir, extra))
+	static, tail := subagentSystemParts(who, mode, workDir)
+	tail = append(tail, taskRootLine(workDir, extra))
 	return static + "\n\n" + strings.Join(tail, "\n")
 }
 
@@ -1158,7 +1171,14 @@ func subagentSystemPrompt(who identity, mode, workDir string, extra []string) st
 // 身份行（每个子任务名字不同）和工作目录（write 档每个子任务一个独立工作树）
 // 只要留在静态段里，第一个字符就分叉，等于把同一份规则重新预填充一遍。
 // 这两样因此都挪到尾部段，静态段只留与具体子会话无关的规则。
-func subagentSystemParts(who identity, mode string) (string, []string) {
+func taskRootLine(workDir string, extra []string) string {
+	if strings.TrimSpace(workDir) == "" {
+		return "这个任务没有文件夹。不要读改文件，不要跑命令。"
+	}
+	return workspaceRootLine(workDir, extra)
+}
+
+func subagentSystemParts(who identity, mode, workDir string) (string, []string) {
 	lines := []string{
 		"你只收到下面这一段任务说明，看不到主会话的对话。做完把结果用文字交回去，主会话会接着用。",
 		"",
@@ -1172,6 +1192,14 @@ func subagentSystemParts(who identity, mode string) (string, []string) {
 			"4. 工具失败时先读错误再决定改参数还是换路，不要原样重试。",
 			"5. 改了代码可以调用 verify。没过就在结论里如实写，不要为了变绿继续改。",
 			"6. 不要反问。最后一条消息就是交回去的全部内容：做了什么、改了哪些文件、还剩什么没做。不要贴大段代码。",
+		)
+	} else if mode == spawnModeResearch && strings.TrimSpace(workDir) == "" {
+		lines = append(lines,
+			"1. 没有文件夹。只用 web_search 找入口、web_fetch 读具体页面。不要读文件，不要跑命令。",
+			"2. 引用必须给完整 URL 和原文关键句；找不到就写找不到，不要用记忆补全。",
+			"3. 搜一轮就对：先想好要看哪几角，一次并发发出去，不要一个个试词。",
+			"4. 工具失败时先读错误再决定改参数还是换路，不要原样重试。",
+			"5. 不要反问。最后一条消息就是交回去的全部内容：写结论，不写过程。",
 		)
 	} else if mode == spawnModeResearch {
 		lines = append(lines,
@@ -1222,11 +1250,13 @@ func firstMeaningfulLine(s string) string {
 // read / research / write 几种形态只差两处：工具表，和系统提示里的规则。
 func (m *Manager) runTransientLoop(ctx context.Context, parent *Agent, batchID string, a *Agent, t spawnTask, brief string, cfg llm.Config, log *changeLog) (string, error) {
 	workDir := a.EffectiveWorkDir(m)
-	if abs, err := filepath.Abs(workDir); err == nil {
-		workDir = abs
-	}
-	if workdir.TooBroad(workDir) {
-		return "", errors.New(workdir.RejectReason)
+	if workDir != "" {
+		if abs, err := filepath.Abs(workDir); err == nil {
+			workDir = abs
+		}
+		if workdir.TooBroad(workDir) {
+			return "", errors.New(workdir.RejectReason)
+		}
 	}
 	extra := a.EffectiveExtraDirs()
 
@@ -1237,12 +1267,14 @@ func (m *Manager) runTransientLoop(ctx context.Context, parent *Agent, batchID s
 	} else {
 		reg = readOnlyRegistry(workDir, extra, mode)
 		// 地图按这块任务的说明排序：任务里点到的函数名、路径排在最前面。
-		reg.Register(&builtin.RepoMap{WorkDir: workDir, ExtraDirs: extra, Request: t.Task})
+		if workDir != "" {
+			reg.Register(&builtin.RepoMap{WorkDir: workDir, ExtraDirs: extra, Request: t.Task})
+		}
 	}
 	// 静态段里不出现子会话名字和目录：兄弟子任务共用同一份前缀，服务端才能
 	// 命中同一份缓存。身份行与工作目录走 SystemTail，放在历史之后。
-	system, tailLines := subagentSystemParts(identity{Name: a.Name, ID: a.ID, Role: a.Role}, mode)
-	tailLines = append(tailLines, workspaceRootLine(workDir, extra))
+	system, tailLines := subagentSystemParts(identity{Name: a.Name, ID: a.ID, Role: a.Role}, mode, workDir)
+	tailLines = append(tailLines, taskRootLine(workDir, extra))
 
 	// 前缀缓存键按「父会话 + 形态」给：同一批兄弟子任务共用一条 key，上游才会把
 	// 它们路由到持有同一份前缀的节点。以前这里没填，每块子任务都从零预填充一遍。

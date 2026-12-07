@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"multi-agent-desktop/internal/loop"
 	"multi-agent-desktop/internal/tool"
 )
 
@@ -33,6 +34,27 @@ func delegateInput(mode string, tasks ...map[string]string) map[string]any {
 		in["mode"] = mode
 	}
 	return in
+}
+
+func TestResearchDelegateWithoutFolder(t *testing.T) {
+	m := newTestManager(t)
+	m.SetTestModel(loop.FixedModel{})
+	parent := m.Create("", "主会话", "助手")
+	res := callDelegate(t, m, parent.ID, "", delegateInput("research",
+		map[string]string{"name": "查文档", "task": "查一下公开文档"},
+	))
+	if res.Status != tool.StatusOK {
+		t.Fatal(res.Content)
+	}
+	if strings.Contains(res.Content, "还没有文件夹") {
+		t.Fatal(res.Content)
+	}
+	read := callDelegate(t, m, parent.ID, "", delegateInput("read",
+		map[string]string{"name": "读仓库", "task": "读一下代码"},
+	))
+	if !strings.Contains(read.Content, "还没有文件夹") {
+		t.Fatalf("读仓库仍然要目录：%s", read.Content)
+	}
 }
 
 func TestDelegateRunsTasksInParallel(t *testing.T) {

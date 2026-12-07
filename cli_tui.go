@@ -1979,6 +1979,7 @@ func (m *cliModel) onEvent(msg cliMsg) {
 		m.pushSystem("执行端暂时连不上，正在重试。这个终端没有接手会话。")
 	case "runtime.up":
 		m.execDown = false
+		m.syncRemoteCatalog()
 		m.pushSystem("执行端回来了，接着说。")
 	case "runtime.resync":
 		// 事件号对不上时，不靠缓冲把缺的那截猜回来，直接读执行端上的会话。

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
+import { Children, isValidElement, useEffect, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import MentionText, { type MentionTarget } from './MentionText'
@@ -92,19 +92,57 @@ export function StreamingMarkdown({ text, live }: { text: string; live: boolean 
   return <ReactMarkdown remarkPlugins={[remarkGfm]}>{live ? shown : text}</ReactMarkdown>
 }
 
-/** Markdown 表格外层包一个横向滚动容器（频道宽表用；会话侧历史上未包，保持原样）。 */
-function ScrollTableMarkdown({ text }: { text: string }) {
+/** html 代码块在对话里跑。沙箱不给同源，读不到这个应用的页面和本机文件。 */
+function HtmlFrame({ code }: { code: string }) {
   return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
-      components={{
-        table: ({ children }) => (
+    <iframe
+      className="c-html-frame"
+      title="页面"
+      sandbox="allow-scripts"
+      referrerPolicy="no-referrer"
+      srcDoc={code}
+      style={{
+        width: '100%',
+        height: 320,
+        border: '1px solid var(--border-subtle)',
+        borderRadius: 'var(--radius-sm)',
+        background: '#fff',
+      }}
+    />
+  )
+}
+
+function markdownParts(tableScroll: boolean) {
+  return {
+    table: tableScroll
+      ? ({ children }: { children?: ReactNode }) => (
           <div style={{ overflowX: 'auto' }}>
             <table>{children}</table>
           </div>
-        ),
-      }}
-    >
+        )
+      : undefined,
+    pre({ children }: { children?: ReactNode }) {
+      const only = Children.toArray(children)[0]
+      if (isValidElement(only) && only.type === HtmlFrame) {
+        return <div style={{ margin: '8px 0' }}>{children}</div>
+      }
+      return <pre>{children}</pre>
+    },
+    code({ className, children }: { className?: string; children?: ReactNode }) {
+      const raw = String(children ?? '').replace(/\n$/, '')
+      const lang = /language-([\w-]+)/.exec(className ?? '')?.[1]
+      if ((lang === 'html' || lang === 'htm') && raw.length <= 100_000 && /<\w/.test(raw)) {
+        return <HtmlFrame code={raw} />
+      }
+      return <code className={className}>{children}</code>
+    },
+  }
+}
+
+/** Markdown 表格外层包一个横向滚动容器（频道宽表用；会话侧历史上未包，保持原样）。 */
+function ScrollTableMarkdown({ text }: { text: string }) {
+  return (
+    <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownParts(true)}>
       {text}
     </ReactMarkdown>
   )
@@ -139,7 +177,13 @@ export function MessageBody({
     return <MentionText text={text} agents={mentionTargets} selfColor={selfColor} />
   }
   if (live) return <StreamingMarkdown text={text} live />
-  return tableScroll ? <ScrollTableMarkdown text={text} /> : <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
+  return tableScroll ? (
+    <ScrollTableMarkdown text={text} />
+  ) : (
+    <ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownParts(false)}>
+      {text}
+    </ReactMarkdown>
+  )
 }
 
 /** 复制按钮：icon（会话悬停操作条）/ ghost（频道操作行）两种形态，copied 态内置。 */

@@ -360,6 +360,18 @@ func (m *Manager) Emit(event string, data any) {
 	}
 }
 
+// EmitConfig 把这个会话的配置发到事件总线。执行端没有窗口时，界面靠这条事件更新。
+func (m *Manager) EmitConfig(id string) {
+	if m == nil {
+		return
+	}
+	a, ok := m.Get(id)
+	if !ok {
+		return
+	}
+	m.Emit("agent.config", a.viewMap())
+}
+
 // SetObservDir 指定工具输出原文放在哪。空则不做上下文折叠（宁可多花 token，
 // 也不能折叠了却还原不了）。
 func (m *Manager) SetObservDir(dir string) {

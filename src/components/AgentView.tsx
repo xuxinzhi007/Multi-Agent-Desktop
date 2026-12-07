@@ -1197,7 +1197,13 @@ function WorkDirChip({
             }}
           >
             <div style={popoverLabel}>这个会话的文件夹</div>
-            <DirectoryPicker value={draft} onChange={setDraft} />
+            <DirectoryPicker
+              value={draft}
+              onChange={(dir) => {
+                setDraft(dir)
+                onConfig({ workDir: dir })
+              }}
+            />
             <div style={hintStyle}>只给这个会话用。命令在这个目录里跑。</div>
 
             <ExtraDirs agent={agent} onConfig={onConfig} />

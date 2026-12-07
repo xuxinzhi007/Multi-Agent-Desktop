@@ -168,15 +168,18 @@ func (s *API) IsAlwaysOnTop() bool {
 	return s.win.IsAlwaysOnTop()
 }
 
-// PickDirectory 弹出原生目录选择对话框。
+// PickDirectory 弹出本机的目录选择框。
+// 网页连的是没有窗口的执行端，对话框挂在窗口上就不会出现。没有窗口时直接问系统。
 func (s *API) PickDirectory() string {
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Title:       "选择工作目录",
-		Directory:   true,
-		ButtonLabel: "选择",
-	})
-	if err != nil || len(paths) == 0 {
-		return ""
+	if s != nil && s.win != nil {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Title:       "选择工作目录",
+			Directory:   true,
+			ButtonLabel: "选择",
+		})
+		if err == nil && len(paths) > 0 {
+			return paths[0]
+		}
 	}
-	return paths[0]
+	return pickFolderDialog()
 }

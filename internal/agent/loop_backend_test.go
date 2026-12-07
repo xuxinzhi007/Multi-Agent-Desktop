@@ -184,6 +184,9 @@ func TestEmptyWorkDirSaysSo(t *testing.T) {
 	if !strings.Contains(got, "还没有文件夹") || !strings.Contains(got, "可以直接对话") {
 		t.Fatalf("没文件夹应说明还能对话：%s", got)
 	}
+	if !strings.Contains(got, "web_search") {
+		t.Fatalf("没文件夹也要能查网页：%s", got)
+	}
 }
 
 func TestPrepareNativeLoopWithoutFolder(t *testing.T) {
@@ -199,6 +202,12 @@ func TestPrepareNativeLoopWithoutFolder(t *testing.T) {
 	}
 	if b.exec == nil {
 		t.Fatal("没文件夹也要能开始这一轮")
+	}
+	if b.tools == nil || !b.tools.Has("web_search") || !b.tools.Has("web_fetch") {
+		t.Fatal("没文件夹也要挂上查网页的工具")
+	}
+	if b.tools.Has("read_file") || b.tools.Has("bash") {
+		t.Fatal("没文件夹不该挂文件和命令")
 	}
 }
 

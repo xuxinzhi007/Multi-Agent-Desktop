@@ -99,6 +99,24 @@ func TestSessionTabKeepsFamilyWhenChildDirDiffers(t *testing.T) {
 	}
 }
 
+func TestSessionTabsIncludeSessionWithoutFolder(t *testing.T) {
+	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
+	t.Cleanup(mgr.Shutdown)
+	dir := testWorkDir(t)
+	m := readyCLIModel(t, mgr, dir)
+	m.width, m.height = 120, 28
+	loose := mgr.CreateInheriting("", "没有目录", "")
+	var found bool
+	for _, tab := range m.sessionTabs() {
+		if tab.ID == loose.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("没有文件夹的会话也在标签栏里，切换不看终端当前目录")
+	}
+}
+
 func TestResumeListsSessionOutsideCwd(t *testing.T) {
 	mgr := agent.NewManager(llm.Config{Provider: "mock", Model: "mock"}, func(string, any) {})
 	t.Cleanup(mgr.Shutdown)

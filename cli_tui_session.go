@@ -557,44 +557,13 @@ func (m *cliModel) sessionTabs() []sessionTab {
 	if m.mgr == nil {
 		return nil
 	}
-	root := m.conversationRootID()
 	var out []sessionTab
-	seen := map[string]bool{}
-	add := func(a *agent.Agent) {
-		if a == nil {
-			return
-		}
+	for _, a := range m.sessionsForSwitch() {
 		sn := a.Snapshot()
-		if sn.ID == "" || seen[sn.ID] {
-			return
+		if sn.ID == "" {
+			continue
 		}
-		seen[sn.ID] = true
 		out = append(out, sessionTab{ID: sn.ID, Name: sn.Name, Status: string(sn.Status), Child: sn.ParentID != ""})
-	}
-	if a, ok := m.mgr.Get(root); ok {
-		add(a)
-		for _, c := range childrenOf(m.mgr, root) {
-			add(c)
-		}
-	}
-	dir := m.cwd
-	if a, ok := m.mgr.Get(root); ok {
-		if d := a.EffectiveWorkDir(m.mgr); d != "" {
-			dir = d
-		}
-	}
-	for _, a := range cliSessionsInDir(m.mgr, dir) {
-		add(a)
-	}
-	for _, a := range m.mgr.List() {
-		if sessionBusy(a.Snapshot().Status) {
-			add(a)
-		}
-	}
-	if m.agentID != "" {
-		if a, ok := m.mgr.Get(m.agentID); ok {
-			add(a)
-		}
 	}
 	return out
 }
@@ -756,12 +725,15 @@ func (m *cliModel) sessionTabBar() string {
 }
 
 func (m *cliModel) cycleSessionTab(delta int) string {
+	if m.remote != nil {
+		m.syncRemoteCatalog()
+	}
 	tabs := m.sessionTabs()
 	if len(tabs) == 0 {
 		return "还没有可切换的会话"
 	}
 	if len(tabs) == 1 {
-		return "当前目录只有这一个会话。子会话出现后可用 Ctrl+PgUp/PgDn 切进去。"
+		return "执行端上只有这一个会话。"
 	}
 	idx := 0
 	for i, tab := range tabs {

@@ -15,7 +15,7 @@ import {
   type ShellOutputEvent,
   type ShellResultEvent,
 } from '../mygo'
-import { toastInfo } from '../components/Toast'
+import { toastError, toastInfo } from '../components/Toast'
 import { linkParents } from './agent-tree'
 import { bodyOf, historyRevOf, mergeLatestMessages, mergeOlderMessages, oldestViewIndex, sortAgentMessages, sortChannelMessages } from './message'
 import type { ToolCall } from '../components/Inspector'
@@ -1068,10 +1068,22 @@ export function useBackend() {
         return API.setWorkDir((data as { dir: string }).dir)
       case 'agent.workDir': {
         const { id, dir } = data as { id: string; dir: string }
-        return API.setAgentWorkDir(id, dir).catch((e) => {
-          console.error('setAgentWorkDir failed', e)
-          return null
-        })
+        return API.setAgentWorkDir(id, dir)
+          .then((view) => {
+            if (view?.id) {
+              setState((s) => ({
+                ...s,
+                agents: s.agents.map((a) =>
+                  a.id === view.id ? { ...a, ...view, messages: a.messages } : a,
+                ),
+              }))
+            }
+            return view
+          })
+          .catch((e) => {
+            toastError(e instanceof Error ? e.message : '文件夹没有设上')
+            throw e
+          })
       }
       case 'agent.clearLLM':
         return API.clearAgentLLM((data as { id: string }).id).catch((e) => {

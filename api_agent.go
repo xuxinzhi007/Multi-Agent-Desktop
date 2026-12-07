@@ -278,9 +278,8 @@ func (s *API) SetAgentWorkDir(agentId, dir string) (AgentView, error) {
 	if !ok {
 		return AgentView{}, fmt.Errorf("agent %s not found", agentId)
 	}
-	v := toAgentView(a)
-	AgentConfig.Emit(s.win, catalogView(v))
-	return v, nil
+	s.mgr.EmitConfig(agentId)
+	return toAgentView(a), nil
 }
 
 // SetAgentWorktree 打开或关闭这个会话的独立 git 工作树。

@@ -169,6 +169,7 @@ type nativeLoopBundle struct {
 	workDir string
 	state   *loop.State
 	exec    rt.ExecFunc
+	tools   *tool.Registry
 }
 
 // prepareNativeLoop 完成旧 executeLoop 的装配：模型/目录校验、工具注册表、
@@ -228,6 +229,9 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 				}, ch.SessionFiles, nil
 			},
 		})
+	} else {
+		reg.Register(&builtin.WebFetch{})
+		reg.Register(&builtin.WebSearch{})
 	}
 	// 外部 MCP 工具：只装已经握手成功的那些。还没启动完就等下一轮，
 	// 不让一次 prompt 卡在 uv 安装或服务端超时上。
@@ -451,7 +455,7 @@ func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInpu
 		}
 	}
 
-	return &nativeLoopBundle{workDir: workDir, state: st, exec: exec}, ""
+	return &nativeLoopBundle{workDir: workDir, state: st, exec: exec, tools: reg}, ""
 }
 
 // bridgeEmitter 把 loop 事件翻成协议事件；终局事件由返回的 Stop 表达，
@@ -769,7 +773,7 @@ func loopSystemPromptStatic(who identity) string {
 		"2. 改已有文件用 apply_patch。同一文件的多处改动放进同一次。不同文件的写入会并行；同一文件的多次写入，以及会改数据的 bash，一条一条来。",
 		"3. 工具失败时先读错误再决定改参数还是换路，不要原样重试。",
 		"4. 改过代码可以调用 verify。通过与否以工具结果为准，不要为了让它变绿继续改。严禁在没有本轮工具输出时写行号、报错原文和「已验证」。压缩摘要只是线索，核对现状要再读文件。",
-		"5. 正文只写结果，不写「让我先」这类过程句。",
+		"5. 正文只写结果，不写「让我先」这类过程句。要在当前消息里直接显示一个能跑的页面，用 html 代码块写完整文档。这个块会在对话里跑，读不到本机文件。",
 		"6. 派活不是默认。互不依赖的读取在同一轮并发发出，不派活。delegate 要写 mode=read 查仓库，mode=write 在独立工作树里改。没写 mode 就是只读。需要连续上下文、有先后依赖、或要改同一批文件，就自己做。",
 		"7. 关于工具自身行为的判断（会不会截断、回传多大、支不支持某参数），只能从工具描述或实际返回里读，不得靠自己推断；推断出来的结论不得当成缺陷上报。",
 		"8. 工具结果末尾出现「完整：否」或「已截断」时，你看到的不是全部。先按「继续：」里的 cursor 把要用的那段补齐再下结论；不要拿一页当全量，也不要说「文件里没有」「搜不到」。",
@@ -792,7 +796,7 @@ func loopSystemPromptStatic(who identity) string {
 func loopSystemPromptDynamic(workDir string, extra []string, feishuOn bool) string {
 	var lines []string
 	if strings.TrimSpace(workDir) == "" {
-		lines = append(lines, "这个会话还没有文件夹。这一轮可以直接对话。要读改文件或跑命令，先等用户选好目录。")
+		lines = append(lines, "这个会话还没有文件夹。这一轮可以直接对话。查公开网页用 web_search 和 web_fetch，不必派子任务，也不必先选目录。要读改文件或跑命令，先等用户选好目录。")
 	} else {
 		lines = append(lines, workspaceRootLine(workDir, extra))
 	}

@@ -140,8 +140,11 @@ export async function installHttpRuntime(opts?: { force?: boolean; quiet?: boole
   }
 
   const bus = eventBus(base, token)
-  const g = globalThis as { mygo?: unknown }
+  const g = globalThis as { mygo?: { window?: object } }
   if (g.mygo && !opts?.force) return true // 宿主注入的先到，优先用真宿主
+  // 桌面后开时，会话调用改走执行端，窗口本身的动作留在宿主上。
+  const hostWindow = opts?.force ? g.mygo?.window : undefined
+  const slot = g as { mygo?: unknown }
 
   const noop = async () => {}
   const call = async (method: string, ...args: unknown[]) => {
@@ -175,7 +178,7 @@ export async function installHttpRuntime(opts?: { force?: boolean; quiet?: boole
   const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent
   const platform = /Mac/i.test(ua) ? 'macos' : /Win/i.test(ua) ? 'windows' : 'linux'
 
-  g.mygo = {
+  slot.mygo = {
     call,
     on: (name: string, fn: Listener) => bus.subscribe(name, fn),
     once: (name: string, fn: Listener) => bus.subscribe(name, fn, true),
@@ -190,7 +193,7 @@ export async function installHttpRuntime(opts?: { force?: boolean; quiet?: boole
     dir: 'ltr',
     preferences: {},
     windowActive: true,
-    window: {
+    window: hostWindow ?? {
       minimize: noop,
       maximize: noop,
       unmaximize: noop,
