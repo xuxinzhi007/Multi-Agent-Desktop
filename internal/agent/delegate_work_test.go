@@ -293,7 +293,7 @@ func TestSystemPromptTellsWhenToDelegate(t *testing.T) {
 // 保留为路由规则，而不是把派活雪藏成「只留给两种情况」。
 func TestSystemPromptSeparatesConcurrencyFromDelegation(t *testing.T) {
 	static := loopSystemPromptStatic(identity{Name: "后端", ID: "a1"})
-	for _, want := range []string{"严禁", "同一轮并发", "不派活", "不回结构化 diff", "独立工作树", "curl 查询", "一条一条来"} {
+	for _, want := range []string{"严禁", "同一轮并发", "不派活", "独立工作树", "一条一条来"} {
 		if !strings.Contains(static, want) {
 			t.Fatalf("系统提示缺 %q：\n%s", want, static)
 		}

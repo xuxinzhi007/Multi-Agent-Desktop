@@ -175,8 +175,7 @@ type spawnOpts struct {
 	useWorktree bool
 	// mode 是这批子任务统一显式指定的形态；空表示未指定。
 	mode string
-	// inferMode 为真时，未显式指定形态的任务按文本推断；为假（Supervisor）
-	// 一律按 isolated 走重路径，保持它建子会话的既有行为不变。
+	// inferMode 为真时，没写 mode 的任务是只读。为假（Supervisor）按 isolated。
 	inferMode bool
 	// budgetMS 是总墙钟上限，0 用 delegateTimeout。
 	budgetMS int64
@@ -655,7 +654,7 @@ func trimSpawnTasks(in []spawnTask) []spawnTask {
 }
 
 // resolveSpawnMode 定下一个任务的形态。
-// 优先级：任务显式 mode > 顶层 mode > 推断（不带推断的调用方兜底 isolated）。
+// 优先级：任务显式 mode > 顶层 mode。都没写时，派活是只读；Supervisor 仍用 isolated。
 func resolveSpawnMode(t spawnTask, opts spawnOpts) string {
 	if m, ok := normalizeSpawnMode(t.Mode); ok && m != "" {
 		return m
@@ -666,7 +665,7 @@ func resolveSpawnMode(t spawnTask, opts spawnOpts) string {
 	if !opts.inferMode {
 		return spawnModeIsolated
 	}
-	return inferSpawnMode(t)
+	return spawnModeRead
 }
 
 // normalizeSpawnMode 把入参收成合法形态。空串原样返回；非法值 ok=false。
@@ -679,68 +678,6 @@ func normalizeSpawnMode(s string) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-// writeMarkers 是明确的改代码 / 跑命令意图。命中即 write，不再看只读词。
-//
-// 裸的「改」「写」也在里面：以前只有「改代码」「改动」，于是「然后改这个文件」
-// 这种最常见说法匹配不上，被后面的调研词拿走了。关键词匹配本来就脆，
-// 所以模型显式给 mode 永远优先；这里只是入参缺失时的兼底。
-var writeMarkers = []string{
-	"修改", "改代码", "写代码", "改一版", "改动", "新增", "新建文件", "创建文件",
-	"编辑", "重构", "修复", "删掉", "删除", "重命名", "格式化代码", "提交代码",
-	"跑测试", "运行测试", "执行测试", "补测试", "写脚本", "写一个", "实现这个",
-	"改这", "改一下", "改掉", "改成", "写上", "加到", "落到",
-	"modify", "edit", "rewrite", "refactor", "implement", "delete", "remove",
-	"fix bug", "write code", "run test", "run build", "submit",
-}
-
-// researchMarkers 是需要联网的调研意图。比 readMarkers 先查：
-// 「对比主流实现」「最新方案」这类词指向的是社区资料，不是仓库里的代码。
-var researchMarkers = []string{
-	"对比", "调研", "竞品", "主流", "业界", "社区", "生态", "最新", "官网",
-	"文档说", "官方文档", "外部资料", "网上",
-	"compare", "comparison", "research", "survey", "landscape", "state of the art",
-}
-
-// readMarkers 是纯本地只读意图。没命中写词、没命中调研词、命中这里才判 read。
-var readMarkers = []string{
-	"分析", "查找", "找出", "检索", "阅读", "读一下", "梳理",
-	"列出", "列举", "总结", "汇总", "看看", "查一下", "找一下", "盘点",
-	"统计", "解释", "归纳", "review", "analyze", "search",
-	"read ", "summarize", "list ", "inspect", "explain",
-}
-
-// inferSpawnMode 按任务文本确定性推断形态。
-//
-// 规则顺序固定，命中即返回，不做模糊的大词扫描：
-//  1. 命中写 / 跑命令词 → write；
-//  2. 否则命中调研词 → research（要联网）；
-//  3. 否则命中只读词 → read；
-//  4. 都看不出来 → read（拿不准给最小权限）。
-//
-// 这只是兜底；模型在工具入参里显式给 mode 时以入参为准。
-func inferSpawnMode(t spawnTask) string {
-	text := strings.ToLower(strings.TrimSpace(t.Task))
-	if hasMarker(text, writeMarkers) {
-		return spawnModeWrite
-	}
-	if hasMarker(text, researchMarkers) {
-		return spawnModeResearch
-	}
-	if hasMarker(text, readMarkers) {
-		return spawnModeRead
-	}
-	return spawnModeRead
-}
-
-func hasMarker(text string, markers []string) bool {
-	for _, m := range markers {
-		if strings.Contains(text, m) {
-			return true
-		}
-	}
-	return false
 }
 
 // readOnlyRegistry 是只读临时运行注册的工具白名单。
@@ -1255,11 +1192,11 @@ func subagentSystemParts(who identity, mode string) (string, []string) {
 	}
 	if mode == spawnModeWrite {
 		lines = append(lines,
-			"1. 先读再改。改文件前先 read_file 看清现状；定位代码时在同一轮并发调用多个只读工具（repo_map / glob / grep / read_file），不要逐个串行试探。",
-			"2. edit_file 的 oldText 要和文件一致（含缩进），且只能命中一处。",
-			"3. 只改这块任务需要的文件。已有文件先 read_file，写入时带上 ifVersion。被拒并提示 STALE_WRITE 时，先重新读再改。",
+			"1. 先读再改。改文件前先 read_file。只读调用能一批就一批，一批发不完就按顺序读。",
+			"2. 改已有文件用 apply_patch。写入时带上 ifVersion。被拒并提示 STALE_WRITE 时，先重新读再改。",
+			"3. 只改这块任务需要的文件。",
 			"4. 工具失败时先读错误再决定改参数还是换路，不要原样重试。",
-			"5. 改了代码，交回之前调用 verify；没过就继续修，修不动就在结论里如实写卡在哪。",
+			"5. 改了代码可以调用 verify。没过就在结论里如实写，不要为了变绿继续改。",
 			"6. 不要反问。最后一条消息就是交回去的全部内容：做了什么、改了哪些文件、还剩什么没做。不要贴大段代码。",
 		)
 	} else if mode == spawnModeResearch {
@@ -1272,7 +1209,7 @@ func subagentSystemParts(who identity, mode string) (string, []string) {
 		)
 	} else {
 		lines = append(lines,
-			"1. 定位代码时在同一轮并发调用多个只读工具（repo_map / glob / grep / read_file），不要逐个串行试探。",
+			"1. 定位代码时只读调用能一批就一批（repo_map / glob / grep / read_file），一批发不完就按顺序读。",
 			"2. 你只有本地只读工具，不能改文件，不能跑命令，也不联网。要查外部资料就让主会话改派 research，或在结论里说明需要联网。",
 			"3. 工具失败时先读错误再决定改参数还是换路，不要原样重试。",
 			"4. 结论必须来自这一轮真实读到的内容，给出文件路径和行号；没查到就说没查到，不要凭印象补。",

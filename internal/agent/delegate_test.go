@@ -388,35 +388,18 @@ func TestDelegateIsolatedModeSpawnsSessionAndWorktree(t *testing.T) {
 	}
 }
 
-// 缺省 mode 的文本推断：只读词 → read；调研词 → research；改代码/跑测试 → write；
-// 拿不准 → read（最小权限，不能拿不准就放开写）。
-func TestInferSpawnModeClassifiesTypicalTasks(t *testing.T) {
-	cases := []struct {
-		name string
-		task string
-		want string
-	}{
-		{"只读分析", "分析这段代码的调用链，总结结论", spawnModeRead},
-		{"本地查找", "找出所有调用点", spawnModeRead},
-		{"调研对比", "调研一下相关实现，和主流工具对比", spawnModeResearch},
-		{"最新方案", "看看业界最新的做法", spawnModeResearch},
-		{"改代码", "修改这个 handler，补一个参数并跑测试", spawnModeWrite},
-		{"拿不准", "把那件事办了", spawnModeRead},
-		{"空任务", "", spawnModeRead},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			if got := inferSpawnMode(spawnTask{Task: c.task}); got != c.want {
-				t.Fatalf("inferSpawnMode(%q) = %q, want %q", c.task, got, c.want)
-			}
-		})
-	}
-}
-
-// 写词优先于调研词："调研完再改这块" 要 dispatch 成 write。
-func TestInferSpawnModePrefersWriteOverResearch(t *testing.T) {
-	if got := inferSpawnMode(spawnTask{Task: "调研一下主流做法，然后改这个文件"}); got != spawnModeWrite {
-		t.Fatalf("命中写词就该是 write，实际 %q", got)
+// 没写 mode 时不看任务里的词，一律只读。要写文件或联网必须显式写 mode。
+func TestMissingSpawnModeStaysRead(t *testing.T) {
+	opts := spawnOpts{inferMode: true}
+	for _, task := range []string{
+		"分析这段代码的调用链，总结结论",
+		"调研一下相关实现，和主流工具对比",
+		"修改这个 handler，补一个参数并跑测试",
+		"",
+	} {
+		if got := resolveSpawnMode(spawnTask{Task: task}, opts); got != spawnModeRead {
+			t.Fatalf("没写 mode 应为 read，任务 %q 得到 %q", task, got)
+		}
 	}
 }
 

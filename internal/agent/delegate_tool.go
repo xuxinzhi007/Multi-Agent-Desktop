@@ -41,7 +41,7 @@ func (*delegateTool) Description() string {
 		"- research：只读 + 联网。read 的全部能力再加 web_search / web_fetch，用来查这个仓库之外的最新资料、官方文档、和主流实现对比。\n" +
 		"- write：在独立 git 工作树里改代码、跑命令，不建常驻会话；不是 git 仓库时才退回你的工作目录。回传里会列出它改了哪些文件。\n" +
 		"- isolated：另开一个常驻子会话和独立 git 工作树，改动留在单独分支上，之后要你合并。只在需要隔离试验时用。\n" +
-		"省略 mode 时按任务文本推断：有写词→write，有调研词（对比/调研/主流/最新）→research，其余→read。拿不准时写 read，不要靠推断拿写权限。\n\n" +
+		"省略 mode 时是 read，不会按任务里的词猜成 write 或 research。要改代码就写 mode=write，要联网就写 mode=research。\n\n" +
 		"子任务看不到你之前的对话，只会收到你写在 task 里的内容：把目标、相关文件路径、你已经知道的结论写全。" +
 		"每个任务必须写 output_format——你拿到它之后要能直接拼进结论，否则就别派。" +
 		"子任务改了代码之后，由你核对并跑 verify。\n\n" +

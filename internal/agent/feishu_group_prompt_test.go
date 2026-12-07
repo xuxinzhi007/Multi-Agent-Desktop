@@ -5,11 +5,7 @@ import (
 	"testing"
 )
 
-// 群聊回复是公开的，系统提示必须明确约束：不跑工具确认状态、
-// 不写本机路径/进程号/文件体积、不把工具输出当答案。
-//
-// 实测事故：在百人群里被 @ 一句「电脑关机」，回答里贴出了
-// agents.json.bak 的 6.06MB、两个后端进程的 PID 与 CPU 占用、绝对路径。
+// 群聊回复是公开的。本机路径和进程不能进群，结论仍要对上本轮工具结果。
 func TestFeishuGroupPromptForbidsLocalDetails(t *testing.T) {
 	for _, want := range []string{
 		"群里其他人也能看到",
@@ -17,7 +13,7 @@ func TestFeishuGroupPromptForbidsLocalDetails(t *testing.T) {
 		"不写本机细节",
 		"进程 ID",
 		"绝对路径",
-		"工具输出当答案",
+		"本轮工具结果",
 	} {
 		if !strings.Contains(feishuPublicPrompt, want) {
 			t.Fatalf("群聊公开约束缺 %q：\n%s", want, feishuPublicPrompt)

@@ -2009,13 +2009,8 @@ func (m *Manager) inheritPermission(childID, parentID string) {
 		return
 	}
 	mode := ""
-	if c := m.Approvals(); c != nil {
-		mode = string(c.ModeOf(parentID))
-	}
-	if mode == "" {
-		if p, ok := m.Get(parentID); ok {
-			mode = p.Snapshot().PermissionMode
-		}
+	if p, ok := m.Get(parentID); ok {
+		mode = strings.TrimSpace(p.Snapshot().PermissionMode)
 	}
 	if mode == "" {
 		return

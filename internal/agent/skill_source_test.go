@@ -86,20 +86,31 @@ func TestEstimateContextUsageIncludesSkillCatalogTokens(t *testing.T) {
 
 	beforeDir := t.TempDir()
 	before := m.EstimateContextUsage(a.ID, beforeDir)
-	if before.SkillCount != 0 || len(before.InjectedSkills) != 0 {
-		t.Fatalf("empty workdir should have no skills: %+v", before)
+	if !skillListed(before.InjectedSkills, "business-analysis") {
+		t.Fatalf("没有技能文件时仍应列出内置技能：%+v", before.InjectedSkills)
 	}
 
 	after := m.EstimateContextUsage(a.ID, ws)
-	if after.SkillCount != 1 || len(after.InjectedSkills) != 1 || after.InjectedSkills[0] != "cataloged-skill" {
+	if !skillListed(after.InjectedSkills, "cataloged-skill") || !skillListed(after.InjectedSkills, "business-analysis") {
 		t.Fatalf("injected skills = %v count=%d", after.InjectedSkills, after.SkillCount)
 	}
-	cat := skill.Catalog(m.ListSkillsFor(ws), 40)
-	if !strings.Contains(cat, "cataloged-skill") {
-		t.Fatalf("catalog missing skill: %q", cat)
+	beforeCat := skill.Catalog(m.ListSkillsFor(beforeDir), 40)
+	afterCat := skill.Catalog(m.ListSkillsFor(ws), 40)
+	if !strings.Contains(afterCat, "cataloged-skill") {
+		t.Fatalf("catalog missing skill: %q", afterCat)
 	}
-	if after.EstimatedTok != before.EstimatedTok+llm.EstTokens(cat) {
-		t.Fatalf("token delta = %d, want catalog %d (before=%d after=%d cat=%q)",
-			after.EstimatedTok-before.EstimatedTok, llm.EstTokens(cat), before.EstimatedTok, after.EstimatedTok, cat)
+	wantDelta := llm.EstTokens(afterCat) - llm.EstTokens(beforeCat)
+	if after.EstimatedTok-before.EstimatedTok != wantDelta {
+		t.Fatalf("token delta = %d, want %d (before=%d after=%d)",
+			after.EstimatedTok-before.EstimatedTok, wantDelta, before.EstimatedTok, after.EstimatedTok)
 	}
+}
+
+func skillListed(names []string, want string) bool {
+	for _, name := range names {
+		if name == want {
+			return true
+		}
+	}
+	return false
 }

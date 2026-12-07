@@ -42,11 +42,8 @@ func TestVerifyFailuresStopAfterThree(t *testing.T) {
 	r, _ := newRunner(m, reg)
 
 	st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
-	if st.Phase != PhaseFailed {
-		t.Fatalf("phase = %s, 应在三次后失败：%s", st.Phase, st.StopReason)
-	}
-	if !strings.Contains(st.StopReason, "verify 连续 3 次未通过") {
-		t.Fatalf("停止理由要说清原因：%q", st.StopReason)
+	if st.Phase != PhaseDone || st.StopReason != unverifiedMark {
+		t.Fatalf("连红三次应结束并标明还没验证：phase=%s reason=%q", st.Phase, st.StopReason)
 	}
 	if n := calls.Load(); n != 3 {
 		t.Fatalf("verify 应只跑了 3 次，实际 %d", n)
@@ -118,12 +115,12 @@ func TestVerifyFailureIsInjectedIntoContext(t *testing.T) {
 	m.mu.Unlock()
 	found := false
 	for _, msg := range seen {
-		if strings.Contains(msg.Content, "verify 未通过") && strings.Contains(msg.Content, "broker.go:52") {
+		if strings.Contains(msg.Content, "broker.go:52") {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("第二轮请求里应包含失败摘要，实际消息：%+v", seen)
+		t.Fatalf("第二轮请求里应包含工具返回的失败摘要，实际消息：%+v", seen)
 	}
 }
 
@@ -160,8 +157,8 @@ func TestVerifyFailsResetAfterGreen(t *testing.T) {
 		Messages: []llm.Message{{Role: "user", Content: "改一下"}},
 		Budget:   b,
 	})
-	if strings.Contains(st.StopReason, "verify 连续") {
-		t.Fatalf("中间绿过一次，不该算连续失败：%s", st.StopReason)
+	if st.StopReason == unverifiedMark {
+		t.Fatalf("中间绿过一次，不该因连续失败结束：%s", st.StopReason)
 	}
 	if st.Phase == PhaseDone {
 		t.Fatalf("模型一直在重复调用，不该正常收尾：%s", st.Phase)
@@ -190,8 +187,8 @@ func editCall(path string) tool.Call {
 	return tool.Call{ID: "e1", Name: "edit_file", Input: json.RawMessage(`{"path":"` + path + `"}`)}
 }
 
-// 改了代码却从不调用 verify：不能进入完成态。口头收尾会被反复拦下，满三次交给人。
-func TestCannotFinishWithoutPassingVerify(t *testing.T) {
+// 改了代码却没跑 verify：回答原文留下，旁边标明还没验证。
+func TestFinishWithoutVerifyKeepsTheAnswer(t *testing.T) {
 	v := &scriptedVerify{red: 0}
 	reg := tool.NewRegistry()
 	reg.Register(&stubEditCodeTool{})
@@ -203,11 +200,11 @@ func TestCannotFinishWithoutPassingVerify(t *testing.T) {
 	}}
 	r, _ := newRunner(m, reg)
 	st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
-	if st.Phase == PhaseDone {
-		t.Fatalf("未跑 verify 却完成了：phase=%s text=%q", st.Phase, st.FinalText)
+	if st.Phase != PhaseDone || st.FinalText != "改好了，做完了。" {
+		t.Fatalf("原文应留下：phase=%s text=%q", st.Phase, st.FinalText)
 	}
-	if st.Phase != PhaseFailed || !strings.Contains(st.StopReason, "尚未通过 verify") {
-		t.Fatalf("应在多次未验证收尾后交人：phase=%s reason=%q", st.Phase, st.StopReason)
+	if st.StopReason != unverifiedMark {
+		t.Fatalf("应标明还没验证：%q", st.StopReason)
 	}
 	if v.exe.Load() != 0 {
 		t.Fatalf("本用例不应真正跑到 verify，实际 %d 次", v.exe.Load())
@@ -228,12 +225,11 @@ func TestCannotFinishAfterFailedVerify(t *testing.T) {
 	}}
 	r, _ := newRunner(m, reg)
 	st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
-	if st.Phase == PhaseDone {
-		t.Fatalf("verify 失败后口头收尾不应完成：text=%q", st.FinalText)
+	if st.Phase != PhaseDone || st.FinalText != "虽然红了，但改好了。" {
+		t.Fatalf("失败后的回答应原样留下：phase=%s text=%q", st.Phase, st.FinalText)
 	}
-	// 可能先因 verify 连红三次停下，也可能因多次未通过就收尾停下；两种都表示没放行。
-	if st.Phase != PhaseFailed {
-		t.Fatalf("phase=%s reason=%q，应失败而不是完成", st.Phase, st.StopReason)
+	if st.StopReason != unverifiedMark {
+		t.Fatalf("应标明还没验证：%q", st.StopReason)
 	}
 }
 
@@ -262,8 +258,8 @@ func TestPassingVerifyAllowsDone(t *testing.T) {
 	}
 }
 
-// 一次拦截不够：第一次口头收尾被拦后，第二次仍不能完成。
-func TestSecondVerbalFinishAfterNudgeStillBlocked(t *testing.T) {
+// 第一次口头收尾就结束，不再拦下来逼第二版。
+func TestVerbalFinishKeepsTheFirstAnswer(t *testing.T) {
 	v := &scriptedVerify{red: 0}
 	reg := tool.NewRegistry()
 	reg.Register(&stubEditCodeTool{})
@@ -276,11 +272,11 @@ func TestSecondVerbalFinishAfterNudgeStillBlocked(t *testing.T) {
 	}}
 	r, _ := newRunner(m, reg)
 	st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
-	if st.Phase == PhaseDone {
-		t.Fatalf("第二次口头收尾被放行了：text=%q", st.FinalText)
+	if st.Phase != PhaseDone || st.FinalText != "做完了。" {
+		t.Fatalf("应停在第一版回答：phase=%s text=%q", st.Phase, st.FinalText)
 	}
-	if v.exe.Load() != 0 {
-		t.Fatalf("不应跑到 verify，实际 %d", v.exe.Load())
+	if st.StopReason != unverifiedMark {
+		t.Fatalf("应标明还没验证：%q", st.StopReason)
 	}
 }
 
@@ -297,8 +293,8 @@ func TestBashWroteCodeRequiresVerifyBeforeDone(t *testing.T) {
 	}}
 	r, _ := newRunner(m, reg)
 	st := r.Run(context.Background(), &State{Messages: []llm.Message{{Role: "user", Content: "改一下"}}})
-	if st.Phase == PhaseDone {
-		t.Fatalf("bash 改代码后未 verify 就完成了：text=%q", st.FinalText)
+	if st.Phase != PhaseDone || st.FinalText != "用 sed 改好了。" || st.StopReason != unverifiedMark {
+		t.Fatalf("bash 改了代码应留下原文并标明还没验证：phase=%s text=%q reason=%q", st.Phase, st.FinalText, st.StopReason)
 	}
 
 	// 对照：bash 没改代码文件时，口头收尾可以直接完成。

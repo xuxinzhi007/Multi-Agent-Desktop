@@ -323,16 +323,9 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 
 	badArgs := 0
 	lastFail := ""
-	// verify 连续失败次数。通过才清 dirty；失败只回灌摘要，不算验过。
+	// verify 连续失败次数。通过才清零。满三次就结束这一轮，不再催它改代码。
 	verifyFails := 0
-	// 改了代码却反复口头收尾、始终不跑过一次绿的 verify 时的拦截次数。
-	// 与 maxVerifyFails 同上限，避免无迭代上限时一直烧 token。
-	missingVerifyNudge := 0
-	toolsInvokedThisRun := 0
 	dirtyCodeEdit := false
-	nudgedUngrounded := false
-	nudgedCite := false
-	var evidence strings.Builder
 	// 输出截断连续重试次数（对齐 pi 的 length 恢复）：超上限才停。
 	truncRetries := 0
 
@@ -493,56 +486,10 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			// 有完整的工具调用：照常执行，截断提示已进历史。
 		}
 
-		// ── 6. 没有工具调用 = 检查治理门禁后再决定是否结束
+		// ── 6. 没有工具调用 = 这一轮结束。回答原文留着。
 		if len(turn.Calls) == 0 {
-			if toolsInvokedThisRun == 0 && !nudgedUngrounded && r.Tools != nil && r.Tools.Len() > 0 && claimsUngroundedMeasurement(turn.Text) {
-				nudgedUngrounded = true
-				if n := len(st.Messages); n > 0 && st.Messages[n-1].Role == "assistant" {
-					st.Messages[n-1].Content = "（本轮尚未调用工具核实，先通过工具读取真实代码与运行状态。）"
-				}
-				st.Messages = append(st.Messages, llm.Message{
-					Role: "system",
-					Content: "[治理拦截] 本轮尚未调用任何工具（UsedToolCalls = 0），严禁声称「实测 / 全栈实测 / 已扫描 / 已验证」或编造耗时、文件数等数据。" +
-						"请立即调用只读工具（read_file / grep / glob / repo_map / web_fetch）核实真实源码与运行状态后再作答。",
-					Timestamp: time.Now().Unix(),
-				})
-				r.checkpoint(runCtx, st)
-				continue
-			}
-			if !nudgedCite {
-				if miss := ungroundedCitations(turn.Text, evidence.String()); len(miss) > 0 {
-					nudgedCite = true
-					if n := len(st.Messages); n > 0 && st.Messages[n-1].Role == "assistant" {
-						st.Messages[n-1].Content = "（引用对不上本轮读到的原文，先改完再回答。）"
-					}
-					st.Messages = append(st.Messages, llm.Message{
-						Role: "system",
-						Content: "[引用对不上] 下面这些不在本轮工具输出里，不能当成代码或报错写进回答：" + strings.Join(miss, "；") +
-							"。请再 read_file / grep 那几行，按读到的原文改；或者删掉这句引用。没有读到的行号和函数体不要写。",
-						Timestamp: time.Now().Unix(),
-					})
-					r.checkpoint(runCtx, st)
-					continue
-				}
-			}
 			if dirtyCodeEdit && r.Tools != nil && r.Tools.Has("verify") {
-				missingVerifyNudge++
-				st.Messages = append(st.Messages, llm.Message{
-					Role:      "system",
-					Content:   "[治理拦截] 本轮已修改代码文件，但尚未通过 verify。请立即调用 verify；只有返回通过（status ok）后才能声称完成。不要用 bash 代替，也不要在失败后再口头收尾。",
-					Timestamp: time.Now().Unix(),
-				})
-				if missingVerifyNudge >= maxVerifyFails {
-					st.Phase = PhaseFailed
-					st.StopReason = fmt.Sprintf(
-						"改了代码但尚未通过 verify，停下来交给人（连续 %d 次试图在未验证时收尾）",
-						missingVerifyNudge)
-					r.emit(Event{Kind: "failed", Phase: st.Phase, Iter: st.Iteration, Reason: st.StopReason})
-					r.checkpoint(runCtx, st)
-					return st
-				}
-				r.checkpoint(runCtx, st)
-				continue
+				return r.finishUnverified(runCtx, st, turn.Text, "")
 			}
 			st.Phase = PhaseDone
 			st.FinalText = turn.Text
@@ -600,11 +547,6 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 				continue
 			}
 			res := outcomes[i].res
-			toolsInvokedThisRun++
-			evidence.Write(c.Input)
-			evidence.WriteByte('\n')
-			evidence.WriteString(res.Content)
-			evidence.WriteByte('\n')
 			if (res.Status == tool.StatusOK || res.Status == tool.StatusTruncated) && !res.Meta.NoProgress {
 				anySuccess = true
 				if isCodeWriteCall(c, res) || res.Meta.WroteCode {
@@ -625,7 +567,6 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 				case tool.StatusOK, tool.StatusTruncated:
 					verifyOK = true
 					dirtyCodeEdit = false
-					missingVerifyNudge = 0
 				default:
 					verifyFailed = true
 					if verifyDetail == "" {
@@ -638,9 +579,8 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 			}
 		}
 
-		// ── 7.5 verify 闭环：红了就把红的事实写回上下文，连红三次就停。
-		// 为什么必须在这里做而不是靠系统提示：提示只是请求，模型可以选择忽略；
-		// 把失败摘要串成一条消息，它下一轮就无法假装没看见。
+		// verify 的结果已经在工具消息里。环境没跑起来就停。
+		// 普通失败不另写一句「继续改」；连红三次仍没有通过，就结束并标明还没验证。
 		switch {
 		case verifyFailed:
 			if hostStop != "" {
@@ -651,18 +591,8 @@ func (r *Runner) Run(ctx context.Context, st *State) *State {
 				return st
 			}
 			verifyFails++
-			st.Messages = append(st.Messages, llm.Message{
-				Role:      "system",
-				Content:   verifyNudge(verifyDetail, verifyFails),
-				Timestamp: time.Now().Unix(),
-			})
 			if verifyFails >= maxVerifyFails {
-				st.Phase = PhaseFailed
-				st.StopReason = fmt.Sprintf(
-					"verify 连续 %d 次未通过，停下来交给人：%s", verifyFails, clipReason(verifyDetail))
-				r.emit(Event{Kind: "failed", Phase: st.Phase, Iter: st.Iteration, Reason: st.StopReason})
-				r.checkpoint(runCtx, st)
-				return st
+				return r.finishUnverified(runCtx, st, "", verifyDetail)
 			}
 		case verifyOK:
 			verifyFails = 0
@@ -694,25 +624,32 @@ func isRepeatBlock(content string) bool {
 	return strings.Contains(content, "identical arguments") || strings.Contains(content, "已经用相同参数执行过")
 }
 
-// maxVerifyFails 是 verify 连续失败的容忍上限。
-// 3 次足够覆盖"改一处 → 红 → 再改 → 还红"的正常迭代；再红就是方向错了，
-// 继续跑只会烧预算，也会诱使它去改测试。
+// maxVerifyFails 是同一次运行里 verify 连续未通过的上限。
+// 到了就结束这一轮并标明还没验证，不再催模型改代码。
 const maxVerifyFails = 3
+
+// unverifiedMark 标在回答旁边：原文不动，只说明检查还没通过。
+const unverifiedMark = "改动还没验证"
 
 // maxTruncRetries 是输出截断的连续重试上限（对齐 pi：截断不硬失败，引导拆小重试）。
 const maxTruncRetries = 3
 
-// verifyNudge 把失败事实压成一条给模型看的系统消息。
-func verifyNudge(detail string, n int) string {
-	d := strings.TrimSpace(detail)
-	if len([]rune(d)) > 600 {
-		d = string([]rune(d)[:600]) + "…"
+func (r *Runner) finishUnverified(runCtx context.Context, st *State, answer, detail string) *State {
+	st.Phase = PhaseDone
+	st.FinalText = answer
+	st.StopReason = unverifiedMark
+	note := unverifiedMark + "。回答保持原文。要接着修，再发一句。"
+	if d := clipReason(detail); d != "" && d != "(无说明)" {
+		note += "\n" + d
 	}
-	return fmt.Sprintf("[verify 未通过 · 第 %d/%d 次] %s\n\n"+
-		"这次改动还没完成，verify 通过之前不要宣布完成，也不要把失败解释成与本次改动无关然后结束。"+
-		"失败来自环境（读不了目录、磁盘满、命令不存在）时停下来，保留原来的错误，不要改代码绕过，也不要宣称完成。"+
-		"存量的 vet 或测试红灯由 verify 自己标成通过，不要在这里自行判断。",
-		n, maxVerifyFails, d)
+	st.Messages = append(st.Messages, llm.Message{
+		Role:      "system",
+		Content:   note,
+		Timestamp: time.Now().Unix(),
+	})
+	r.emit(Event{Kind: "done", Phase: st.Phase, Iter: st.Iteration, Text: answer, Reason: st.StopReason})
+	r.checkpoint(runCtx, st)
+	return st
 }
 
 // clipReason 把失败原因压成一行，终止理由要能直接摆在界面上。
@@ -1383,22 +1320,7 @@ func detectImageMIME(raw []byte) string {
 	return "image/png"
 }
 
-func claimsUngroundedMeasurement(text string) bool {
-	if len(text) < 40 {
-		return false
-	}
-	for _, kw := range []string{
-		"全栈实测", "全部实测", "实测定位", "实测数据", "实测证据",
-		"实测耗时", "已实测验证", "基于实测", "全景扫描", "files searched",
-	} {
-		if strings.Contains(text, kw) {
-			return true
-		}
-	}
-	return false
-}
-
-// IsCodePath 判断一个路径是不是代码文件。改了代码文件，收尾前就要 verify。
+// IsCodePath 判断一个路径是不是代码文件。改了代码文件，收尾时若 verify 没通过就标明。
 // 导出给派活那一侧用：子任务替父会话改了什么，要按同一个口径算。
 func IsCodePath(p string) bool {
 	return tool.IsCodePath(p)
