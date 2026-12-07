@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"multi-agent-desktop/internal/agent"
+	"multi-agent-desktop/internal/loop"
 )
 
 // 端到端链路：用户点发送 → Manager 入队 → worker 执行 → 事件派发到前端。
@@ -22,6 +23,7 @@ import (
 func TestSendMessageEndToEnd(t *testing.T) {
 	s := newWiredTestAPI(t)
 
+	s.mgr.SetTestModel(loop.FixedModel{})
 	a := s.mgr.CreateWithBackend("e2e-1", "端到端", "通用开发助手", "mock")
 	if a == nil {
 		t.Fatal("创建 agent 失败")
@@ -92,6 +94,7 @@ func TestSendMessageEndToEnd(t *testing.T) {
 // 连发两条消息，第二条也必须被执行 —— 证明 worker 在第一条之后还活着。
 func TestConsecutiveMessagesBothProcessed(t *testing.T) {
 	s := newWiredTestAPI(t)
+	s.mgr.SetTestModel(loop.FixedModel{})
 	a := s.mgr.CreateWithBackend("e2e-2", "连发", "通用开发助手", "mock")
 
 	for _, text := range []string{"第一条", "第二条"} {
@@ -99,6 +102,13 @@ func TestConsecutiveMessagesBothProcessed(t *testing.T) {
 			AgentID: "e2e-2", Text: text,
 		}); err != nil {
 			t.Fatalf("Prompt(%q): %v", text, err)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if a.Snapshot().Status == agent.StatusIdle {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
 	}
 

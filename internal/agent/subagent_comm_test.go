@@ -16,6 +16,7 @@ func TestSubAgentCreateAndCommunicate(t *testing.T) {
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	t.Cleanup(m.drainTest)
 	parent := m.Create("p", "主", "统筹")
+	useEcho(m)
 	parent.Backend = "mock"
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -35,6 +36,7 @@ func TestSubAgentCreateAndCommunicate(t *testing.T) {
 
 	// 用 mock 执行器保证这一轮真的产出 assistant 文本（loop backend 在 mock provider 下会直接报错）
 	helper.mu.Lock()
+	useEcho(m)
 	helper.Backend = "mock"
 	helper.mu.Unlock()
 
@@ -84,6 +86,7 @@ func TestSubAgentParallelFanOutNoCrossTalk(t *testing.T) {
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	t.Cleanup(m.drainTest)
 	parent := m.Create("p", "主", "统筹")
+	useEcho(m)
 	parent.Backend = "mock"
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -102,6 +105,7 @@ func TestSubAgentParallelFanOutNoCrossTalk(t *testing.T) {
 			t.Fatalf("FindByName %s: %v", n, err)
 		}
 		h.mu.Lock()
+		useEcho(m)
 		h.Backend = "mock"
 		h.mu.Unlock()
 	}

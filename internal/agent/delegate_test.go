@@ -41,7 +41,7 @@ func TestDelegateRunsTasksInParallel(t *testing.T) {
 	if err := m.SetAgentWorkDir(parent.ID, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 
 	res := callDelegate(t, m, parent.ID, "", delegateInput("isolated",
 		map[string]string{"name": "查前端", "role": "前端", "task": "找出所有按钮组件"},
@@ -112,7 +112,7 @@ func TestDelegateRejectsWhenNoCapacity(t *testing.T) {
 		c.Status = StatusRunning
 		c.mu.Unlock()
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 
 	res := callDelegate(t, m, parent.ID, "", delegateInput("",
 		map[string]string{"task": "a"},
@@ -139,7 +139,7 @@ func TestUserSessionsDoNotBlockDelegation(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		m.Create("", "用户自建"+string(rune('A'+i)), "")
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 
 	res := callDelegate(t, m, parent.ID, "", delegateInput("", map[string]string{"task": "a"}))
 	if res.Status != tool.StatusOK {
@@ -275,7 +275,7 @@ func TestSpawnParentTimeoutKeepsChildRunning(t *testing.T) {
 	m := newTestManager(t)
 	parent := m.Create("", "主会话", "")
 	_ = m.SetAgentWorkDir(parent.ID, t.TempDir())
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Millisecond)
 	defer cancel()
@@ -308,7 +308,7 @@ func TestDelegateReadModeCreatesNoSessionOrWorktree(t *testing.T) {
 	if err := m.SetAgentWorkDir(parent.ID, repo); err != nil {
 		t.Fatal(err)
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 
 	res := callDelegate(t, m, parent.ID, "", delegateInput("read",
 		map[string]string{"name": "调研handler", "role": "后端", "task": "分析目录里的 handler 都在哪，总结成清单"},
@@ -353,7 +353,7 @@ func TestDelegateIsolatedModeSpawnsSessionAndWorktree(t *testing.T) {
 	if err := m.SetAgentWorkDir(parent.ID, repo); err != nil {
 		t.Fatal(err)
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 	t.Cleanup(func() {
 		for _, a := range m.List() {
 			if sn := a.Snapshot(); sn.Worktree != "" {
@@ -464,7 +464,7 @@ func TestReadModeCancelledWithParent(t *testing.T) {
 	m := newTestManager(t)
 	parent := m.Create("", "主会话", "")
 	_ = m.SetAgentWorkDir(parent.ID, t.TempDir())
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // 父已经停止
@@ -497,7 +497,7 @@ func TestDelegateIsolatedDoesNotDoubleCreateWhenModeAll(t *testing.T) {
 	if err := m.SetAgentWorkDir(parent.ID, repo); err != nil {
 		t.Fatal(err)
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 	t.Cleanup(func() {
 		for _, a := range m.List() {
 			if sn := a.Snapshot(); sn.Worktree != "" {
@@ -541,7 +541,7 @@ func TestDelegateParallelDefaultsBackgroundUnlessForeground(t *testing.T) {
 	m := newTestManager(t)
 	parent := m.Create("", "主会话", "工程师")
 	_ = m.SetAgentWorkDir(parent.ID, t.TempDir())
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 
 	twoTasks := []map[string]string{
 		{"name": "甲", "task": "查一"},

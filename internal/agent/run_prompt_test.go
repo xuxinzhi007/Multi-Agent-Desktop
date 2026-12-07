@@ -17,6 +17,7 @@ func TestRunPromptReturnsAssistantText(t *testing.T) {
 		mu.Unlock()
 	})
 	a := m.Create("a1", "飞书", "助手")
+	useEcho(m)
 	a.Backend = "mock"
 
 	text, err := m.RunPrompt(context.Background(), "a1", "你好")

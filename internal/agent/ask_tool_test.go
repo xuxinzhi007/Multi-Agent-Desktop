@@ -15,6 +15,7 @@ func TestAskAgentReturnsPeerReply(t *testing.T) {
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	a := m.Create("a", "甲", "r")
 	b := m.Create("b", "乙", "r")
+	useEcho(m)
 	b.Backend = "mock"
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -71,6 +72,7 @@ func TestAskAgentAdoptsCallerWorkDir(t *testing.T) {
 	a := m.Create("a", "甲", "r")
 	b := m.Create("b", "乙", "r")
 	b.mu.Lock()
+	useEcho(m)
 	b.Backend = "mock"
 	b.mu.Unlock()
 	if err := m.SetAgentWorkDir(a.ID, "/proj/caller"); err != nil {
@@ -96,6 +98,7 @@ func TestAskAgentKeepsDirWhenCallerHasNone(t *testing.T) {
 	m.Create("a", "甲", "r")
 	b := m.Create("b", "乙", "r")
 	b.mu.Lock()
+	useEcho(m)
 	b.Backend = "mock"
 	b.mu.Unlock()
 	if err := m.SetAgentWorkDir(b.ID, "/proj/old"); err != nil {
@@ -146,6 +149,7 @@ func TestAskAgentEmitsSubtaskProgressEvents(t *testing.T) {
 	parent := m.Create("p", "主会话", "统筹")
 	child := m.create("c", "data-workflow 阅读", "阅读", parent.ID)
 	child.mu.Lock()
+	useEcho(m)
 	child.Backend = "mock"
 	child.mu.Unlock()
 
@@ -195,6 +199,7 @@ func TestAskAgentDoesNotRecreateWorktreeWhenAlreadyIsolated(t *testing.T) {
 	parent := m.Create("a", "甲", "r")
 	child := m.create("b", "乙", "r", parent.ID)
 	child.mu.Lock()
+	useEcho(m)
 	child.Backend = "mock"
 	child.mu.Unlock()
 	if err := m.SetAgentWorkDir(parent.ID, repo); err != nil {

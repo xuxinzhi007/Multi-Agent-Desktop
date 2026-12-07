@@ -299,6 +299,7 @@ func TestE2EDoubleSteerKeepsBothMessages(t *testing.T) {
 func TestEnqueueWithoutSteerChannelDoesNotPanic(t *testing.T) {
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	a := m.Create("n", "T", "r")
+	useEcho(m)
 	a.Backend = "mock"
 
 	for i := 0; i < 2; i++ {

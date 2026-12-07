@@ -20,6 +20,7 @@ import (
 	"multi-agent-desktop/internal/config"
 	"multi-agent-desktop/internal/knowledge"
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/loop"
 	"multi-agent-desktop/internal/tool"
 )
 
@@ -700,6 +701,7 @@ func TestSendToChannelDoesNotDuplicateChannel(t *testing.T) {
 
 	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "r"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
+		s.mgr.SetTestModel(loop.FixedModel{})
 		raw.Backend = "mock"
 	}
 	ch := s.CreateChannel("g", []string{a.ID}, "")
@@ -753,6 +755,7 @@ func TestChannelReplyLandsInChannel(t *testing.T) {
 
 	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
+		s.mgr.SetTestModel(loop.FixedModel{})
 		raw.Backend = "mock"
 	}
 	ch := s.CreateChannel("测试群", []string{a.ID}, "")
@@ -796,6 +799,7 @@ func TestSendToChannelTranscriptExcludesCurrent(t *testing.T) {
 
 	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A1", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
+		s.mgr.SetTestModel(loop.FixedModel{})
 		raw.Backend = "mock"
 	}
 	ch := s.CreateChannel("测试群", []string{a.ID}, "")
@@ -853,6 +857,7 @@ func TestMockPromptDoesNotLeaveAgentBlocked(t *testing.T) {
 
 	a, _ := s.CreateAgent(CreateAgentRequest{Name: "A", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
+		s.mgr.SetTestModel(loop.FixedModel{})
 		raw.Backend = "mock"
 	}
 	if err := s.PromptAgent(context.Background(), PromptRequest{AgentID: a.ID, Text: "你好"}); err != nil {
@@ -886,6 +891,7 @@ func TestGroupReplyStaysOutOfPrivate(t *testing.T) {
 	other, _ := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
 	for _, id := range []string{speaker.ID, other.ID} {
 		if raw, ok := s.mgr.Get(id); ok {
+			s.mgr.SetTestModel(loop.FixedModel{})
 			raw.Backend = "mock"
 		}
 	}
@@ -941,6 +947,7 @@ func TestPrivateSendDoesNotTouchChannels(t *testing.T) {
 
 	a, _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
 	if raw, ok := s.mgr.Get(a.ID); ok {
+		s.mgr.SetTestModel(loop.FixedModel{})
 		raw.Backend = "mock"
 	}
 	ch := s.CreateChannel("设计群", []string{a.ID}, "")
@@ -987,6 +994,7 @@ func TestRouteShowsForwardInBothSessions(t *testing.T) {
 	to, _ := s.CreateAgent(CreateAgentRequest{Name: "B", Role: "r"})
 	for _, id := range []string{from.ID, to.ID} {
 		if raw, ok := s.mgr.Get(id); ok {
+			s.mgr.SetTestModel(loop.FixedModel{})
 			raw.Backend = "mock"
 		}
 	}
@@ -1121,6 +1129,7 @@ func TestGroupImageStaysOutOfPrivate(t *testing.T) {
 	other, _ := s.CreateAgent(CreateAgentRequest{Name: "乙", Role: "前端"})
 	for _, id := range []string{speaker.ID, other.ID} {
 		raw, _ := s.mgr.Get(id)
+		s.mgr.SetTestModel(loop.FixedModel{})
 		raw.Backend = "mock"
 		raw.LLMCfg = &llm.Config{Provider: "mock", Model: "gpt-4o"}
 	}
@@ -1170,6 +1179,7 @@ func TestGroupBlindDoesNotPost(t *testing.T) {
 	defer stopAll(t, s)
 	speaker, _ := s.CreateAgent(CreateAgentRequest{Name: "甲", Role: "后端"})
 	raw, _ := s.mgr.Get(speaker.ID)
+	s.mgr.SetTestModel(loop.FixedModel{})
 	raw.Backend = "mock"
 	raw.LLMCfg = &llm.Config{Provider: "qoder", Model: "Qwen3.8-Max"}
 	ch := s.CreateChannel("设计群", []string{speaker.ID}, "")

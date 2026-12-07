@@ -57,7 +57,7 @@ func (a *Agent) executeNativeRuntime(m *Manager, runCtx context.Context, in turn
 		_ = sess.Cancel("")
 	}()
 
-	if err := sess.Prompt(runCtx, rt.Prompt{Text: in.Text}); err != nil {
+	if err := sess.Prompt(runCtx, rt.Prompt{Text: in.Text}); err != nil && runCtx.Err() == nil {
 		m.finish(a, StatusError, runtimePromptError(err))
 		return
 	}
@@ -150,6 +150,11 @@ func (a *Agent) executeNativeRuntime(m *Manager, runCtx context.Context, in turn
 			Reason: out.StopReason})
 		m.finish(a, StatusError, "预算用尽："+out.StopReason)
 	default:
+		if runCtx.Err() != nil {
+			a.noteStop("已停止")
+			a.setIdleOrQueued(m)
+			break
+		}
 		m.emit("agent.loop", wire.AgentLoopEvent{
 			ID: a.ID, Kind: "failed", Iter: out.Iteration,
 			Reason: out.StopReason})
@@ -172,11 +177,16 @@ type nativeLoopBundle struct {
 func prepareNativeLoop(m *Manager, a *Agent, runCtx context.Context, in turnInput) (*nativeLoopBundle, string) {
 	text, channelID := in.Text, in.ChannelID
 	cfg := a.EffectiveLLM(m)
-	if m.testModel == nil && (cfg.Provider == "mock" || cfg.Provider == "" || cfg.Model == "") {
-		return nil, "这个会话还没有模型"
+	if m.testModel == nil {
+		if err := llmReject(cfg); err != nil {
+			return nil, err.Error()
+		}
 	}
 
 	workDir := a.EffectiveWorkDir(m)
+	if workDir == "" && m.testModel != nil {
+		workDir = os.TempDir()
+	}
 	if workDir == "" {
 		return nil, "这个会话还没有文件夹"
 	}

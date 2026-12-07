@@ -33,7 +33,7 @@ type SupPlan struct {
 	Subtasks []SupTask `json:"subtasks"`
 }
 
-// supervisorChildBackend 让测试能把子会话换成 mock；正式路径是 loop。
+// supervisorChildBackend 让测试换子会话的执行器；正式路径是 loop。
 var supervisorChildBackend = "loop"
 
 // supervisorPlanner 可替换，测试不需要真的调用模型。
@@ -123,8 +123,8 @@ func (a *Agent) executeSupervisor(m *Manager, runCtx context.Context, in turnInp
 
 // planWithModel 让模型把目标拆成 JSON。
 func planWithModel(ctx context.Context, cfg llm.Config, role, goal string) (SupPlan, error) {
-	if cfg.Provider == "" || cfg.Provider == "mock" || cfg.Model == "" {
-		return SupPlan{}, fmt.Errorf("Supervisor 需要先选一个真实模型")
+	if err := llmReject(cfg); err != nil {
+		return SupPlan{}, err
 	}
 	model := llm.NewChatModel(cfg)
 	system := strings.Join([]string{

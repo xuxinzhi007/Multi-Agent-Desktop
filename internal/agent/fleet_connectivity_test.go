@@ -19,6 +19,7 @@ func buildFleet(t *testing.T, m *Manager, names []string) []*Agent {
 	for _, n := range names {
 		a := m.Create("", n, "role-"+n)
 		a.mu.Lock()
+		useEcho(m)
 		a.Backend = "mock"
 		a.mu.Unlock()
 		out = append(out, a)
@@ -116,8 +117,10 @@ func TestFleetAddressingErrors(t *testing.T) {
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	t.Cleanup(m.drainTest)
 	self := m.Create("s", "自己", "r")
+	useEcho(m)
 	self.Backend = "mock"
 	other := m.Create("o", "别人", "r")
+	useEcho(m)
 	other.Backend = "mock"
 
 	cases := []struct{ desc, payload string }{

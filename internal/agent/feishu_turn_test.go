@@ -95,6 +95,7 @@ func TestFeishuTurnLandsInSessionWithoutRoomDump(t *testing.T) {
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	t.Cleanup(m.drainTest)
 	a := m.Create("a1", "甲", "")
+	useEcho(m)
 	a.Backend = "mock"
 
 	if _, err := m.RunPrompt(context.Background(), a.ID, "本地先说一句"); err != nil {

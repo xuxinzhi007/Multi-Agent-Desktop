@@ -10,7 +10,36 @@ import (
 	"time"
 
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/loop"
 )
+
+func TestUnknownBackendFails(t *testing.T) {
+	m := newTestManager(t)
+	a := m.CreateWithBackend("a", "A", "r", "nope")
+	if err := m.SetAgentWorkDir(a.ID, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Prompt(context.Background(), PromptRequest{AgentID: a.ID, Text: "hi"}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if a.Snapshot().Status == StatusError {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sn := a.Snapshot()
+	if sn.Status != StatusError || !strings.Contains(sn.LastError, "不认识的执行器") {
+		t.Fatalf("status=%s last=%q", sn.Status, sn.LastError)
+	}
+}
+
+func useEcho(m *Manager) {
+	if m != nil && m.testModel == nil {
+		m.testModel = loop.FixedModel{}
+	}
+}
 
 func newTestManager(t *testing.T) *Manager {
 	t.Helper()
@@ -117,6 +146,7 @@ func TestQueueSerialOrder(t *testing.T) {
 	})
 
 	a := m.Create("a1", "T", "r")
+	useEcho(m)
 	a.Backend = "mock"
 	for _, text := range []string{"one", "two", "three"} {
 		if err := m.Prompt(context.Background(), PromptRequest{AgentID: a.ID, Text: text}); err != nil {
@@ -224,6 +254,7 @@ func TestStopReturnsToIdleAndStaysThere(t *testing.T) {
 	})
 
 	a := m.Create("", "T", "r")
+	useEcho(m)
 	a.Backend = "mock"
 	if err := m.Prompt(context.Background(), PromptRequest{AgentID: a.ID, Text: "hi"}); err != nil {
 		t.Fatalf("Prompt: %v", err)
@@ -261,6 +292,7 @@ func TestStopReturnsToIdleAndStaysThere(t *testing.T) {
 func TestPromptAfterStopWorks(t *testing.T) {
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	a := m.Create("", "T", "r")
+	useEcho(m)
 	a.Backend = "mock"
 
 	if err := m.Prompt(context.Background(), PromptRequest{AgentID: a.ID, Text: "first"}); err != nil {
@@ -294,6 +326,7 @@ func TestPromptAfterStopWorks(t *testing.T) {
 func TestChannelTurnShowsBusyGroup(t *testing.T) {
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	a := m.Create("", "甲", "r")
+	useEcho(m)
 	a.Backend = "mock"
 	if err := m.Prompt(context.Background(), PromptRequest{
 		AgentID: a.ID, Text: "你好", ChannelID: "ch1", ChannelName: "设计群",
@@ -314,6 +347,7 @@ func TestChannelTurnShowsBusyGroup(t *testing.T) {
 func TestPrivateWaitsBehindChannelTurn(t *testing.T) {
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	a := m.Create("", "甲", "r")
+	useEcho(m)
 	a.Backend = "mock"
 	if err := m.Prompt(context.Background(), PromptRequest{
 		AgentID: a.ID, Text: "## 群聊上下文\n你: 你好", ChannelID: "ch1", ChannelName: "设计群",
@@ -367,6 +401,7 @@ func TestPrivateWaitsBehindChannelTurn(t *testing.T) {
 func TestStopInterruptsCurrentTurn(t *testing.T) {
 	m := NewManager(llm.Config{Provider: "mock"}, func(string, any) {})
 	a := m.Create("", "甲", "r")
+	useEcho(m)
 	a.Backend = "mock"
 	if err := m.Prompt(context.Background(), PromptRequest{
 		AgentID: a.ID, Text: "你好", ChannelID: "ch1", ChannelName: "设计群",

@@ -19,7 +19,7 @@ func TestDelegateBackgroundReturnsImmediately(t *testing.T) {
 	if err := m.SetAgentWorkDir(parent.ID, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 
 	started := time.Now()
 	res := callDelegate(t, m, parent.ID, "", map[string]any{
@@ -53,7 +53,7 @@ func TestDelegateBackgroundDeliversSummaryToParent(t *testing.T) {
 	if err := m.SetAgentWorkDir(parent.ID, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 
 	var mu sync.Mutex
 	var seenBatchDone bool
@@ -113,7 +113,7 @@ func TestDelegateForegroundStillWaits(t *testing.T) {
 	if err := m.SetAgentWorkDir(parent.ID, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 
 	res := callDelegate(t, m, parent.ID, "", map[string]any{
 		"mode": "read",
@@ -139,7 +139,7 @@ func TestDelegateBackgroundSurvivesParentRunContext(t *testing.T) {
 	if err := m.SetAgentWorkDir(parent.ID, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 
 	// 模拟「父会话这一轮结束，ctx 被取消」：后台任务不能跟着死。
 	ctx, cancel := context.WithCancel(context.Background())

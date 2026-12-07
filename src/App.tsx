@@ -128,10 +128,7 @@ export default function App() {
     runtime: RuntimeKind = 'native',
     acp?: AcpForm,
   ) => {
-    const created = await s.send<Agent | null>(
-      backend === 'mock' ? 'agent.create' : 'agent.createCLI',
-      backend === 'mock' ? { name, role } : { name, role, backend },
-    )
+    const created = await s.send<Agent | null>('agent.createCLI', { name, role, backend })
     // 两阶段：先创建，再写入会话级工作目录（避免改 CreateAgentRequest 形状）
     if (created && workDir) {
       await s.send('agent.workDir', { id: created.id, dir: workDir })

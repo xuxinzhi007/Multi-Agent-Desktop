@@ -814,37 +814,11 @@ func (m *Manager) runTransient(ctx context.Context, parent *Agent, t spawnTask, 
 	}
 	// testModel 是测试替身：有它就直接进真实 loop，不看 provider 配了什么。
 	if m.testModel == nil {
-		if cfg.Provider == "mock" {
-			return runTransientMock(ctx, m, a, brief)
-		}
-		if cfg.Provider == "" || cfg.Model == "" {
-			return "", spawnError{"这个会话还没有模型"}
+		if err := llmReject(cfg); err != nil {
+			return "", spawnError{err.Error()}
 		}
 	}
 	return m.runTransientLoop(ctx, parent, batchID, a, t, brief, cfg, log)
-}
-
-// runTransientMock 是内置示例模型的直通路径：不经过 loop 治理，只把 mock 流收集成文本。
-// 正式模型走 runTransientLoop；这条路径只服务测试与未配模型时的兜底体验。
-func runTransientMock(ctx context.Context, m *Manager, a *Agent, brief string) (string, error) {
-	client := llm.New(llm.Config{Provider: "mock"})
-	stream, err := client.Stream(ctx, []llm.Message{
-		{Role: "system", Content: loopSystemPrompt(
-			identity{Name: a.Name, ID: a.ID, Role: a.Role},
-			a.EffectiveWorkDir(m), a.EffectiveExtraDirs(), false)},
-		{Role: "user", Content: brief, Timestamp: time.Now().Unix()},
-	})
-	if err != nil {
-		return "", err
-	}
-	var full strings.Builder
-	for chunk := range stream {
-		if chunk.Err != "" {
-			return "", errors.New(chunk.Err)
-		}
-		full.WriteString(chunk.Delta)
-	}
-	return strings.TrimSpace(full.String()), nil
 }
 
 // fileChange 是临时子任务对一个文件的累计改动。

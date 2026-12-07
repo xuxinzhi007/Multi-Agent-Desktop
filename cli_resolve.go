@@ -83,7 +83,7 @@ func ensureAgentModelReady(mgr *agent.Manager, a *agent.Agent) {
 		return
 	}
 	rawCur := a.EffectiveLLM(mgr)
-	if rawCur.Provider != "" && rawCur.Model != "" && rawCur.Provider != "mock" {
+	if modelChosen(rawCur) {
 		cur := llm.ApplyDefaults(rawCur)
 		if cur.Model != rawCur.Model {
 			_ = mgr.SetAgentLLM(a.ID, cur)
@@ -91,7 +91,7 @@ func ensureAgentModelReady(mgr *agent.Manager, a *agent.Agent) {
 		return
 	}
 	remembered := mgr.LLMConfig()
-	if remembered.Provider != "" && remembered.Model != "" && remembered.Provider != "mock" {
+	if modelChosen(remembered) {
 		_ = mgr.SetAgentLLM(a.ID, remembered)
 		return
 	}
@@ -255,7 +255,7 @@ func providerDefaultModel(p llm.Config) llm.Config {
 
 func providerReadyForCLI(p llm.Config) bool {
 	p = providerDefaultModel(p)
-	if p.Provider == "" || p.Provider == "mock" || p.Model == "" {
+	if !modelChosen(p) {
 		return false
 	}
 	if p.Provider == llm.DoubaoCLIProvider {
@@ -269,14 +269,21 @@ func providerReadyForCLI(p llm.Config) bool {
 	return p.APIKey != ""
 }
 
+func modelChosen(cfg llm.Config) bool {
+	if _, dropped := llm.DroppedProvider(cfg.Provider); dropped || cfg.Provider == "" || cfg.Model == "" {
+		return false
+	}
+	return true
+}
+
 func withoutRemovedLocalProviders(current llm.Config, providers []llm.Config) (llm.Config, []llm.Config) {
 	filtered := make([]llm.Config, 0, len(providers))
 	for _, p := range providers {
-		if !llm.IsRemovedLocalProvider(p.Provider) {
+		if _, dropped := llm.DroppedProvider(p.Provider); !dropped {
 			filtered = append(filtered, p)
 		}
 	}
-	if llm.IsRemovedLocalProvider(current.Provider) {
+	if _, dropped := llm.DroppedProvider(current.Provider); dropped {
 		current = llm.Config{}
 		if best, ok := pickBestCLIProvider(filtered); ok {
 			current = best
@@ -292,7 +299,10 @@ func migrateRemovedLocalSessions(mgr *agent.Manager) {
 	best, hasBest := pickBestCLIProvider(mgr.Providers())
 	for _, a := range mgr.List() {
 		cfg := a.Snapshot().LLMCfg
-		if cfg == nil || !llm.IsRemovedLocalProvider(cfg.Provider) {
+		if cfg == nil {
+			continue
+		}
+		if _, dropped := llm.DroppedProvider(cfg.Provider); !dropped {
 			continue
 		}
 		next := llm.Config{}
@@ -333,7 +343,7 @@ func resolvedCLIModel(mgr *agent.Manager, agentID string) (llm.Config, bool) {
 		}
 	}
 	remembered := mgr.LLMConfig()
-	if remembered.Provider != "" && remembered.Model != "" && remembered.Provider != "mock" {
+	if modelChosen(remembered) {
 		if cfg, ok := displayableCLIModel(remembered); ok {
 			return cfg, true
 		}
@@ -353,7 +363,7 @@ func resolvedCLIModel(mgr *agent.Manager, agentID string) (llm.Config, bool) {
 // mock 和空厂商不算；模型名可按厂商默认值补上。不要求此刻网络可达。
 func displayableCLIModel(raw llm.Config) (llm.Config, bool) {
 	cfg := providerDefaultModel(raw)
-	if cfg.Provider == "" || cfg.Provider == "mock" {
+	if _, dropped := llm.DroppedProvider(cfg.Provider); dropped || cfg.Provider == "" {
 		return llm.Config{}, false
 	}
 	if cfg.Model == "" && cfg.Provider != llm.DoubaoCLIProvider {
@@ -482,7 +492,7 @@ func applyCLIPermission(mgr *agent.Manager, id, want string) error {
 // rememberUserModel 把这次选中的模型记成下次新建会话的默认。
 // 不把密钥再抄一份：地址和 Key 仍从已保存的厂商连接里补。
 func rememberUserModel(mgr *agent.Manager, cfg llm.Config) {
-	if mgr == nil || cfg.Provider == "" || cfg.Provider == "mock" || cfg.Model == "" {
+	if mgr == nil || !modelChosen(cfg) {
 		return
 	}
 	kept := llm.Config{Provider: cfg.Provider, Model: cfg.Model, Thinking: cfg.Thinking, BaseURL: cfg.BaseURL}
@@ -535,7 +545,7 @@ func latestRememberedModel(mgr *agent.Manager) (llm.Config, bool) {
 			continue
 		}
 		cfg := sn.LLMCfg
-		if cfg.Provider == "" || cfg.Model == "" || cfg.Provider == "mock" {
+		if !modelChosen(*cfg) {
 			continue
 		}
 		at := sessionActivity(a)

@@ -1774,10 +1774,6 @@ func main() {
 	effective := config.ApplyEnv(settings.Get())
 	builtin.SetSearch(builtin.SearchSettings{Provider: effective.Search.Provider, APIKey: effective.Search.APIKey})
 	proc.SetDefaultTimeout(time.Duration(effective.CommandTimeoutMs) * time.Millisecond)
-	if effective.LLM.Provider == "mock" {
-		effective.LLM = llm.Config{}
-		_ = settings.SetLLM(effective.LLM)
-	}
 	if len(effective.Providers) == 0 && effective.LLM.Provider != "" {
 		effective.Providers = []llm.Config{effective.LLM}
 	}

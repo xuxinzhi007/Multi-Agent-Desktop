@@ -6,7 +6,7 @@ import (
 )
 
 func TestContextLimitUsesWindowOrProvider(t *testing.T) {
-	if got := ContextLimit(Config{Provider: "mock"}); got != 8192 {
+	if got := ContextLimit(Config{Provider: "mock"}); got != 32768 {
 		t.Fatalf("mock=%d", got)
 	}
 	if got := ContextLimit(Config{Provider: "mock", ContextWindow: 16384}); got != 16384 {

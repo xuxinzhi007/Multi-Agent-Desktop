@@ -260,7 +260,7 @@ running / queued --BlockAgent--> blocked
 工具表按会话实际情况裁剪：到 `maxDelegateDepth` 时 `delegate` / `create_agent` **不出现在表里**，
 而不是调用时报错——省掉一轮白跑的模型调用。没有技能库时 `read_skill` / `save_skill` 同样不装。
 
-`mock` backend 仍走 `executeMock`，不调用这些工具。loop 配上 mock 或空模型，会直接报「这个会话还没有模型」。没有工作目录，或目录是主目录、盘符根、桌面、文稿、下载、图片、影片、音乐本身，这一轮报错。
+执行器只有 loop、supervisor、doubao。旧的 mock 读入后按 loop 跑；提供商是 mock、空、或已移除的本地模型时，这一轮直接报错，不编回复。没有工作目录，或目录是主目录、盘符根、桌面、文稿、下载、图片、影片、音乐本身，这一轮报错。
 
 防打转分两种：**参数不合 schema** 的失败标 `Meta.BadArgs`，单独计数、额度翻倍（写法问题，改一下就能继续）；
 真正的执行失败连续 3 轮无进展才终止。终止理由带上最后一次真实错误，不再是一句无信息量的「all failed」。

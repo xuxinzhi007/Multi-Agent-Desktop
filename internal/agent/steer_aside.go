@@ -383,8 +383,8 @@ func (m *Manager) completeAside(ctx context.Context, a *Agent, user llm.Message)
 		model = m.testAside
 	} else {
 		cfg := a.EffectiveLLM(m)
-		if cfg.Provider == "" || cfg.Provider == "mock" || cfg.Model == "" {
-			return "", fmt.Errorf("这个会话还没有可用的模型")
+		if err := llmReject(cfg); err != nil {
+			return "", err
 		}
 		model = llm.NewChatModel(cfg)
 	}

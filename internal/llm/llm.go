@@ -186,6 +186,18 @@ func IsRemovedLocalProvider(name string) bool {
 	return name == "llamacpp" || name == "ollama"
 }
 
+// DroppedProvider 是不能再调用的提供商。本地模型和内置示例都在这里，调用方只读这一句。
+func DroppedProvider(name string) (string, bool) {
+	switch name {
+	case "llamacpp", "ollama":
+		return name + " 本地模型已移除，请改用 Qoder 或其他已保存的云端模型", true
+	case "mock":
+		return "内置示例模型已移除，请选择已保存的模型", true
+	default:
+		return "", false
+	}
+}
+
 // IsLocalProvider 表示仍支持的本机能力：豆包 CLI 复用本机登录，不需要 API Key。
 func IsLocalProvider(name string) bool {
 	return name == DoubaoCLIProvider
@@ -219,17 +231,20 @@ func ApplyDefaults(cfg Config) Config {
 
 // httpClient 是所有 provider 共用的连接池。
 //
-// 必须共用：executeMock 每轮都 New 一个 client，如果每个实例自带
-// 一个 *http.Client，连接池仍然每轮重建，服务端主动关掉旧连接后
-// 下一条请求就可能撞上 `server closed idle connection`。
-// 池只有一份，才能跨会话、跨轮次复用已经建好的连接。
+// 必须共用：每轮都 New 一个 client，如果每个实例自带一个 *http.Client，
+// 连接池仍然每轮重建，服务端主动关掉旧连接后下一条请求就可能撞上
+// `server closed idle connection`。池只有一份，才能跨会话、跨轮次复用已经建好的连接。
 var httpClient = &http.Client{}
 
-// New 按配置造 client。空 provider 与 mock 使用 mock。不认识的名字返回会报错的客户端，不假装连上了模型。
+// New 按配置造 client。空提供商、已移除的提供商、不认识的名字都返回会报错的客户端，不编回复。
 func New(cfg Config) Client {
+	if reason, dropped := DroppedProvider(cfg.Provider); dropped {
+		return &rejectedClient{name: cfg.Provider, reason: reason}
+	}
+	if cfg.Provider == "" {
+		return &rejectedClient{reason: "这个会话还没有模型"}
+	}
 	switch cfg.Provider {
-	case "llamacpp", "ollama":
-		return &removedLocalClient{provider: cfg.Provider}
 	case "openai", "deepseek", "claude":
 		return &openAICompat{name: cfg.Provider, cfg: cfg, client: httpClient}
 	case "doubao":
@@ -238,11 +253,34 @@ func New(cfg Config) Client {
 	case "qoder":
 		cfg = ApplyDefaults(cfg)
 		return &qoderClient{cfg: cfg, client: httpClient}
-	case "", "mock":
-		return &mockClient{}
 	default:
 		return &unknownProviderClient{provider: cfg.Provider}
 	}
+}
+
+type rejectedClient struct {
+	name   string
+	reason string
+}
+
+func (c *rejectedClient) Name() string {
+	if c.name != "" {
+		return c.name
+	}
+	return "rejected"
+}
+func (c *rejectedClient) Stream(context.Context, []Message) (<-chan Chunk, error) {
+	return nil, errors.New(c.reason)
+}
+
+func rejectProvider(name string) error {
+	if name == "" {
+		return errors.New("这个会话还没有模型")
+	}
+	if reason, dropped := DroppedProvider(name); dropped {
+		return errors.New(reason)
+	}
+	return nil
 }
 
 type unknownProviderClient struct{ provider string }
@@ -250,11 +288,4 @@ type unknownProviderClient struct{ provider string }
 func (c *unknownProviderClient) Name() string { return c.provider }
 func (c *unknownProviderClient) Stream(context.Context, []Message) (<-chan Chunk, error) {
 	return nil, fmt.Errorf("不认识的模型提供商 %q，没有调用模型", c.provider)
-}
-
-type removedLocalClient struct{ provider string }
-
-func (c *removedLocalClient) Name() string { return c.provider }
-func (c *removedLocalClient) Stream(context.Context, []Message) (<-chan Chunk, error) {
-	return nil, fmt.Errorf("%s 本地模型已移除，请改用 Qoder 或其他已保存的云端模型", c.provider)
 }

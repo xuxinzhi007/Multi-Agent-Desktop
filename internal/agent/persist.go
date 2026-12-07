@@ -286,7 +286,7 @@ func hydratePersisted(saved *Agent) *Agent {
 		Status:         StatusIdle,
 		CreatedAt:      saved.CreatedAt,
 		Messages:       saved.Messages,
-		Backend:        canonicalBackend(saved.Backend),
+		Backend:        canonicalBackendStored(saved.Backend),
 		Runtime:        DisplayRuntime(saved.Runtime),
 		ACP:            saved.ACP.Copy(),
 		WorkDir:        saved.WorkDir,

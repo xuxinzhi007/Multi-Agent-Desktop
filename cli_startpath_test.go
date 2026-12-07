@@ -15,6 +15,7 @@ import (
 	"multi-agent-desktop/internal/clitui"
 	"multi-agent-desktop/internal/config"
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/loop"
 )
 
 func TestEnsureCLIAgentCreatesOneInCwd(t *testing.T) {
@@ -404,6 +405,7 @@ func TestRunHeadlessOneShotPrompt(t *testing.T) {
 	})
 	t.Cleanup(mgr.Shutdown)
 	a := mgr.Create("agent-cli", "甲", "后端")
+	mgr.SetTestModel(loop.FixedModel{})
 	a.Backend = "mock"
 	if err := mgr.SetAgentWorkDir(a.ID, cwd); err != nil {
 		t.Fatal(err)

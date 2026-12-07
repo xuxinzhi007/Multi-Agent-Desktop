@@ -24,6 +24,7 @@ func TestPromptStoresImage(t *testing.T) {
 	a := m.Create("", "甲", "后端")
 	// Create 之后 goSave 已经在后台跑，写字段要走锁。
 	a.mu.Lock()
+	useEcho(m)
 	a.Backend = "mock"
 	a.LLMCfg = &llm.Config{Provider: "mock", Model: "gpt-4o"}
 	a.mu.Unlock()
@@ -83,6 +84,7 @@ func TestPromptSendsImageWithoutNameGate(t *testing.T) {
 	t.Cleanup(m.drainTest)
 	m.SetImageDir(t.TempDir())
 	a := m.Create("", "甲", "后端")
+	useEcho(m)
 	a.Backend = "mock"
 	a.LLMCfg = &llm.Config{Provider: "qoder", Model: "Qwen3.8-Max"}
 	png := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1}

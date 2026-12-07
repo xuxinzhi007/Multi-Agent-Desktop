@@ -47,8 +47,12 @@ func withPlanner(t *testing.T, fn func(context.Context, llm.Config, string, stri
 	t.Cleanup(func() { supervisorPlanner = prev })
 }
 
-func withChildBackend(t *testing.T, backend string) {
+func withChildBackend(t *testing.T, m *Manager, backend string) {
 	t.Helper()
+	if backend == "mock" {
+		backend = "loop"
+		useEcho(m)
+	}
 	prev := supervisorChildBackend
 	supervisorChildBackend = backend
 	t.Cleanup(func() { supervisorChildBackend = prev })
@@ -62,7 +66,7 @@ func TestSupervisorDecomposesAndAggregates(t *testing.T) {
 	if err := m.SetAgentWorkDir("sp", t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 	withPlanner(t, func(context.Context, llm.Config, string, string) (SupPlan, error) {
 		return SupPlan{Subtasks: []SupTask{
 			{Name: "前端", Role: "React 专家", Task: "写登录页"},
@@ -97,7 +101,7 @@ func TestSupervisorDecomposesAndAggregates(t *testing.T) {
 		if sn.ParentID != "sp" {
 			t.Fatalf("子会话 %s 的 ParentID = %q", sn.ID, sn.ParentID)
 		}
-		if sn.Backend != "mock" {
+		if sn.Backend != "loop" {
 			t.Fatalf("子会话 backend = %q", sn.Backend)
 		}
 		// 子会话收到的是展开后的任务说明，不是原句。
@@ -117,7 +121,7 @@ func TestSupervisorFallbackWhenPlanFails(t *testing.T) {
 		t.Fatal("没建出父会话")
 	}
 	_ = m.SetAgentWorkDir("sp", t.TempDir())
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 	withPlanner(t, func(context.Context, llm.Config, string, string) (SupPlan, error) {
 		return SupPlan{}, errors.New("模型坏了")
 	})
@@ -146,7 +150,7 @@ func TestSupervisorRespectsAgentCap(t *testing.T) {
 		c.Status = StatusRunning
 		c.mu.Unlock()
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 	withPlanner(t, func(context.Context, llm.Config, string, string) (SupPlan, error) {
 		return SupPlan{Subtasks: []SupTask{{Name: "A", Task: "a"}}}, nil
 	})
@@ -173,7 +177,7 @@ func TestSupervisorChildrenGetIsolatedWorktrees(t *testing.T) {
 	if err := m.SetAgentWorkDir("sp", repo); err != nil {
 		t.Fatal(err)
 	}
-	withChildBackend(t, "mock")
+	withChildBackend(t, m, "mock")
 	withPlanner(t, func(context.Context, llm.Config, string, string) (SupPlan, error) {
 		return SupPlan{Subtasks: []SupTask{
 			{Name: "one", Task: "第一件事"},

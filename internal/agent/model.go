@@ -6,7 +6,26 @@ import (
 	"fmt"
 
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/loop"
 )
+
+func llmReject(cfg llm.Config) error {
+	if reason, ok := llm.DroppedProvider(cfg.Provider); ok {
+		return fmt.Errorf("%s", reason)
+	}
+	if cfg.Provider == "" || cfg.Model == "" {
+		return fmt.Errorf("这个会话还没有模型")
+	}
+	return nil
+}
+
+// SetTestModel 换成测试用的模型。产品路径不调用。
+func (m *Manager) SetTestModel(model loop.Model) {
+	if m == nil {
+		return
+	}
+	m.testModel = model
+}
 
 func (m *Manager) SetLLMConfig(cfg llm.Config) {
 	m.mu.Lock()

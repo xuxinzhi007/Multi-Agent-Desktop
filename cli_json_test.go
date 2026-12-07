@@ -10,6 +10,7 @@ import (
 
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/loop"
 )
 
 func TestParseCLIOutputFormat(t *testing.T) {
@@ -61,6 +62,7 @@ func TestHeadlessPromptJSONOnStdout(t *testing.T) {
 	})
 	t.Cleanup(mgr.Shutdown)
 	a := mgr.Create("agent-json", "甲", "后端")
+	mgr.SetTestModel(loop.FixedModel{})
 	a.Backend = "mock"
 
 	err := runHeadless(context.Background(), h, mgr, cliArgs{

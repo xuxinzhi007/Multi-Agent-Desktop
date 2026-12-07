@@ -17,7 +17,7 @@ func ContextLimit(cfg Config) int {
 		return cfg.ContextWindow
 	}
 	switch cfg.Provider {
-	case "", "mock":
+	case "":
 		return 8192
 	case "qoder":
 		return 131072

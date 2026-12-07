@@ -235,6 +235,9 @@ func (s *API) CreateCLIAgent(name, role, backend string) (AgentView, error) {
 	if _, err := s.mgr.FindByName(name); err == nil {
 		return AgentView{}, fmt.Errorf("已经有叫 %s 的会话", name)
 	}
+	if _, ok := agent.CanonicalBackend(backend); !ok {
+		return AgentView{}, fmt.Errorf("不认识的执行器 %q，只能是 loop、supervisor 或 doubao", strings.TrimSpace(backend))
+	}
 	a := s.mgr.CreateWithBackend("", name, role, backend)
 	return toAgentView(a), nil
 }

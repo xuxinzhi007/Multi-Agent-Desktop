@@ -43,6 +43,7 @@ func TestSpawnSummarySmallKeepsFullText(t *testing.T) {
 		t.Fatalf("小回传应保留全部子任务正文：\n%s", sum)
 	}
 }
+
 // 问题4：子任务拿到的是 spawn 计划里的准确兄弟分工，而不是靠 git status 猜。
 func TestSpawnBriefCarriesAccurateSiblingScopes(t *testing.T) {
 	task := spawnTask{

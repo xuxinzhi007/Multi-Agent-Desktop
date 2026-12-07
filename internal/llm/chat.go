@@ -233,8 +233,8 @@ func (c *ChatModel) Turn(ctx context.Context, msgs []Message, tools []tool.Spec)
 }
 
 func (c *ChatModel) turnNow(ctx context.Context, msgs []Message, tools []tool.Spec) (Turn, error) {
-	if IsRemovedLocalProvider(c.cfg.Provider) {
-		return Turn{}, fmt.Errorf("%s 本地模型已移除，请改用 Qoder 或其他已保存的云端模型", c.cfg.Provider)
+	if err := rejectProvider(c.cfg.Provider); err != nil {
+		return Turn{}, err
 	}
 	if c.cfg.Provider == "qoder" {
 		return qoderTurn(ctx, c.client, c.cfg, msgs, tools)
@@ -307,8 +307,8 @@ func (c *ChatModel) TurnStream(ctx context.Context, msgs []Message, tools []tool
 }
 
 func (c *ChatModel) turnStreamNow(ctx context.Context, msgs []Message, tools []tool.Spec, onDelta func(Delta)) (Turn, error) {
-	if IsRemovedLocalProvider(c.cfg.Provider) {
-		return Turn{}, fmt.Errorf("%s 本地模型已移除，请改用 Qoder 或其他已保存的云端模型", c.cfg.Provider)
+	if err := rejectProvider(c.cfg.Provider); err != nil {
+		return Turn{}, err
 	}
 	if c.cfg.Provider == "qoder" {
 		return qoderTurnStream(ctx, c.client, c.cfg, msgs, tools, onDelta)

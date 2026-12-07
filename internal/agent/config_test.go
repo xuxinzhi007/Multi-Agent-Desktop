@@ -329,6 +329,7 @@ func TestSessionLLMMidRunSnapshot(t *testing.T) {
 		mu.Unlock()
 	})
 	a := m.Create("a1", "A1", "r")
+	useEcho(m)
 	a.Backend = "mock"
 
 	if err := m.Prompt(context.Background(), PromptRequest{AgentID: "a1", Text: "first"}); err != nil {

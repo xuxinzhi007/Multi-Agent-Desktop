@@ -49,7 +49,7 @@ type Agent struct {
 	// HistoryRev 在历史被整段换掉时加一。翻页用的绝对下标只在同一代里有效。
 	HistoryRev int    `json:"historyRev,omitempty"`
 	QueueLen   int    `json:"queueLen"` // 排队中的消息数
-	Backend    string `json:"backend"`  // loop / mock。旧的 claude / codex 读入后按 loop 跑
+	Backend    string `json:"backend"`  // loop / supervisor / doubao。旧的 claude / codex / mock 读入后按 loop 跑
 	// Runtime 是执行体：""/native/loop 走进程内 loop，acp 走外部 ACP 进程。
 	// 不复用 Backend 表达：Backend 描述模型通道，Runtime 描述执行位置。
 	Runtime string     `json:"runtime,omitempty"`
@@ -870,7 +870,11 @@ func (m *Manager) CreateWithBackend(id, name, role, backend string) *Agent {
 	// 继承了豆包 CLI 的会话，后端必须是 doubao：它的工具循环在 CLI 进程里，
 	// 不能再按 loop 拼我们自己的工具注册表。调用方传的 backend 只在不是 doubao 时生效。
 	if a.Backend != "doubao" {
-		a.Backend = backend
+		if next, ok := CanonicalBackend(backend); ok {
+			a.Backend = next
+		} else {
+			a.Backend = strings.TrimSpace(backend)
+		}
 	}
 	a.mu.Unlock()
 	return a
@@ -1414,8 +1418,14 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 		return
 	}
 
-	// 空 backend 和旧的 claude / codex 都进 loop。mock 仍走内置假回复。
-	backend := canonicalBackend(a.Backend)
+	// 空 backend 和旧的 claude / codex / mock 都进 loop。不认识的名字不跑。
+	backend, knownBackend := CanonicalBackend(a.Backend)
+	if !knownBackend {
+		cancel()
+		m.finish(a, StatusError, fmt.Sprintf("不认识的执行器 %q，只能是 loop、supervisor 或 doubao", strings.TrimSpace(a.Backend)))
+		m.goSave()
+		return
+	}
 	if backend != a.Backend {
 		a.mu.Lock()
 		a.Backend = backend
@@ -1431,100 +1441,31 @@ func (a *Agent) execute(m *Manager, req PromptRequest) {
 		a.executeSupervisor(m, runCtx, in)
 	case backend == "doubao":
 		a.executeDoubao(m, runCtx, in)
-	default:
-		a.executeMock(m, runCtx, in)
 	}
 
 	cancel()
 	m.goSave()
 }
 
-// executeMock 用内置 mock LLM 执行。
-func (a *Agent) executeMock(m *Manager, runCtx context.Context, in turnInput) {
-	// 每轮开始时对配置取一次快照：中途改配置只影响下一轮。
-	cfg := a.EffectiveLLM(m)
-	client := llm.New(cfg)
-
-	a.mu.Lock()
-	history := turnHistory(a.Messages, in)
-	a.mu.Unlock()
-	llm.LoadImages(m.ImageDir(), history)
-	history = llm.WithoutRuntimeErrors(history)
-
-	stream, err := client.Stream(runCtx, history)
-	if err != nil {
-		m.finish(a, StatusError, "调用模型失败："+err.Error())
-		return
+// CanonicalBackend 是执行器名册。空、旧的 claude / codex / mock 收成 loop。
+// 不认识的名字 ok 为 false，调用方不得另找一条能跑的路径。
+func CanonicalBackend(b string) (string, bool) {
+	switch strings.TrimSpace(b) {
+	case "", "loop", "claude", "codex", "mock":
+		return "loop", true
+	case "supervisor", "doubao":
+		return b, true
+	default:
+		return "", false
 	}
-
-	var full string
-	var tokensIn, tokensOut int
-	for chunk := range stream {
-		if chunk.Err != "" {
-			m.finish(a, StatusError, chunk.Err)
-			return
-		}
-		if chunk.Delta != "" {
-			full += chunk.Delta
-			a.mu.Lock()
-			a.Chars += len(chunk.Delta)
-			a.mu.Unlock()
-			m.emit("agent.delta", wire.DeltaEvent{ID: a.ID, Delta: chunk.Delta, ChannelID: in.ChannelID})
-		}
-		if chunk.TokensIn > 0 {
-			tokensIn = chunk.TokensIn
-		}
-		if chunk.TokensOut > 0 {
-			tokensOut = chunk.TokensOut
-		}
-	}
-
-	if runCtx.Err() != nil {
-		a.noteStop("已停止")
-		a.setIdleOrQueued(m)
-		return
-	}
-
-	if in.ephemeral() {
-		a.noteTurnReply(full)
-	}
-	if in.ChannelID != "" {
-		m.emit("agent.channel.reply", wire.AgentChannelReply{
-			ChannelID: in.ChannelID,
-			AgentID:   a.ID,
-			AgentName: a.Name,
-			Text:      full,
-		})
-		a.setIdleOrQueued(m)
-		return
-	}
-	if in.FromFeishu {
-		a.recordSessionReply(m, full)
-		a.setIdleOrQueued(m)
-		return
-	}
-
-	a.mu.Lock()
-	a.Messages = append(a.Messages, llm.Message{Role: "assistant", Content: full, Timestamp: time.Now().Unix()})
-	a.mu.Unlock()
-
-	m.emit("agent.message", wire.MessageEvent{
-		ID:        a.ID,
-		Message:   llm.Message{Role: "assistant", Content: full, Timestamp: time.Now().Unix()},
-		TokensIn:  tokensIn,
-		TokensOut: tokensOut,
-	})
-
-	a.setIdleOrQueued(m)
 }
 
-func canonicalBackend(b string) string {
-	switch b {
-	case "", "loop", "claude", "codex":
-		return "loop"
-	default:
-		return b
+// canonicalBackendStored 落盘读回时用。认识的名字收成规范值；不认识的原样留下，执行时再拒绝。
+func canonicalBackendStored(b string) string {
+	if next, ok := CanonicalBackend(b); ok {
+		return next
 	}
+	return strings.TrimSpace(b)
 }
 
 // EffectiveWorkDir 只返回这个会话自己的文件夹。没选就是空，不借用别的会话或一份默认目录。

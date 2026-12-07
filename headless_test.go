@@ -11,6 +11,7 @@ import (
 
 	"multi-agent-desktop/internal/agent"
 	"multi-agent-desktop/internal/llm"
+	"multi-agent-desktop/internal/loop"
 )
 
 func TestHeadlessSkipsWindow(t *testing.T) {
@@ -80,6 +81,7 @@ func TestHeadlessPromptPrintsDelta(t *testing.T) {
 		mgr.Shutdown()
 	})
 	a := mgr.Create("agent-cli", "甲", "后端")
+	mgr.SetTestModel(loop.FixedModel{})
 	a.Backend = "mock"
 
 	opened := 0
